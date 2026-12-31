@@ -282,7 +282,13 @@ async fn main() -> ExitCode {
 
     // Interactive permission approvals (P1-1): ask y/n/a on a TTY (stderr) and fail closed
     // (deny) when stdin is not interactive.
-    ctx.prompter = Arc::new(oxsy_agent::cli::CliPrompter::from_stdin());
+    ctx.prompter = Arc::new(
+        oxsy_agent::cli::CliPrompter::from_stdin().with_log_context(oxsy_agent::logs::LogContext {
+            project_id: ctx.tool_ctx.project_id.clone(),
+            session_id: Some(ctx.session_id.clone()),
+            task_id: ctx.task_id.clone(),
+        }),
+    );
 
     match cli.prompt {
         Some(prompt) => print::run_print(ctx, prompt).await,

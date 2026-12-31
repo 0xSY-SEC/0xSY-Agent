@@ -437,17 +437,20 @@ class BrowserEngine:
 
     async def _page_location(self) -> dict[str, str] | None:
         """Fresh URL/title straight from the focused page via Runtime.evaluate."""
-        value = await self._eval_value("JSON.stringify({url: location.href, title: document.title})")
+        # Object literal + returnByValue: immune to a page overwriting `JSON.stringify`.
+        value = await self._eval_value(
+            "(() => ({url: location.href, title: document.title}))()"
+        )
         if isinstance(value, str):
             try:
-                data = json.loads(value)
+                value = json.loads(value)
             except Exception:
                 return None
-            if isinstance(data, dict):
-                return {
-                    "url": data.get("url") if isinstance(data.get("url"), str) else "",
-                    "title": data.get("title") if isinstance(data.get("title"), str) else "",
-                }
+        if isinstance(value, dict):
+            return {
+                "url": value.get("url") if isinstance(value.get("url"), str) else "",
+                "title": value.get("title") if isinstance(value.get("title"), str) else "",
+            }
         return None
 
     async def _tabs_internal(self) -> list[dict[str, Any]]:
@@ -513,7 +516,11 @@ class BrowserEngine:
         cleaned = url.strip()
         if not cleaned or cleaned.lower() == "about:blank":
             return
-        scheme = urlparse(cleaned).scheme.lower()
+        try:
+            scheme = urlparse(cleaned).scheme.lower()
+        except ValueError as exc:
+            await self._abort_to_blank()
+            raise EngineError(f"Navigation blocked by URL policy: invalid URL ({exc})") from exc
         if scheme in ("chrome-error", "chrome", "devtools", "chrome-extension"):
             return  # browser-internal pages (e.g. error page after a failed load)
         try:
@@ -667,6 +674,9 @@ class BrowserEngine:
         if not raw:
             raise EngineError("navigate requires a non-empty 'url'")
         url = await self.validate_target_url(raw)
+        # Drop any stale blocked-navigation record left by a previous failed navigation so it
+        # cannot abort this (allowed) navigation to about:blank.
+        self._take_blocked_focus_navigation()
         try:
             await asyncio.wait_for(session.navigate_to(url), timeout=DEFAULT_ACTION_TIMEOUT)
         except asyncio.TimeoutError as exc:
@@ -675,6 +685,17 @@ class BrowserEngine:
             raise EngineError(_clean_error(exc)) from exc
         await self._enforce_url_policy()
         return f"Navigated to {url}"
+
+    def _take_blocked_focus_navigation(self) -> dict[str, Any] | None:
+        """Consume a pending CDP-Fetch-blocked Document record for the focused target."""
+        scope = self.scope
+        if scope is None:
+            return None
+        try:
+            target_id = self.focus_target_id()
+        except Exception:
+            target_id = None
+        return scope.take_blocked_navigation(target_id)
 
     async def click(self, index: int) -> str:
         await self._require_element(index)
@@ -872,6 +893,7 @@ class BrowserEngine:
 
     async def new_tab(self, url: str | None = None) -> str:
         session = self._require_session()
+        self._take_blocked_focus_navigation()
         target_url = "about:blank"
         if url is not None and str(url).strip():
             raw = str(url).strip()
@@ -1201,9 +1223,18 @@ class BrowserEngine:
                 await asyncio.wait_for(
                     control.page_navigate(self.focus_target_id(), target_url), timeout=15.0
                 )
+            except asyncio.TimeoutError as exc:
+                raise EngineError("download trigger navigation timed out after 15s") from exc
             except Exception as exc:
-                # A navigation turned into a download commonly reports net::ERR_ABORTED here.
-                logger.debug("download trigger navigate returned: %s", exc)
+                # A navigation turned into a download commonly reports net::ERR_ABORTED here;
+                # any other failure (dead target, disconnected control channel) must surface
+                # immediately instead of waiting for the full download timeout.
+                text = str(exc)
+                if "ERR_ABORTED" not in text.upper() and "aborted" not in text.lower():
+                    raise EngineError(
+                        f"download trigger navigation failed: {_clean_error(text)}"
+                    ) from exc
+                logger.debug("download trigger navigate aborted (likely a download): %s", text)
         else:
             try:
                 idx = int(index)  # type: ignore[arg-type]
@@ -1252,7 +1283,9 @@ class BrowserEngine:
         file_path = record.get("file_path")
         if isinstance(file_path, str) and file_path and Path(file_path).is_file():
             return str(Path(file_path).resolve())
-        suggested = record.get("suggested_filename") or ""
+        suggested = Path(str(record.get("suggested_filename") or "")).name
+        if suggested in ("", ".", ".."):
+            suggested = ""
         candidate = (download_dir / suggested) if suggested else None
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:

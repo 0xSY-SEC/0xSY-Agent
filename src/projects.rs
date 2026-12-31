@@ -1389,6 +1389,7 @@ mod tests {
             cidrs: vec!["192.168.111.0/24".into()],
             ports: vec![80, 443],
             allow_ip_direct: false,
+            ..Default::default()
         };
         let mut create = input("Scoped", dir.path());
         create.scope = Some(scope.clone());

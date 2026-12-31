@@ -13,9 +13,12 @@ import type { PendingPermission } from "./permission-approval-card";
 
 export interface UseChatSessionStreamParams {
   activeId: string | null;
+  /** Owning project id of the active session (value used for the SSE connection). */
+  sessionProjectId: string | null;
   eventsSince: number | null;
   eventsGen: number;
   activeIdRef: React.RefObject<string | null>;
+  activeSessionProjectRef: React.RefObject<string | null>;
   loadSeqRef: React.RefObject<number>;
   loadingIdRef: React.RefObject<string | null>;
   bufferingRef: React.RefObject<{ sessionId: string; events: SseEvent[] } | null>;
@@ -54,9 +57,11 @@ export interface UseChatSessionStreamParams {
 
 export function useChatSessionStream({
   activeId,
+  sessionProjectId,
   eventsSince,
   eventsGen,
   activeIdRef,
+  activeSessionProjectRef,
   loadSeqRef,
   loadingIdRef,
   bufferingRef,
@@ -130,7 +135,8 @@ export function useChatSessionStream({
       const check = ++openCheckSeqRef.current;
       const pendingRequestedAt = Date.now();
       try {
-        const detail = await getSession(sessionId);
+        const projectId = activeSessionProjectRef.current;
+        const detail = await getSession(sessionId, projectId);
         if (check !== openCheckSeqRef.current) return;
         if (loadSeqRef.current !== seq || activeIdRef.current !== sessionId) return;
         if (loadingIdRef.current === sessionId || bufferingRef.current?.sessionId === sessionId) return;
@@ -238,7 +244,8 @@ export function useChatSessionStream({
       const check = ++openCheckSeqRef.current;
       const pendingRequestedAt = Date.now();
       try {
-        const detail = await getSession(info.sessionId);
+        const projectId = activeSessionProjectRef.current;
+        const detail = await getSession(info.sessionId, projectId);
         if (check !== openCheckSeqRef.current) return false;
         if (loadSeqRef.current !== seq || activeIdRef.current !== info.sessionId) return false;
         discardDeltaBatch();
@@ -312,6 +319,7 @@ export function useChatSessionStream({
 
   const { state: eventsState } = useSessionEvents({
     sessionId: activeId,
+    projectId: sessionProjectId,
     initialSince: eventsSince,
     generation: eventsGen,
     onEvent: handleSessionEvent,

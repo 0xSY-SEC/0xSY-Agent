@@ -21,8 +21,11 @@ export interface UseChatHandoffParams {
   setFocusNonce: React.Dispatch<React.SetStateAction<number>>;
   setDragActive: React.Dispatch<React.SetStateAction<boolean>>;
   sitemapUi: { dockRequestNonce: number };
+  /** Current chat scope forwarded to sitemap detail enrichment (ownership scope). */
+  activeProjectId: string | null;
+  activeId: string | null;
   setTrafficOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setSideTab: React.Dispatch<React.SetStateAction<"traffic" | "sitemap" | "blackboard">>;
+  setSideTab: React.Dispatch<React.SetStateAction<"traffic" | "sitemap" | "blackboard" | "files">>;
 }
 
 export function useChatHandoff({
@@ -33,6 +36,8 @@ export function useChatHandoff({
   setFocusNonce,
   setDragActive,
   sitemapUi,
+  activeProjectId,
+  activeId,
   setTrafficOpen,
   setSideTab,
 }: UseChatHandoffParams) {
@@ -128,7 +133,10 @@ export function useChatHandoff({
       if (!raw) return;
       const { nodeIds, nodes } = parseSitemapDragPayload(raw);
       if (nodeIds.length === 0 && nodes.length === 0) return;
-      void buildSitemapDropMarkdown(nodeIds, nodes)
+      void buildSitemapDropMarkdown(nodeIds, nodes, undefined, {
+        project_id: activeProjectId,
+        session_id: activeId,
+      })
         .then((mdText) => {
           const count = nodeIds.length > 0 ? nodeIds.length : nodes.length;
           const file = new File([mdText], sitemapRefFileName(count), { type: "text/markdown" });
@@ -138,7 +146,7 @@ export function useChatHandoff({
           toast.error("生成路径图引用失败", { description: errorMessage(err) });
         });
     },
-    [handleTrafficSendToAgent],
+    [handleTrafficSendToAgent, activeProjectId, activeId],
   );
 
   return {

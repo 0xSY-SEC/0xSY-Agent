@@ -114,7 +114,8 @@ pub enum AgentEvent {
     /// reason mismatch, malformed tool call, ...). Never fails the turn by itself.
     ModelAnomalyWarning {
         turn: u32,
-        /// `repeated_tool_call` / `provider_finish_mismatch` / `malformed_tool_call`
+        /// `repeated_tool_call` / `provider_finish_mismatch` / `malformed_tool_call` /
+        /// `target_unavailable`
         category: String,
         /// `info` or `warning`
         severity: String,

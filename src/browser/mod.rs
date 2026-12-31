@@ -62,6 +62,9 @@ pub enum BrowserError {
     Rpc(String),
     /// No response arrived within the per-call timeout.
     Timeout { method: String, timeout_ms: u64 },
+    /// The caller cancelled the operation (cooperative cancel flag set). The sidecar was
+    /// asked to stop the in-flight request without being killed; the browser stays usable.
+    Cancelled,
 }
 
 impl std::fmt::Display for BrowserError {
@@ -74,7 +77,31 @@ impl std::fmt::Display for BrowserError {
             BrowserError::Timeout { method, timeout_ms } => {
                 write!(f, "browser sidecar request `{method}` timed out after {timeout_ms} ms")
             }
+            BrowserError::Cancelled => f.write_str("browser operation cancelled"),
         }
+    }
+}
+
+/// Whether a cooperative cancel flag is set. `None` means "not cancellable".
+pub(crate) fn cancel_requested(cancel: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Await `future` unless the cooperative cancel flag is set first. Returns `None` when the
+/// cancel flag wins; the caller then reports a cancelled result and stops waiting.
+pub(crate) async fn wait_or_cancel<F: std::future::Future>(
+    future: F,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<F::Output> {
+    match cancel {
+        Some(flag) => {
+            tokio::select! {
+                biased;
+                _ = crate::providers::llm::wait_for_cancel(Arc::clone(flag)) => None,
+                output = future => Some(output),
+            }
+        }
+        None => Some(future.await),
     }
 }
 
@@ -164,6 +191,8 @@ pub fn resolve_python_bin(override_bin: Option<&Path>, browser_dir: &Path) -> Pa
 struct BindingTable {
     by_tools: Vec<(Weak<ToolRegistry>, Weak<BrowserPool>)>,
     by_output_dir: HashMap<PathBuf, Weak<BrowserPool>>,
+    by_session: HashMap<String, Weak<BrowserPool>>,
+    by_project: HashMap<String, Weak<BrowserPool>>,
     default_by_output_dir: HashMap<PathBuf, Weak<BrowserPool>>,
 }
 
@@ -176,6 +205,8 @@ fn bindings() -> &'static StdMutex<BindingTable> {
 fn prune(table: &mut BindingTable) {
     table.by_tools.retain(|(t, p)| t.strong_count() > 0 && p.strong_count() > 0);
     table.by_output_dir.retain(|_, p| p.strong_count() > 0);
+    table.by_session.retain(|_, p| p.strong_count() > 0);
+    table.by_project.retain(|_, p| p.strong_count() > 0);
     table.default_by_output_dir.retain(|_, p| p.strong_count() > 0);
 }
 
@@ -196,37 +227,87 @@ pub fn bind_pool_to_tools(tools: &Arc<ToolRegistry>, pool: &Arc<BrowserPool>) {
     guard.by_output_dir.insert(output_dir_for_pool(pool), Arc::downgrade(pool));
 }
 
-/// Resolve the `BrowserPool` a `browser` / `traffic_*` tool call should use.
-pub fn resolve_pool_for_tool(
+/// Bind a shared `BrowserPool` to a Web session / project identifier. Unlike the legacy
+/// `ToolRegistry` pointer / output-directory bindings, this lookup works for derived
+/// subagent contexts whose filtered tool registry is a different object and whose
+/// `tool_output_dir` differs from the WebState pool's screenshot root.
+pub fn bind_pool_to_scope(
+    pool: &Arc<BrowserPool>,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) {
+    let mut guard = bindings().lock().unwrap_or_else(|p| p.into_inner());
+    prune(&mut guard);
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        guard.by_session.insert(sid.to_string(), Arc::downgrade(pool));
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        guard.by_project.insert(pid.to_string(), Arc::downgrade(pool));
+    }
+}
+
+/// Resolve the shared `BrowserPool` for a tool call using session/project identifiers first
+/// (subagents inherit both from the parent session), then the legacy registry/output-dir
+/// bindings. When `require_shared` is true (Web service tool calls), a missing binding is a
+/// hard error instead of silently creating an unrelated pool with its own traffic/vuln/
+/// sitemap/browser state; the fallback pool is reserved for standalone CLI/test runs.
+pub fn resolve_pool_for_tool_scoped(
     explicit: Option<&Arc<BrowserPool>>,
     tools: Option<&Arc<ToolRegistry>>,
     cwd: &Path,
     tool_output_dir: &Path,
-) -> Arc<BrowserPool> {
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+    require_shared: bool,
+) -> Result<Arc<BrowserPool>, BrowserError> {
     if let Some(p) = explicit {
-        return Arc::clone(p);
+        return Ok(Arc::clone(p));
     }
     {
         let mut guard = bindings().lock().unwrap_or_else(|p| p.into_inner());
         prune(&mut guard);
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = guard.by_session.get(sid).and_then(Weak::upgrade) {
+                return Ok(p);
+            }
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = guard.by_project.get(pid).and_then(Weak::upgrade) {
+                return Ok(p);
+            }
+        }
+        // Legacy bindings kept for main-agent/unit-test contexts that only registered tools
+        // or an output directory; the session/project lookup above is authoritative for
+        // subagents and does not depend on object identity.
         if let Some(tools) = tools {
             for (t, p) in &guard.by_tools {
                 if let (Some(live_tools), Some(live_pool)) = (t.upgrade(), p.upgrade())
                     && Arc::ptr_eq(&live_tools, tools)
                 {
-                    return live_pool;
+                    return Ok(live_pool);
                 }
             }
         }
         if let Some(p) = guard.by_output_dir.get(tool_output_dir).and_then(Weak::upgrade) {
-            return p;
+            return Ok(p);
+        }
+        if require_shared {
+            tracing::error!(
+                session_id = session_id.unwrap_or(""),
+                project_id = project_id.unwrap_or(""),
+                output_dir = %tool_output_dir.display(),
+                "browser pool binding not found for web tool call; refusing to create an isolated fallback pool"
+            );
+            return Err(BrowserError::Unavailable(
+                "browser pool is not bound to the current web session/project; refusing to create an isolated temporary pool".to_string(),
+            ));
         }
     }
     // Fallback: create (or reuse) a shared pool for this tool_output_dir (CLI / standalone).
     let mut guard = bindings().lock().unwrap_or_else(|p| p.into_inner());
     prune(&mut guard);
     if let Some(p) = guard.default_by_output_dir.get(tool_output_dir).and_then(Weak::upgrade) {
-        return p;
+        return Ok(p);
     }
     let mut config = crate::config::Config::load(cwd).unwrap_or_else(|err| {
         tracing::warn!(%err, "failed to load config for browser pool defaults; using defaults");
@@ -240,7 +321,30 @@ pub fn resolve_pool_for_tool(
     let home = crate::config::oxsy_home_dir().unwrap_or_else(|| std::env::temp_dir().join("oxsy-home"));
     let profiles_root = home.join("browser").join("profiles");
     let shot_root = base.screenshot_dir.clone();
-    let pool = Arc::new(BrowserPool::new(base, traffic, profiles_root, shot_root));
+    let pool = Arc::new(
+        BrowserPool::new(base, traffic, profiles_root, shot_root)
+            .with_assets_persist_path(Some(crate::assets::default_assets_persist_path())),
+    );
     guard.default_by_output_dir.insert(tool_output_dir.to_path_buf(), Arc::downgrade(&pool));
-    pool
+    Ok(pool)
+}
+
+/// Resolve the `BrowserPool` a `browser` / `traffic_*` tool call should use (legacy
+/// signature, CLI/standalone fallback allowed).
+pub fn resolve_pool_for_tool(
+    explicit: Option<&Arc<BrowserPool>>,
+    tools: Option<&Arc<ToolRegistry>>,
+    cwd: &Path,
+    tool_output_dir: &Path,
+) -> Arc<BrowserPool> {
+    resolve_pool_for_tool_scoped(
+        explicit,
+        tools,
+        cwd,
+        tool_output_dir,
+        None,
+        None,
+        false,
+    )
+    .unwrap_or_else(|_| unreachable!("require_shared=false never returns a binding error"))
 }

@@ -8,7 +8,7 @@
 //! SSE notifications as `POST /api/traffic/replay`). `traffic_annotate` records vulnerability
 //! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
-use crate::browser::{BrowserPool, resolve_pool_for_tool};
+use crate::browser::{BrowserPool, resolve_pool_for_tool_scoped};
 use crate::permissions::PermissionDecision;
 use crate::traffic::replay::{
     BatchProbeItem, BatchProbeOutcome, BatchProbeSpec, ReplayCaller, ReplayError, ReplayInput,
@@ -30,8 +30,20 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 /// Resolve pool for tool call, honoring an explicit `pool` override when set.
-fn pool_for(tool_pool: &Option<Arc<BrowserPool>>, ctx: &ToolContext) -> Arc<BrowserPool> {
-    resolve_pool_for_tool(tool_pool.as_ref(), ctx.tools.as_ref(), &ctx.cwd, &ctx.tool_output_dir)
+fn pool_for(
+    tool_pool: &Option<Arc<BrowserPool>>,
+    ctx: &ToolContext,
+) -> Result<Arc<BrowserPool>, String> {
+    resolve_pool_for_tool_scoped(
+        tool_pool.as_ref(),
+        ctx.tools.as_ref(),
+        &ctx.cwd,
+        &ctx.tool_output_dir,
+        ctx.session_id.as_deref(),
+        ctx.project_id.as_deref(),
+        ctx.traffic.is_some(),
+    )
+    .map_err(|err| err.to_string())
 }
 
 fn ctx_project(ctx: &ToolContext) -> Option<String> {
@@ -264,7 +276,13 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
         if let Err(e) = self.validate_input(&input, ctx) {
             return Ok(ToolResult::error(e));
         }
-        let pool = pool_for(&self.pool, ctx);
+        let pool = match pool_for(&self.pool, ctx) {
+            Ok(pool) => pool,
+            Err(err) => {
+                return Ok(ToolResult::error(format!("traffic_query: {err}"))
+                    .with_summary("traffic_query: pool unavailable"))
+            }
+        };
         let secrets = pool_secrets(&pool);
         let limit = input
             .get("limit")
@@ -519,7 +537,13 @@ Frame lists are still truncated for context size."
             .unwrap_or(DEFAULT_BODY_LIMIT as u64)
             .clamp(1, MAX_BODY_LIMIT as u64) as usize;
         let which = input.get("which").and_then(Value::as_str).unwrap_or("both");
-        let pool = pool_for(&self.pool, ctx);
+        let pool = match pool_for(&self.pool, ctx) {
+            Ok(pool) => pool,
+            Err(err) => {
+                return Ok(ToolResult::error(format!("traffic_get: {err}"))
+                    .with_summary("traffic_get: pool unavailable"))
+            }
+        };
         let secrets = pool_secrets(&pool);
         let caller_project = ctx_project(ctx);
         let caller_session = ctx_session(ctx);
@@ -825,6 +849,7 @@ fn format_detail_for_model(
         "request": req_v,
         "response": res_v,
         "frames_total": d.frames.len(),
+        "frames_truncated": d.frames_truncated,
         "frames": frames_v,
         "annotations": annotations,
     });
@@ -1339,7 +1364,13 @@ async fn run_batch_replay(
         )
         .with_summary("traffic_replay: invalid batch input"));
     }
-    let pool = pool_for(tool_pool, ctx);
+    let pool = match pool_for(tool_pool, ctx) {
+        Ok(pool) => pool,
+        Err(err) => {
+            return Ok(ToolResult::error(format!("traffic_replay batch: {err}"))
+                .with_summary("traffic_replay batch: pool unavailable"))
+        }
+    };
     let caller = ReplayCaller {
         project_id: ctx_project(ctx),
         session_id: ctx_session(ctx),
@@ -1423,8 +1454,8 @@ fn replay_effective_method(tool: &TrafficReplayTool, input: &Value, ctx: &ToolCo
         explicit.to_ascii_uppercase()
     } else if let Some(id) = input.get("id").and_then(Value::as_u64) {
         pool_for(&tool.pool, ctx)
-            .traffic_store()
-            .get(id)
+            .ok()
+            .and_then(|pool| pool.traffic_store().get(id))
             .map(|d| d.summary.method.trim().to_string())
             .filter(|m| !m.is_empty() && m != "WS")
             .unwrap_or_else(|| "GET".to_string())
@@ -1645,7 +1676,13 @@ the vulnerability library."
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::error(e)),
         };
-        let pool = pool_for(&self.pool, ctx);
+        let pool = match pool_for(&self.pool, ctx) {
+            Ok(pool) => pool,
+            Err(err) => {
+                return Ok(ToolResult::error(format!("traffic_replay: {err}"))
+                    .with_summary("traffic_replay: pool unavailable"))
+            }
+        };
         let secrets = pool_secrets(&pool);
         let scope = ctx.scope();
         match execute_replay_with_scope(&pool, &parsed, &caller, scope.as_deref()).await {
@@ -2014,7 +2051,13 @@ with a negative result, and `suspected` when evidence is unclear."
             Ok(f) => f,
             Err(e) => return Ok(ToolResult::error(e)),
         };
-        let pool = pool_for(&self.pool, ctx);
+        let pool = match pool_for(&self.pool, ctx) {
+            Ok(pool) => pool,
+            Err(err) => {
+                return Ok(ToolResult::error(format!("traffic_annotate: {err}"))
+                    .with_summary("traffic_annotate: pool unavailable"))
+            }
+        };
         let _ = pool_secrets(&pool);
         let caller_project = ctx_project(ctx);
         let caller_session = ctx_session(ctx);
@@ -4964,5 +5007,53 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(count.load(Ordering::SeqCst), after_ok, "invalid wordlists send no requests");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_replay_forwards_scope_to_the_sidecar() {
+        use crate::browser::fake::FakeSidecar;
+        let dir = TempDir::new("replay-browser-scope");
+        let fake = FakeSidecar::new("replay-browser-scope-fake");
+        let store = Arc::new(crate::traffic::TrafficStore::new(crate::traffic::TrafficConfig::default()));
+        let pool = Arc::new(crate::browser::BrowserPool::new(
+            fake.config(),
+            Arc::clone(&store),
+            dir.path().join("profiles"),
+            dir.path().join("shots"),
+        ));
+        let tool = TrafficReplayTool::with_pool(Arc::clone(&pool));
+        let ctx = dir.ctx();
+        let scope = crate::scope::ScopePolicy {
+            domains: vec!["127.0.0.1".into()],
+            ..crate::scope::ScopePolicy::default()
+        };
+        let ctx = crate::tools::contract::tool_ctx_with_test_scope(ctx, scope);
+        let res = tool
+            .call(
+                json!({
+                    "url": "http://127.0.0.1:9/api",
+                    "method": "GET",
+                    "via": "browser",
+                    "timeout_ms": 5000
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let inst = pool.most_recent_instance().expect("browser instance");
+        assert_eq!(
+            inst.manager.scope().and_then(|policy| policy.domains.first().cloned()),
+            Some("127.0.0.1".to_string()),
+            "browser replay must forward the scope to the manager"
+        );
+        let start_params: Value = serde_json::from_str(
+            &std::fs::read_to_string(inst.manager.screenshot_dir().join("start_params.json"))
+                .expect("start params written"),
+        )
+        .unwrap();
+        assert_eq!(start_params["scope"]["domains"], json!(["127.0.0.1"]));
+        inst.manager.stop().await;
+        let _ = store;
     }
 }

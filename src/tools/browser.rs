@@ -15,7 +15,8 @@
 
 use crate::browser::policy::validate_and_normalize_url_async;
 use crate::browser::{
-    BrowserError, BrowserManager, BrowserPolicyConfig, BrowserPool, resolve_pool_for_tool,
+    BrowserError, BrowserManager, BrowserPolicyConfig, BrowserPool, cancel_requested,
+    resolve_pool_for_tool_scoped, wait_or_cancel,
 };
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};
 use crate::traffic::base64_encode;
@@ -234,6 +235,10 @@ impl Tool for BrowserTool {
             return Ok(ToolResult::error(msg).with_summary("browser: invalid input"));
         }
         let action = input.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+        let cancel_flag = ctx.cancel_flag();
+        if cancel_requested(cancel_flag.as_ref()) {
+            return Ok(cancelled_browser_result(&action));
+        }
 
         // Resolve target manager (pool instance or explicit override) and policy config.
         let mut active_pool: Option<Arc<BrowserPool>> = None;
@@ -241,12 +246,21 @@ impl Tool for BrowserTool {
             if let Some(m) = &self.manager {
                 (Arc::clone(m), m.config().policy.clone())
             } else {
-                let pool = resolve_pool_for_tool(
+                let pool = match resolve_pool_for_tool_scoped(
                     self.pool.as_ref(),
                     ctx.tools.as_ref(),
                     &ctx.cwd,
                     &ctx.tool_output_dir,
-                );
+                    ctx.session_id.as_deref(),
+                    ctx.project_id.as_deref(),
+                    ctx.traffic.is_some(),
+                ) {
+                    Ok(pool) => pool,
+                    Err(err) => {
+                        return Ok(ToolResult::error(format!("browser: {err}"))
+                            .with_summary(format!("browser {action}: pool unavailable")));
+                    }
+                };
                 let session_id = ctx
                     .session_id
                     .as_deref()
@@ -262,10 +276,15 @@ impl Tool for BrowserTool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                match pool
-                    .get_or_create_checked_with_project(session_id, browser_session, project_id)
-                    .await
-                {
+                let created = wait_or_cancel(
+                    pool.get_or_create_checked_with_project(session_id, browser_session, project_id),
+                    cancel_flag.as_ref(),
+                )
+                .await;
+                let Some(created) = created else {
+                    return Ok(cancelled_browser_result(&action));
+                };
+                match created {
                     Ok(inst) => {
                         active_pool = Some(pool.clone());
                         (inst.manager.clone(), pool.policy_config())
@@ -301,12 +320,28 @@ impl Tool for BrowserTool {
         };
         let mut normalized_policy_url: Option<String> = None;
         if let Some(u) = policy_url {
-            match validate_and_normalize_url_async(u, &policy).await {
+            // Project scope hard gate runs FIRST, before the URL policy resolves DNS (an
+            // out-of-scope hostname must not be resolved, and its error is `out of scope`).
+            if let Some(scope) = ctx.scope() {
+                if let Err(e) = scope.check_url(u) {
+                    return Ok(ToolResult::error(e.to_string())
+                        .with_summary("browser: out of scope"));
+                }
+            }
+            let normalized = wait_or_cancel(
+                validate_and_normalize_url_async(u, &policy),
+                cancel_flag.as_ref(),
+            )
+            .await;
+            let Some(normalized) = normalized else {
+                return Ok(cancelled_browser_result(&action));
+            };
+            match normalized {
                 Ok(canonical) => {
-                    // Project scope hard gate applies to the same navigate/new_tab/download
-                    // targets; checked on the raw model URL too so backslash tricks are rejected.
+                    // Re-check the canonical (post-WHATWG) form so backslash/authority tricks
+                    // cannot move the target out of scope.
                     if let Some(scope) = ctx.scope() {
-                        if let Err(e) = scope.check_url(u) {
+                        if let Err(e) = scope.check_url(&canonical) {
                             return Ok(ToolResult::error(e.to_string())
                                 .with_summary("browser: out of scope"));
                         }
@@ -359,9 +394,19 @@ impl Tool for BrowserTool {
                 obj.insert("state_version".to_string(), json!(sv));
             }
         }
-        let mut res = match manager.request(method, params, None).await {
+        if cancel_requested(cancel_flag.as_ref()) {
+            return Ok(cancelled_browser_result(&action));
+        }
+        let mut res = match manager
+            .request_cancellable(method, params, None, cancel_flag.clone())
+            .await
+        {
             Ok(r) => r,
+            Err(BrowserError::Cancelled) => return Ok(cancelled_browser_result(&action)),
             Err(err) => {
+                if cancel_requested(cancel_flag.as_ref()) {
+                    return Ok(cancelled_browser_result(&action));
+                }
                 let raw = err.to_string();
                 // Normalize sidecar scope rejections (redirects / Fetch-level blocks) to the
                 // unified `out of scope: <reason>` wording and summary.
@@ -383,6 +428,9 @@ impl Tool for BrowserTool {
                     .with_summary("browser: out of scope"));
             }
         }
+        if cancel_requested(cancel_flag.as_ref()) {
+            return Ok(cancelled_browser_result(&action));
+        }
 
         let want_shot = input
             .get("include_screenshot")
@@ -399,7 +447,7 @@ impl Tool for BrowserTool {
                 shot_params["tab_handle"] = json!(th);
             }
             match manager
-                .request("act", shot_params, None)
+                .request_cancellable("act", shot_params, None, cancel_flag.clone())
                 .await
             {
                 Ok(shot_res) => {
@@ -418,7 +466,11 @@ impl Tool for BrowserTool {
                         extra_note = Some("note: screenshot call returned no screenshot_path".to_string());
                     }
                 }
+                Err(BrowserError::Cancelled) => return Ok(cancelled_browser_result(&action)),
                 Err(e) => {
+                    if cancel_requested(cancel_flag.as_ref()) {
+                        return Ok(cancelled_browser_result(&action));
+                    }
                     extra_note = Some(format!("note: failed to capture include_screenshot: {e}"));
                 }
             }
@@ -441,23 +493,41 @@ impl Tool for BrowserTool {
 
         if want_shot {
             if let Some(path_str) = res.get("screenshot_path").and_then(Value::as_str) {
-                match tokio::fs::read(path_str).await {
+                let bytes = wait_or_cancel(tokio::fs::read(path_str), cancel_flag.as_ref()).await;
+                let Some(bytes) = bytes else {
+                    return Ok(cancelled_browser_result(&action));
+                };
+                match bytes {
                     Ok(bytes) => {
+                        if cancel_requested(cancel_flag.as_ref()) {
+                            return Ok(cancelled_browser_result(&action));
+                        }
                         let b64 = base64_encode(&bytes);
                         let media_type = screenshot_media_type(path_str);
                         return Ok(ToolResult::text_and_images(text, vec![ToolImage::new(media_type, b64)])
                             .with_summary(summary));
                     }
                     Err(e) => {
+                        if cancel_requested(cancel_flag.as_ref()) {
+                            return Ok(cancelled_browser_result(&action));
+                        }
                         text.push_str(&format!("\nnote: failed to read screenshot file {path_str}: {e}"));
                         return Ok(ToolResult::ok(text).with_summary(summary));
                     }
                 }
             }
         }
+        if cancel_requested(cancel_flag.as_ref()) {
+            return Ok(cancelled_browser_result(&action));
+        }
 
         Ok(ToolResult::ok(text).with_summary(summary))
     }
+}
+
+/// Result returned when a browser operation is interrupted by a cooperative cancel flag.
+fn cancelled_browser_result(action: &str) -> ToolResult {
+    ToolResult::error("操作已取消").with_summary(format!("browser {action}: 操作已取消"))
 }
 
 fn sitemap_target_url(input: &Value, res: &Value, text: &str) -> Option<String> {
@@ -1217,6 +1287,7 @@ fn format_tool_error(action: &str, err: &BrowserError) -> String {
         BrowserError::Unavailable(msg) => msg.clone(),
         BrowserError::Transport(msg) => format!("Browser `{action}` failed (sidecar error): {msg}"),
         BrowserError::Protocol(msg) => format!("Browser `{action}` protocol error: {msg}"),
+        BrowserError::Cancelled => "操作已取消".to_string(),
     }
 }
 
@@ -1225,6 +1296,46 @@ mod tests {
     use super::*;
     use crate::browser::fake::FakeSidecar;
     use crate::tools::util::test_support::TempDir;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Build a `ToolContext` whose `cancel_flag()` returns `flag` (the same plumbing the
+    /// AgentContext execution env exposes to background subagents and foreground runs).
+    fn ctx_with_cancel_flag(dir: &TempDir, flag: Arc<AtomicBool>) -> ToolContext {
+        let cfg = crate::config::Config {
+            cwd: dir.path().to_path_buf(),
+            ..crate::config::Config::default()
+        };
+        let provider: Arc<dyn crate::providers::LlmProvider> =
+            Arc::new(crate::agents::testing::ScriptedProvider::new(vec![]));
+        let mut agent_ctx = crate::core::AgentContext::from_config(
+            &cfg,
+            provider,
+            Arc::new(crate::tools::ToolRegistry::new()),
+        );
+        agent_ctx.cancel_flag = Some(flag);
+        let mut ctx = agent_ctx.execution_env().tool_ctx;
+        ctx.cwd = dir.path().to_path_buf();
+        ctx.tool_output_dir = dir.path().join("tool-output");
+        ctx
+    }
+
+    async fn wait_for_fake_rpc_log(fake: &FakeSidecar, needle: &str) -> String {
+        let path = fake.path().join("screenshots").join("rpc_log.jsonl");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.contains(needle)
+            {
+                return text;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake rpc log never contained {needle:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     fn test_ctx() -> (TempDir, ToolContext) {
         let dir = TempDir::new("browser-tool");
@@ -1934,5 +2045,134 @@ mod tests {
                 "{action} must stay allowed in SRC mode"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scope_is_checked_before_url_policy_dns_resolution() {
+        let fake = FakeSidecar::new("tool-scope-order");
+        let manager = fake.manager();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+        let scope = crate::scope::ScopePolicy {
+            domains: vec!["allowed.test".into()],
+            ..crate::scope::ScopePolicy::default()
+        };
+        let ctx = crate::tools::contract::tool_ctx_with_test_scope(ctx, scope);
+        // A metadata IP would also be rejected by the URL policy; the scope check must run
+        // first so the error is `out of scope` and no DNS/Policy work happens for it.
+        let r = tool
+            .call(
+                json!({"action": "navigate", "url": "http://169.254.169.254/latest/meta-data/"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("out of scope: host `169.254.169.254`"), "{}", r.content);
+        assert_eq!(r.summary.as_deref(), Some("browser: out of scope"));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_interrupts_inflight_browser_action_and_keeps_browser_alive() {
+        let fake = FakeSidecar::new("tool-cancel-wait");
+        let manager = fake.manager();
+        let dir = TempDir::new("browser-tool-cancel");
+        let flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_with_cancel_flag(&dir, Arc::clone(&flag));
+        let handle = tokio::spawn({
+            let tool = BrowserTool::with_manager(manager.clone());
+            async move { tool.call(json!({"action": "wait", "seconds": 30}), &ctx).await }
+        });
+        wait_for_fake_rpc_log(&fake, "\"action\": \"wait\"").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let started = Instant::now();
+        flag.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancelled browser tool must return promptly")
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancelled browser action took {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("操作已取消"), "{}", result.content);
+        assert!(
+            result.summary.as_deref().unwrap_or("").contains("操作已取消"),
+            "{:?}",
+            result.summary
+        );
+
+        let log = wait_for_fake_rpc_log(&fake, "\"method\": \"cancel\"").await;
+        assert!(
+            log.contains("\"request_id\""),
+            "cancel RPC must target the in-flight request id: {log}"
+        );
+        assert!(manager.status().running, "browser sidecar must stay alive after cancellation");
+
+        // Normal browser operations keep working after the cancelled action.
+        let normal_ctx = ctx_with_cancel_flag(&dir, Arc::new(AtomicBool::new(false)));
+        let tool = BrowserTool::with_manager(manager.clone());
+        let tabs = tokio::time::timeout(
+            Duration::from_secs(2),
+            tool.call(json!({"action": "tabs"}), &normal_ctx),
+        )
+        .await
+        .expect("normal browser action must not hang")
+        .unwrap();
+        assert!(!tabs.is_error, "{}", tabs.content);
+        assert!(tabs.content.contains("tabs"), "{}", tabs.content);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_while_waiting_for_sidecar_start_returns_immediately() {
+        let fake = FakeSidecar::new("tool-cancel-start");
+        let mut cfg = fake.config();
+        cfg.extra_env.push((
+            "OXSY_FAKE_START_DELAY_MS".to_string(),
+            "8000".to_string(),
+        ));
+        let manager = Arc::new(BrowserManager::new(cfg));
+        let dir = TempDir::new("browser-tool-cancel-start");
+        let flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_with_cancel_flag(&dir, Arc::clone(&flag));
+        let handle = tokio::spawn({
+            let tool = BrowserTool::with_manager(manager.clone());
+            async move { tool.call(json!({"action": "tabs"}), &ctx).await }
+        });
+        let start_params = fake.path().join("screenshots").join("start_params.json");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !start_params.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake sidecar start was never attempted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let started = Instant::now();
+        flag.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancel while waiting for sidecar start must return promptly")
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancelled startup wait took {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("操作已取消"), "{}", result.content);
+        assert!(
+            !manager.status().running,
+            "aborted startup must not leave a running instance"
+        );
+        manager.shutdown().await;
     }
 }

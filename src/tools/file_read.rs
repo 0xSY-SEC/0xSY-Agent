@@ -31,6 +31,106 @@ use std::process::Stdio;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// Resolve `path` (already joined against the project cwd) to its final real location and
+/// reject anything that ends up outside the project working directory.
+///
+/// Existing paths use `canonicalize`; missing targets and dangling symlinks are resolved
+/// component-by-component with symlink expansion so `..` segments after a symlink cannot
+/// escape, and a dangling symlink pointing outside is rejected before the write follows it.
+pub(crate) fn resolve_confined_path(cwd: &Path, path: &Path) -> Result<PathBuf, String> {
+    let cwd_real = std::fs::canonicalize(cwd)
+        .map_err(|e| format!("cannot resolve project directory {}: {e}", cwd.display()))?;
+    // A relative `cwd` can make `path` relative too; resolve against the process directory
+    // so the final location is compared as an absolute path.
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?
+            .join(path)
+    };
+    let real = match std::fs::canonicalize(&absolute) {
+        Ok(real) => real,
+        Err(_) => resolve_real_path_fallback(&absolute).map_err(|e| {
+            format!("cannot resolve path {}: {e}", path.display())
+        })?,
+    };
+    if !real.starts_with(&cwd_real) {
+        return Err(format!(
+            "path is outside the project directory (路径超出了项目目录): {} resolves to {}, which is not inside {}",
+            path.display(),
+            real.display(),
+            cwd_real.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// Resolve a path that may not exist (or be a dangling symlink) by walking components and
+/// expanding symlinks; once a component is missing the remainder is resolved lexically.
+fn resolve_real_path_fallback(path: &Path) -> std::io::Result<PathBuf> {
+    resolve_real_path_inner(path, 0)
+}
+
+fn resolve_real_path_inner(path: &Path, depth: usize) -> std::io::Result<PathBuf> {
+    if depth > 40 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "too many levels of symbolic links",
+        ));
+    }
+    let comps: Vec<std::path::Component<'_>> = path.components().collect();
+    let mut cur = PathBuf::new();
+    let mut idx = 0usize;
+    while idx < comps.len() {
+        match comps[idx] {
+            std::path::Component::Prefix(prefix) => {
+                cur = PathBuf::from(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                cur.push(std::path::Component::RootDir.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let candidate = cur.join(name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let link = std::fs::read_link(&candidate)?;
+                        let mut tail = PathBuf::new();
+                        for rest in &comps[idx + 1..] {
+                            tail.push(rest.as_os_str());
+                        }
+                        let base = if link.is_absolute() { link } else { cur.join(link) };
+                        let next = if tail.as_os_str().is_empty() { base } else { base.join(tail) };
+                        return resolve_real_path_inner(&next, depth + 1);
+                    }
+                    Ok(_) => cur.push(name),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        cur.push(name);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        idx += 1;
+    }
+    Ok(cur)
+}
+
+/// `~` / `~/...` always refers to the user's home directory (outside the project cwd).
+pub(crate) fn is_tilde_path(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\")
+}
+
 /// Default number of lines returned when `limit` is omitted.
 pub const DEFAULT_READ_LIMIT: usize = 2000;
 /// Lines longer than this many characters are truncated.
@@ -529,6 +629,7 @@ async fn read_pdf_file(
             if images.len() == 1 { "" } else { "s" }
         )
     };
+    let out_text = crate::logs::redact_text(&out_text);
     Ok(ToolResult::text_and_images(out_text, images).with_summary(summary))
 }
 
@@ -593,8 +694,24 @@ impl Tool for ReadTool {
 
         let path = resolve_path(&ctx.cwd, raw_path);
         let shown_path = display_path(&path, &ctx.cwd);
+        let real_path = match if is_tilde_path(raw_path) {
+            Err(format!(
+                "path is outside the project directory (路径超出了项目目录): `{raw_path}` refers to the home directory"
+            ))
+        } else {
+            resolve_confined_path(&ctx.cwd, &path)
+        } {
+            Ok(real) => real,
+            Err(msg) => {
+                return Ok(read_error(
+                    &shown_path,
+                    "outside project directory",
+                    format!("read: access denied for `{raw_path}`: {msg}"),
+                ));
+            }
+        };
 
-        let meta = match std::fs::metadata(&path) {
+        let meta = match std::fs::metadata(&real_path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(read_error(
@@ -631,7 +748,7 @@ impl Tool for ReadTool {
                 format!("read: {} is not a regular file.", path.display()),
             ));
         }
-        let file = match File::open(&path) {
+        let file = match File::open(&real_path) {
             Ok(file) => file,
             Err(e) => {
                 return Ok(read_error(
@@ -655,7 +772,7 @@ impl Tool for ReadTool {
                 ));
             }
         };
-        let ext_lower = path
+        let ext_lower = real_path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
@@ -663,11 +780,11 @@ impl Tool for ReadTool {
         let ext_img = image_ext_mime(&ext_lower).is_some();
         if magic_img.is_some() || ext_img {
             drop(reader);
-            return read_local_image(&path, &shown_path, &ext_lower, file_len).await;
+            return read_local_image(&real_path, &shown_path, &ext_lower, file_len).await;
         }
         if ext_lower == "pdf" || head.starts_with(b"%PDF-") {
             drop(reader);
-            return read_pdf_file(&path, &shown_path, pages_range, render_pages, parsed.limit, ctx)
+            return read_pdf_file(&real_path, &shown_path, pages_range, render_pages, parsed.limit, ctx)
                 .await;
         }
         if head.contains(&0) {
@@ -797,6 +914,9 @@ impl Tool for ReadTool {
         if hit_more || hit_budget {
             summary.push_str(" (truncated)");
         }
+        // Redact credentials/secrets in the content returned to the model; the file on disk
+        // is never modified.
+        let out = crate::logs::redact_text(&out);
         Ok(ToolResult::ok(out).with_summary(summary))
     }
 }
@@ -959,6 +1079,119 @@ mod tests {
         let prefix: String = result.content.chars().take(12).collect();
         assert_eq!(prefix, "     1\txxxxx", "content: {}", result.content);
         assert_eq!(result.summary.unwrap(), "read long.txt → lines 1-1 (truncated)");
+    }
+
+    fn relative_sibling_path(project: &TempDir, target: &Path) -> String {
+        let base = project.path().parent().expect("temp dir has a parent");
+        let rel = target.strip_prefix(base).expect("target under same temp root");
+        format!("../{}", rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[tokio::test]
+    async fn rejects_paths_outside_project_directory_and_allows_in_project_symlinks() {
+        let dir = TempDir::new("read-confine");
+        let outside = TempDir::new("read-outside");
+        let ctx = dir.ctx();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOPSECRET-OUTSIDE\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".0xsy")).unwrap();
+        std::fs::write(dir.path().join(".0xsy/data.txt"), "internal\n").unwrap();
+        std::fs::write(dir.path().join("inside.txt"), "inside\n").unwrap();
+        let tool = ReadTool::new();
+
+        // Absolute path outside the project directory.
+        let result = tool
+            .call(json!({"file_path": secret.to_string_lossy()}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert!(result.content.contains("路径超出了项目目录"), "{}", result.content);
+        assert!(!result.content.contains("TOPSECRET-OUTSIDE"), "{}", result.content);
+
+        // Relative path with `..` escaping the project directory.
+        let rel = relative_sibling_path(&dir, &secret);
+        let result = tool.call(json!({"file_path": rel}), &ctx).await.unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert!(!result.content.contains("TOPSECRET-OUTSIDE"), "{}", result.content);
+
+        // `..` that returns inside is still inside and allowed.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/../inside.txt"), "inside\n").unwrap();
+        let result = tool.call(json!({"file_path": "sub/../inside.txt"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+
+        // Project-local `.0xsy` data directory is allowed.
+        let result = tool.call(json!({"file_path": ".0xsy/data.txt"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("internal"), "{}", result.content);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink inside pointing outside (file).
+            symlink(&secret, dir.path().join("link-out.txt")).unwrap();
+            let result = tool.call(json!({"file_path": "link-out.txt"}), &ctx).await.unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert!(!result.content.contains("TOPSECRET-OUTSIDE"), "{}", result.content);
+
+            // Symlink directory inside pointing outside.
+            symlink(outside.path(), dir.path().join("link-dir")).unwrap();
+            let result = tool.call(json!({"file_path": "link-dir/secret.txt"}), &ctx).await.unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert!(!result.content.contains("TOPSECRET-OUTSIDE"), "{}", result.content);
+
+            // Symlink with `..` after it must be judged by the final real location.
+            symlink(outside.path(), dir.path().join("link-dir2")).unwrap();
+            let rel_escape = "link-dir2/../".to_string() + outside.path().file_name().unwrap().to_string_lossy().as_ref() + "/secret.txt";
+            symlink(dir.path().join("sub"), dir.path().join("link-deep")).unwrap();
+            let _ = rel_escape;
+            symlink(outside.path(), dir.path().join("line-out")).unwrap();
+            let raw = format!("line-out/../{}/secret.txt", outside.path().file_name().unwrap().to_string_lossy());
+            let result = tool.call(json!({"file_path": raw}), &ctx).await.unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+
+            // Symlink inside pointing to a file inside the project is allowed.
+            symlink(dir.path().join("inside.txt"), dir.path().join("link-in.txt")).unwrap();
+            let result = tool.call(json!({"file_path": "link-in.txt"}), &ctx).await.unwrap();
+            assert!(!result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("inside"), "{}", result.content);
+
+            // Dangling symlink pointing outside is rejected before reporting not found.
+            symlink(outside.path().join("missing-out.txt"), dir.path().join("dangling-out")).unwrap();
+            let result = tool.call(json!({"file_path": "dangling-out"}), &ctx).await.unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        }
+    }
+
+    #[tokio::test]
+    async fn redacts_secrets_in_returned_content_without_modifying_the_file() {
+        let dir = TempDir::new("read-redact");
+        let ctx = dir.ctx();
+        let token = format!("{}{}", "tokzqx", "77123");
+        let sk = format!("sk-{}", "77ab8c9d0e1f2a3b");
+        let raw = format!(
+            "plain=visible\nAuthorization: Bearer {token}\napi_key={sk}\npassword=supersecret99\n"
+        );
+        let file = dir.path().join("secrets.txt");
+        std::fs::write(&file, &raw).unwrap();
+        let result = ReadTool::new()
+            .call(json!({"file_path": "secrets.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("plain=visible"), "{}", result.content);
+        assert!(result.content.contains("****"), "{}", result.content);
+        for leak in [token.as_str(), sk.as_str(), "supersecret99"] {
+            assert!(!result.content.contains(leak), "secret leaked to model: {}", result.content);
+        }
+        // Reading does not modify the file on disk.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
     }
 
     #[test]

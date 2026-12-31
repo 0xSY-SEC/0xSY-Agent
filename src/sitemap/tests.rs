@@ -1260,19 +1260,28 @@ async fn http_overview_children_detail_clear_contract_end_to_end() {
         assert!(v["error"].is_string(), "error field present: {v}");
     }
 
-    // 4. clear
-    let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({}))).await;
+    // 4. clear: requires `project_id` or `session_id` (or `all: true` alone);
+    //    `browser_instance`/`site` are only additional filters and an empty body or `{}` is
+    //    rejected.
+    for (body, needle) in [
+        (Some(json!({})), "refusing to clear"),
+        (None, "refusing to clear"),
+        (Some(json!({"project_id": "  "})), "refusing to clear"),
+        (Some(json!({"browser_instance": "http-sess"})), "refusing to clear"),
+        (Some(json!({"site": "http.test"})), "refusing to clear"),
+        (Some(json!({"browser_instance": "http-sess", "site": "http.test"})), "refusing to clear"),
+    ] {
+        let (st, v) = http_json(&app, "POST", "/api/sitemap/clear", body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains(needle), "{v}");
+    }
+    let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({"all": true}))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cl["ok"], true);
     assert!(cl["cleared"].as_u64().unwrap() > 0);
     let (_, ov_after) = http_json(&app, "GET", "/api/sitemap/overview", None).await;
     assert_eq!(ov_after["totals"]["sites"], 0);
     assert_eq!(ov_after["totals"]["endpoints"], 0);
-
-    // clear empty body also accepted
-    let (st, cl2) = http_json(&app, "POST", "/api/sitemap/clear", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(cl2["ok"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1291,7 +1300,7 @@ async fn http_sitemap_disabled_contract_and_tool_disabled_hint() {
     assert_eq!(ch["nodes"], json!([]));
     assert_eq!(ch["total"], 0);
 
-    let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({}))).await;
+    let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({"all": true}))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cl["ok"], true);
 
@@ -1455,7 +1464,7 @@ fn site_map_tool_schema_and_strict_input_validation() {
 
     // Registered in builtin_tools as 19th; research allowlist includes it.
     let builtins = crate::tools::builtin_tools();
-    assert_eq!(builtins.len(), 25);
+    assert_eq!(builtins.len(), 32);
     assert_eq!(builtins[18].name(), "site_map");
     assert_eq!(builtins[19].name(), "traffic_annotate");
     assert_eq!(builtins[20].name(), "update_plan");
@@ -1463,6 +1472,13 @@ fn site_map_tool_schema_and_strict_input_validation() {
     assert_eq!(builtins[22].name(), "blackboard");
     assert_eq!(builtins[23].name(), "coverage");
     assert_eq!(builtins[24].name(), "js_analyze");
+    assert_eq!(builtins[25].name(), "asset_query");
+    assert_eq!(builtins[26].name(), "domain_collect");
+    assert_eq!(builtins[27].name(), "company_query");
+    assert_eq!(builtins[28].name(), "domain_brute");
+    assert_eq!(builtins[29].name(), "host_collide");
+    assert_eq!(builtins[30].name(), "port_scan");
+    assert_eq!(builtins[31].name(), "due_diligence");
     let agents = crate::agents::registry::AgentRegistry::with_user_dir(Path::new("/tmp/sitemap-no-agents-dir"), None);
     let research = agents.get("research").expect("research builtin agent");
     assert!(research.tools.allows("site_map"));
@@ -2354,11 +2370,40 @@ async fn site_map_tool_filters_by_caller_and_explicit_project() {
     assert_eq!(sites.len(), 1, "{ov}");
     assert_eq!(sites[0]["site"], "https://a.test");
 
-    // Explicit project input overrides the caller project.
-    let ov_other = call_tool(&tool, json!({"action": "overview", "project_id": "proj-other"}), &ctx).await;
-    let sites_other = ov_other["sites"].as_array().unwrap();
-    assert_eq!(sites_other.len(), 1, "{ov_other}");
-    assert_eq!(sites_other[0]["site"], "https://b.test");
+    // Explicit project input must NOT widen the caller's project scope.
+    let r = tool
+        .call(json!({"action": "overview", "project_id": "proj-other"}), &ctx)
+        .await
+        .unwrap();
+    assert!(r.is_error, "{}", r.content);
+    assert!(r.content.contains("outside the caller's project scope"), "{}", r.content);
+    assert!(!r.content.contains("b.test"), "other project data must not leak: {}", r.content);
+    // Same project id stays allowed.
+    let ov_same = call_tool(&tool, json!({"action": "overview", "project_id": "proj-tool"}), &ctx).await;
+    assert_eq!(ov_same["sites"].as_array().unwrap().len(), 1, "{ov_same}");
+
+    // Caller session is likewise a hard filter on explicit session_id / browser_instance.
+    let mut sess_ctx = test_tool_ctx(Some("sess-A"), Some("main"), dir.path());
+    sess_ctx.project_id = Some("proj-tool".to_string());
+    let r = tool
+        .call(json!({"action": "overview", "session_id": "sess-B"}), &sess_ctx)
+        .await
+        .unwrap();
+    assert!(r.is_error, "{}", r.content);
+    assert!(r.content.contains("outside the caller's session scope"), "{}", r.content);
+    // An explicit browser_instance still selects an instance, but it cannot widen the
+    // caller's project scope: sess-B's site belongs to proj-other, so it is filtered out.
+    let ov_other_inst = call_tool(
+        &tool,
+        json!({"action": "overview", "browser_instance": "sess-B"}),
+        &sess_ctx,
+    )
+    .await;
+    assert_eq!(ov_other_inst["sites"].as_array().unwrap().len(), 0, "{ov_other_inst}");
+    let ov_own = call_tool(&tool, json!({"action": "overview", "browser_instance": "sess-A"}), &sess_ctx).await;
+    assert_eq!(ov_own["sites"][0]["site"], "https://a.test", "{ov_own}");
+    let ov_same_sess = call_tool(&tool, json!({"action": "overview", "session_id": "sess-A"}), &sess_ctx).await;
+    assert_eq!(ov_same_sess["sites"].as_array().unwrap().len(), 1, "{ov_same_sess}");
 
     // list_endpoints respects the project filter (b.test not in proj-tool).
     let eps = call_tool(
@@ -2516,7 +2561,7 @@ fn project_scoped_clear_detaches_shared_site_and_keeps_other_project() {
     assert_eq!(store.site_summaries(None, None, None).len(), 1);
 
     // Shared site: clearing proj-a only detaches the membership; proj-b keeps both endpoints.
-    let cleared = store.clear_with_pool_filtered(&pool, None, None, Some("proj-a"));
+    let cleared = store.clear_with_pool_filtered(&pool, None, None, None, Some("proj-a"));
     assert_eq!(cleared, 1, "shared site detachment counted once");
     assert!(store.site_summaries_filtered(None, None, None, Some("proj-a")).is_empty());
     let b_sites = store.site_summaries_filtered(None, None, None, Some("proj-b"));
@@ -2526,7 +2571,7 @@ fn project_scoped_clear_detaches_shared_site_and_keeps_other_project() {
     assert_eq!(ov_b["browsers"][0]["sites"][0]["project_ids"], json!(["proj-b"]));
 
     // Clearing the last owning project removes the site entirely (2 endpoints, no scripts).
-    let cleared_b = store.clear_with_pool_filtered(&pool, None, None, Some("proj-b"));
+    let cleared_b = store.clear_with_pool_filtered(&pool, None, None, None, Some("proj-b"));
     assert_eq!(cleared_b, 2);
     assert!(store.site_summaries(None, None, None).is_empty());
 }
@@ -2717,14 +2762,26 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
     .expect("web traffic auto-indexed");
     let app = router(state.clone());
 
-    // Invalid JSON / non-object / wrong field types / unknown project -> 400, nothing cleared.
+    // Invalid JSON / non-object / wrong field types / unknown project / missing scope -> 400,
+    // nothing cleared.
     for (body, needle) in [
         ("{nope", "invalid JSON"),
         ("[]", "JSON object"),
         ("null", "JSON object"),
+        ("{}", "refusing to clear"),
+        ("", "refusing to clear"),
+        (r#"{"all":false}"#, "refusing to clear"),
+        (r#"{"browser_instance":"inst-a"}"#, "refusing to clear"),
+        (r#"{"site":"a.test"}"#, "refusing to clear"),
+        (r#"{"browser_instance":"inst-a","site":"a.test"}"#, "refusing to clear"),
+        (r#"{"all":"yes"}"#, "`all` must be a boolean"),
         (r#"{"browser_instance":123}"#, "browser_instance"),
         (r#"{"site":true}"#, "site"),
         (r#"{"project_id":5}"#, "project_id"),
+        (r#"{"session_id":5}"#, "session_id"),
+        (r#"{"session_id":"bad id!"}"#, "invalid session_id"),
+        (r#"{"session_id":"../etc/passwd"}"#, "invalid session_id"),
+        (r#"{"all":true,"session_id":"bad id!"}"#, "invalid session_id"),
         (r#"{"project_id":"missing"}"#, "unknown project_id"),
     ] {
         let req = Request::builder()
@@ -2748,6 +2805,43 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
         "rejected clear must not clear anything"
     );
 
+    // `all: true` combined with any other filter is rejected instead of clearing everything
+    // while silently ignoring the filters.
+    for body in [
+        json!({"all": true, "project_id": proj_a.id}),
+        json!({"all": true, "session_id": "sa"}),
+        json!({"all": true, "browser_instance": "inst-a"}),
+        json!({"all": true, "site": "a.test"}),
+        json!({"all": true, "project_id": proj_a.id, "session_id": "sa"}),
+    ] {
+        let (st, v) = http_json(&app, "POST", "/api/sitemap/clear", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {v}");
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("cannot be combined"),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"],
+        2,
+        "rejected all+filter clear must not clear anything"
+    );
+
+    // `browser_instance` / `site` are additional filters: a mismatching filter clears nothing.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"project_id": proj_a.id, "site": "b.test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cleared"], 0, "{v}");
+    assert_eq!(
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"],
+        2
+    );
+
     // Project-scoped clear removes only proj-a's site; proj-b keeps its data.
     let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({"project_id": proj_a.id}))).await;
     assert_eq!(st, StatusCode::OK, "{cl}");
@@ -2766,6 +2860,21 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
     let ov_b = store.overview_json_filtered(&state.browser_pool, None, None, None, Some(&proj_b.id));
     assert_eq!(ov_b["totals"]["sites"], 1);
     assert_eq!(ov_b["browsers"][0]["sites"][0]["project_ids"], json!([proj_b.id]));
+
+    // Matching project_id + browser_instance + site filters clear the remaining site.
+    let (st, cl) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"project_id": proj_b.id, "browser_instance": "inst-b", "site": "b.test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cl}");
+    assert!(cl["cleared"].as_u64().unwrap() > 0, "{cl}");
+    assert_eq!(
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"],
+        0
+    );
 
     // Invalid filter parameters -> 400 (instead of silently falling back to defaults).
     for uri in [
@@ -2859,4 +2968,428 @@ fn agent_traffic_ingests_documents_and_skips_connect_and_subresources() {
         eps.iter().all(|e| !e.resolved_url.contains("tunnel.test")),
         "CONNECT metadata skipped: {paths:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_clear_requires_scope_and_supports_session_filter() {
+    let dir = TempDir::new("sitemap-http-clear-session");
+    let state = make_web_state(&dir, true);
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let proj_a = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Session Clear A".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str.clone()),
+            scope: None,
+        })
+        .unwrap();
+    let proj_b = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Session Clear B".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str),
+            scope: None,
+        })
+        .unwrap();
+    let tag_a = Tag { sid: Some("sa"), inst: Some("inst-a"), tab: Some("t"), owner: Some("main") };
+    let tag_b = Tag { sid: Some("sb"), inst: Some("inst-b"), tab: Some("t"), owner: Some("main") };
+    ingest_traffic_project(
+        &state.traffic, "cs-a", "GET", "https://a.test/home", "Document", "text/html", 200,
+        "<html>", tag_a, 1000, Some(&proj_a.id),
+    );
+    ingest_traffic_project(
+        &state.traffic, "cs-b", "GET", "https://b.test/home", "Document", "text/html", 200,
+        "<html>", tag_b, 2000, Some(&proj_b.id),
+    );
+    let store = state.browser_pool.sitemap_store();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ov = store.overview_json(&state.browser_pool, None, None, None);
+            if ov["totals"]["sites"] == json!(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("web traffic auto-indexed");
+    let app = router(state.clone());
+
+    // No scope at all -> 400 and nothing is cleared.
+    for body in [json!({}), json!({"all": false}), json!({"project_id": ""})] {
+        let (st, v) = http_json(&app, "POST", "/api/sitemap/clear", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("refusing to clear"), "{body}: {v}");
+    }
+    assert_eq!(store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"], 2);
+
+    // Cross-project guard: session `sa` belongs to proj-a (the default project), so pairing it
+    // with proj-b is rejected with 403 and leaves both sites intact.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"session_id": "sa", "project_id": proj_b.id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"], 2);
+
+    // Session-scoped clear only detaches session `sa` from its site: the site stays because
+    // project `proj_a` still owns it, while `sa` no longer sees it.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"session_id": "sa"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cleared"], 1, "detaching the session association counts as one: {v}");
+    let ov = store.overview_json(&state.browser_pool, None, None, None);
+    assert_eq!(ov["totals"]["sites"], 2, "project-owned site remains after session detach: {ov}");
+    let ov_sa = store.overview_json_filtered(&state.browser_pool, None, Some("sa"), None, None);
+    assert_eq!(ov_sa["totals"]["sites"], 0, "detached session no longer sees its site: {ov_sa}");
+    let ov_sb = store.overview_json_filtered(&state.browser_pool, None, Some("sb"), None, None);
+    assert_eq!(ov_sb["totals"]["sites"], 1, "{ov_sb}");
+    assert_eq!(ov_sb["browsers"][0]["sites"][0]["origin"], "https://b.test", "{ov_sb}");
+
+    // `all: true` clears everything that remains.
+    let (st, v) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({"all": true}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn http_clear_session_detaches_shared_site_and_deletes_only_when_unowned() {
+    let dir = TempDir::new("sitemap-http-clear-shared-session");
+    let state = make_web_state(&dir, true);
+    let store = state.browser_pool.sitemap_store();
+    // Two sessions share the same browser instance key / origin, without project attribution.
+    let tag_s1 = Tag { sid: Some("s1"), inst: Some("shared-inst"), tab: None, owner: Some("main") };
+    let tag_s2 = Tag { sid: Some("s2"), inst: Some("shared-inst"), tab: None, owner: Some("main") };
+    let t1 = ingest_traffic_project(
+        &state.traffic, "sh-1", "GET", "https://shared.test/a", "Document", "text/html", 200,
+        "<html>a</html>", tag_s1, 1000, None,
+    );
+    feed_detail(&store, &state.traffic, t1);
+    let t2 = ingest_traffic_project(
+        &state.traffic, "sh-2", "GET", "https://shared.test/b", "Document", "text/html", 200,
+        "<html>b</html>", tag_s2, 2000, None,
+    );
+    feed_detail(&store, &state.traffic, t2);
+    let overview = || store.overview_json(&state.browser_pool, None, None, None);
+    let ov = overview();
+    assert_eq!(ov["totals"]["sites"], 1, "both sessions share one site: {ov}");
+    assert_eq!(ov["browsers"][0]["sites"][0]["origin"], "https://shared.test", "{ov}");
+
+    let app = router(state.clone());
+    // Clearing one session detaches only that session; s2 still owns the site.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"session_id": "s1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cleared"], 1, "{v}");
+    assert_eq!(overview()["totals"]["sites"], 1, "site retained while s2 still uses it");
+    let ov_s1 = store.overview_json_filtered(&state.browser_pool, None, Some("s1"), None, None);
+    assert_eq!(ov_s1["totals"]["sites"], 0, "{ov_s1}");
+    let ov_s2 = store.overview_json_filtered(&state.browser_pool, None, Some("s2"), None, None);
+    assert_eq!(ov_s2["totals"]["sites"], 1, "{ov_s2}");
+    assert_eq!(ov_s2["browsers"][0]["sites"][0]["origin"], "https://shared.test", "{ov_s2}");
+
+    // Clearing the last owning session leaves no ownership -> the site is deleted.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"session_id": "s2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["cleared"].as_u64().unwrap() > 0, "{v}");
+    assert_eq!(overview()["totals"]["sites"], 0, "orphan site removed: {}", overview());
+}
+
+#[tokio::test]
+async fn http_detail_traffic_samples_and_ids_respect_project_and_session_scope() {
+    let dir = TempDir::new("sitemap-http-detail-scope");
+    let state = make_web_state(&dir, true);
+    let store = state.browser_pool.sitemap_store();
+    let tag_a = Tag { sid: Some("sa"), inst: Some("inst-shared"), tab: None, owner: Some("main") };
+    let tag_b = Tag { sid: Some("sb"), inst: Some("inst-shared"), tab: None, owner: Some("main") };
+    let t_a = ingest_traffic_project(
+        &state.traffic, "dt-a", "GET", "https://p.test/api/shared?a=1", "XHR", "application/json",
+        200, "{\"from\":\"a\"}", tag_a, 1000, Some("proj-a"),
+    );
+    feed_detail(&store, &state.traffic, t_a);
+    let t_b = ingest_traffic_project(
+        &state.traffic, "dt-b", "POST", "https://p.test/api/shared?b=2", "XHR", "application/json",
+        201, "{\"from\":\"b\"}", tag_b, 2000, Some("proj-b"),
+    );
+    feed_detail(&store, &state.traffic, t_b);
+
+    let pool = state.browser_pool.clone();
+    let ch = store
+        .children_json(Some(&pool), &children_params("site", "inst-shared", "p.test"))
+        .unwrap();
+    let nodes = ch["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "both entries merge into one endpoint: {ch}");
+    let node_id = nodes[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(nodes[0]["endpoint"]["traffic_ids"], json!([t_b, t_a]));
+
+    let app = router(state.clone());
+    let sample_ids = |v: &Value| -> Vec<u64> {
+        v["traffic_samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_u64().unwrap())
+            .collect()
+    };
+    let fetch = |uri: String| {
+        let app = app.clone();
+        async move { http_json(&app, "GET", &uri, None).await }
+    };
+
+    // No scope: existing behavior (all samples + all traffic_ids, newest first).
+    let (st, det) = fetch(format!("/api/sitemap/detail?node_id={node_id}")).await;
+    assert_eq!(st, StatusCode::OK, "{det}");
+    assert_eq!(sample_ids(&det), vec![t_b, t_a], "{det}");
+    assert_eq!(det["node"]["endpoint"]["traffic_ids"], json!([t_b, t_a]));
+
+    // project_id scope filters both traffic_samples and node.endpoint.traffic_ids.
+    let (st, det_a) = fetch(format!("/api/sitemap/detail?node_id={node_id}&project_id=proj-a")).await;
+    assert_eq!(st, StatusCode::OK, "{det_a}");
+    assert_eq!(sample_ids(&det_a), vec![t_a], "{det_a}");
+    assert_eq!(det_a["node"]["endpoint"]["traffic_ids"], json!([t_a]));
+    let (st, det_b) = fetch(format!("/api/sitemap/detail?node_id={node_id}&project_id=proj-b")).await;
+    assert_eq!(st, StatusCode::OK, "{det_b}");
+    assert_eq!(sample_ids(&det_b), vec![t_b], "{det_b}");
+    assert_eq!(det_b["node"]["endpoint"]["traffic_ids"], json!([t_b]));
+
+    // session_id scope filters the same way.
+    let (st, det_sa) = fetch(format!("/api/sitemap/detail?node_id={node_id}&session_id=sa")).await;
+    assert_eq!(st, StatusCode::OK, "{det_sa}");
+    assert_eq!(sample_ids(&det_sa), vec![t_a], "{det_sa}");
+    assert_eq!(det_sa["node"]["endpoint"]["traffic_ids"], json!([t_a]));
+    let (st, det_sb) = fetch(format!("/api/sitemap/detail?node_id={node_id}&session_id=sb")).await;
+    assert_eq!(st, StatusCode::OK, "{det_sb}");
+    assert_eq!(sample_ids(&det_sb), vec![t_b], "{det_sb}");
+    assert_eq!(det_sb["node"]["endpoint"]["traffic_ids"], json!([t_b]));
+
+    // Combined scope keeps only matching entries; cross-project session is 404 as before.
+    let (st, det_both) = fetch(format!(
+        "/api/sitemap/detail?node_id={node_id}&project_id=proj-a&session_id=sa"
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{det_both}");
+    assert_eq!(sample_ids(&det_both), vec![t_a], "{det_both}");
+    let (st, _) = fetch(format!(
+        "/api/sitemap/detail?node_id={node_id}&project_id=proj-a&session_id=sb"
+    ))
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_clear_scope_matrix_rejects_conflicts_and_isolates_projects() {
+    let dir = TempDir::new("sitemap-http-clear-matrix");
+    let state = make_web_state(&dir, true);
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let proj_a = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Matrix A".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str.clone()),
+            scope: None,
+        })
+        .unwrap();
+    let proj_b = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Matrix B".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str),
+            scope: None,
+        })
+        .unwrap();
+    for (sid, pid) in [("sa", proj_a.id.as_str()), ("sb", proj_b.id.as_str())] {
+        let mut meta = crate::session_meta::SessionMeta::fresh(
+            sid,
+            "sitemap clear session",
+            state.session_dir.to_string_lossy().into_owned(),
+        );
+        meta.project_id = Some(pid.to_string());
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+    }
+    let tag_a = Tag { sid: Some("sa"), inst: Some("inst-a"), tab: Some("t"), owner: Some("main") };
+    let tag_b = Tag { sid: Some("sb"), inst: Some("inst-b"), tab: Some("t"), owner: Some("main") };
+    ingest_traffic_project(
+        &state.traffic, "cm-a", "GET", "https://a.test/home", "Document", "text/html", 200,
+        "<html>", tag_a, 1000, Some(&proj_a.id),
+    );
+    ingest_traffic_project(
+        &state.traffic, "cm-b", "GET", "https://b.test/home", "Document", "text/html", 200,
+        "<html>", tag_b, 2000, Some(&proj_b.id),
+    );
+    let store = state.browser_pool.sitemap_store();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"] == json!(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("web traffic auto-indexed");
+    let sites = || {
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    assert_eq!(sites(), 2);
+    let app = router(state.clone());
+
+    // Nothing specified -> 400 and nothing cleared.
+    let (st, v) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(sites(), 2);
+
+    // all=true combined with project_id -> 400 and nothing cleared.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"all": true, "project_id": proj_a.id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("cannot be combined"), "{v}");
+    assert_eq!(sites(), 2);
+
+    // all=true combined with session_id -> 400 and nothing cleared.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"all": true, "session_id": "sa"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("cannot be combined"), "{v}");
+    assert_eq!(sites(), 2);
+
+    // Conflicting project_id/session_id -> 403 and nothing cleared.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"project_id": proj_a.id, "session_id": "sb"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(sites(), 2);
+
+    // Project-scoped clear removes only that project's site.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"project_id": proj_a.id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["cleared"].as_u64().unwrap_or(0) > 0, "{v}");
+    assert_eq!(sites(), 1);
+    let ov = store.overview_json(&state.browser_pool, None, None, None);
+    assert_eq!(ov["browsers"][0]["sites"][0]["origin"], "https://b.test", "{ov}");
+
+    // all=true alone clears everything that remains.
+    let (st, v) = http_json(
+        &app,
+        "POST",
+        "/api/sitemap/clear",
+        Some(json!({"all": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(sites(), 0);
+}
+
+#[tokio::test]
+async fn http_overview_rejects_invalid_and_conflicting_scope_identifiers() {
+    let dir = TempDir::new("sitemap-overview-scope-validation");
+    let state = make_web_state(&dir, true);
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let proj_a = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Overview A".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd.clone()),
+            scope: None,
+        })
+        .unwrap()
+        .id;
+    let proj_b = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Overview B".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd),
+            scope: None,
+        })
+        .unwrap()
+        .id;
+    for (sid, pid) in [("ov-a", proj_a.as_str()), ("ov-b", proj_b.as_str())] {
+        let mut meta = crate::session_meta::SessionMeta::fresh(
+            sid,
+            "sitemap overview session",
+            state.session_dir.to_string_lossy().into_owned(),
+        );
+        meta.project_id = Some(pid.to_string());
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+    }
+    let app = router(state.clone());
+    for (uri, expected) in [
+        ("/api/sitemap/overview?project_id=../evil".to_string(), StatusCode::BAD_REQUEST),
+        ("/api/sitemap/overview?project_id=no-such-project".to_string(), StatusCode::BAD_REQUEST),
+        ("/api/sitemap/overview?session_id=bad%20id".to_string(), StatusCode::BAD_REQUEST),
+        (
+            format!("/api/sitemap/overview?project_id={proj_a}&session_id=ov-b"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (st, v) = http_json(&app, "GET", &uri, None).await;
+        assert_eq!(st, expected, "{uri}: {v}");
+    }
+    for uri in [
+        format!("/api/sitemap/overview?project_id={proj_a}"),
+        format!("/api/sitemap/overview?session_id=ov-b"),
+        format!("/api/sitemap/overview?project_id={proj_a}&session_id=ov-a"),
+    ] {
+        let (st, v) = http_json(&app, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {v}");
+    }
 }

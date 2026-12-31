@@ -499,10 +499,21 @@ is validated again (this also catches redirects). A violation triggers `Page.sto
 and a JSON-RPC error `Navigation blocked by URL policy: ...`; the page is left on `about:blank`. Browser-internal
 `chrome-error://` pages are ignored.
 
-**Request-level interception (CDP `Fetch`)**: every page session enables `Fetch` at the request stage; each HTTP(S)
-request (subresources, `fetch()`/XHR, form submits, same-process iframes, redirect hops) is paused and validated with the
-same `DomainPolicy` (including `scope`). Disallowed requests fail with `BlockedByClient` before leaving Chrome. Rust also
-re-checks the `url`/`tabs[].url` echoed in every tool result as a defense-in-depth layer (BUG-26).
+**Request-level interception (CDP `Fetch`)**: every attached session enables `Fetch` at the request stage — the
+top-level page plus its auto-attached child targets (cross-origin iframes / OOPIFs, dedicated & shared workers,
+service workers) — and new targets attach paused (`waitForDebuggerOnStart: true`), so their first request cannot race
+`Fetch.enable`: a target is resumed with `Runtime.runIfWaitingForDebugger` only after `Fetch.enable` succeeded, and
+stays paused when interception failed. Every `Fetch.requestPaused` request is validated fail-closed with the same
+`DomainPolicy` (including `scope`): only HTTP(S) URLs that pass are continued — any other scheme or a missing URL is
+failed with `BlockedByClient` before leaving Chrome. WebSocket handshakes cannot be paused by CDP `Fetch`: the
+handshake URL is validated in the `Network.webSocketCreated` handler and violations are reported via `on_blocked`
+(but the handshake itself is not aborted). Rust also re-checks the `url`/`tabs[].url` echoed in every tool result as a
+defense-in-depth layer (BUG-26).
+
+> DNS rebinding note: `DomainPolicy.validate_url` resolves DNS once for its checks while Chrome resolves the hostname
+> again when connecting, so a rebinding resolver can swap the address between check and use. Request-level
+> interception re-validates every request URL but not the resolved address; pinning Chrome's resolution would need a
+> local proxy or `--host-resolver-rules`.
 
 **Interception is a hard gate (fails closed)**: `Fetch.enable` is retried up to 3 times per page session (0.2 s apart).
 If every attempt fails, the session is recorded as *unprotected* (`TrafficCapture.unprotected_sessions()`) and the sidecar
@@ -639,7 +650,7 @@ Environment variables (all optional):
 - **Indices**: selector-map indices are browser-use's selector indices, which in 0.13.14 are **backendNodeIds** (not sequential 1..N); they are document-specific, so identical pages in different tabs (or after a reload) may have different indices, and a legacy DOM capture on a tab can shift them. `elements[].index` always matches `state_text` markers. `state_text` omits some inline text nodes (browser-use serializer); prefer `elements` for structured data.
 - **Multi-agent owner tabs**: owner-scoped state/actions never switch focus, but Chrome-internal side effects: closing the legacy focused tab via owner `close_tab` makes browser-use recover its focus to another tab; a click that opens a new tab (`target=_blank`) keeps the owner bound to its current tab (the new tab is unbound); `type` with owner requires an element index ≥ 1; `download` by index/url inside an owner tab uses the same shared downloads directory. Owner-created tabs are created at `about:blank`, bound, and then navigated once traffic `Network.enable` is ready (so the Document request is captured; one extra about:blank hop vs. `createTarget(url)`). A pinned screencast (`screencast_start` with `owner`/`tab_id`) calls `Target.activateTarget` on that tab because headless Chrome only renders the active tab; `screencast_stop` restores the previously focused tab.
 - **about:blank screensaver**: browser-use's `AboutBlankWatchdog` injects a waiting animation (title `Starting agent <id>...`) into about:blank tabs; `state_text` for non-http(s) pages is the placeholder `Empty DOM tree (you might have to wait for the page to load)`.
-- **Traffic scope**: only top-level `page` targets are attached. OOPIF/cross-origin iframe requests, service workers, WebTransport, `data:`/`blob:` internals are not captured. WebSocket handshakes are not HTTP `traffic` entries (see §6); only frames are reported via `traffic_ws`. New-tab first Document requests can race `Network.enable` (a placeholder `GET` request is synthesized if only the response is seen).
+- **Traffic scope**: without a policy only top-level `page` targets are attached; with an enforcing policy child targets (OOPIF/cross-origin iframes, dedicated/shared workers, service workers) are auto-attached too and covered by request interception (their traffic capture is best-effort). WebTransport and `data:`/`blob:` internals are not captured. WebSocket handshakes are not HTTP `traffic` entries (see §6); only frames are reported via `traffic_ws`. New-tab first Document requests can race `Network.enable` (a placeholder `GET` request is synthesized if only the response is seen).
 - **Streaming HTTP responses** (SSE/long-poll/downloads) emit their `response` notification only when `loadingFinished` fires; until then the entry stays pending in Rust. Large bodies are capped at 262144 bytes; unavailable bodies are `null`.
 - **traffic_ws truncation** cuts the `data` string at 65536 characters (not bytes; for base64 binary frames this may cut a base64 quantum, so decode defensively when `truncated` is true). Frames are emitted per CDP event; no ordering guarantee across sockets beyond arrival order.
 - **Screencast**: uses a third CDP websocket; headless Chrome ignores `maxWidth`/`maxHeight` scaling hints (frames arrive at viewport-derived size). Frames are produced when the page repaints (a static page yields few frames) and only for the active tab. Legacy `screencast_start` (no owner/tab_id) streams the focused tab and follows tab switches triggered through sidecar actions; pinned `screencast_start {owner|tab_id}` activates that tab for streaming and restores the previous active tab on stop.

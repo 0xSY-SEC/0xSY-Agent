@@ -4,7 +4,7 @@ Sidecar-side defense line (the Rust backend performs the same checks before
 calling the sidecar):
 
 * scheme allow-list: ``http``/``https`` only (``about:blank`` allowed where noted)
-* project/session ``scope`` (domains/exclude_domains/cidrs/ports/allow_ip_direct) mirroring
+* project/session ``scope`` (domains/exclude_domains/cidrs/ips/ports/allow_ip_direct) mirroring
   Rust ``src/scope.rs::ScopePolicy``; failures use the unified ``out of scope: ...`` wording
 * ``block_domains`` globs (blocklist takes precedence)
 * non-empty ``allow_domains``: the host must match one of them
@@ -58,6 +58,12 @@ _METADATA_NETWORKS = (
 )
 _BLOCKED_HOSTNAMES = frozenset({"localhost"})
 _METADATA_HOSTNAMES = frozenset({"metadata.google.internal"})
+# NAT64 prefixes whose embedded IPv4 is evaluated like an IPv4 literal (well-known prefix and
+# the local-use prefix; parity with Rust `browser/policy.rs::canonical_ip_for_policy`).
+_NAT64_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
 _DNS_TIMEOUT = 5.0
 _DNS_CACHE_TTL = 30.0
 _DNS_CACHE_MAX = 1024
@@ -82,6 +88,11 @@ def _canonical_ips(ip) -> list:
     sixtofour = getattr(ip, "sixtofour", None)
     if sixtofour is not None:
         candidates.append(sixtofour)
+    if getattr(ip, "version", None) == 6:
+        for network in _NAT64_NETWORKS:
+            if ip in network:
+                candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+                break
     return candidates
 
 
@@ -344,11 +355,35 @@ def _scope_rule_matches(
     return _scope_host_name_matches(pattern, host)
 
 
+_MAX_SCOPE_ENTRIES = 200
+
+
+def _parse_strict_ip(value: str):
+    """Parse a trimmed IP literal the way Rust's ``str::parse::<IpAddr>`` does.
+
+    Unlike :func:`_canonical_scope_ip` this accepts neither brackets nor legacy IPv4
+    shorthands and rejects IPv6 zone identifiers (Rust ``IpAddr`` has no zones).
+    """
+    text = (value or "").strip()
+    if not text or "%" in text:
+        return None
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def _canonical_ip_value(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
 class ScopePolicy:
     """Project/session scope hard gate mirroring Rust ``src/scope.rs::ScopePolicy``.
 
-    ``domains`` and ``cidrs`` both empty means the policy is not enforced (no-op). When
-    enforced every HTTP(S) URL must pass ``check_url``; failures raise
+    ``domains``, ``cidrs`` and ``ips`` all empty means the policy is not enforced (no-op).
+    When enforced every HTTP(S) URL must pass ``check_url``; failures raise
     :class:`UrlBlockedError` with the unified ``out of scope: host `...` (...)`` wording.
     """
 
@@ -360,11 +395,32 @@ class ScopePolicy:
         self.domains = self._string_list(data.get("domains"), "scope.domains")
         self.exclude_domains = self._string_list(data.get("exclude_domains"), "scope.exclude_domains")
         self.cidrs = self._string_list(data.get("cidrs"), "scope.cidrs")
+        self.ips = self._string_list(data.get("ips"), "scope.ips")
         self.ports = self._port_list(data.get("ports"), "scope.ports")
         allow_ip_direct = data.get("allow_ip_direct", False)
         if not isinstance(allow_ip_direct, bool):
             raise ValueError("'scope.allow_ip_direct' must be a boolean")
         self.allow_ip_direct = allow_ip_direct
+        self._validate_entries()
+
+    def _validate_entries(self) -> None:
+        """Mirror Rust ``ScopePolicy::validate`` (entry caps + CIDR/IP syntax)."""
+        if len(self.domains) > _MAX_SCOPE_ENTRIES:
+            raise ValueError(
+                f"scope.domains must be at most {_MAX_SCOPE_ENTRIES} entries"
+            )
+        if len(self.exclude_domains) > _MAX_SCOPE_ENTRIES:
+            raise ValueError(
+                f"scope.exclude_domains must be at most {_MAX_SCOPE_ENTRIES} entries"
+            )
+        for cidr in self.cidrs:
+            if _parse_scope_cidr(cidr) is None:
+                raise ValueError(f"invalid CIDR in scope.cidrs: `{cidr}`")
+        if len(self.ips) > _MAX_SCOPE_ENTRIES:
+            raise ValueError(f"scope.ips must be at most {_MAX_SCOPE_ENTRIES} entries")
+        for ip in self.ips:
+            if _parse_strict_ip(ip) is None:
+                raise ValueError(f"invalid IP in scope.ips: `{ip}`")
 
     @staticmethod
     def _string_list(value: Any, name: str) -> list[str]:
@@ -389,7 +445,7 @@ class ScopePolicy:
 
     @property
     def enforced(self) -> bool:
-        return bool(self.domains) or bool(self.cidrs)
+        return bool(self.domains) or bool(self.cidrs) or bool(self.ips)
 
     def check_url(self, url: str) -> None:
         if not self.enforced:
@@ -430,13 +486,19 @@ class ScopePolicy:
 
         domain_rules = [r for r in (_parse_scope_rule(e) for e in self.domains) if r is not None]
         cidrs = [c for c in (_parse_scope_cidr(e) for e in self.cidrs) if c is not None]
+        explicit_ips = [
+            _canonical_ip_value(ip)
+            for ip in (_parse_strict_ip(entry) for entry in self.ips)
+            if ip is not None
+        ]
 
         if host_ip is not None:
             in_cidr = any(
                 (cidr.version == host_ip.version and host_ip in cidr) for cidr in cidrs
             )
+            in_ips = host_ip in explicit_ips
             in_domains = any(_scope_rule_matches(r, host, host_ip, port) for r in domain_rules)
-            if in_cidr or in_domains:
+            if in_cidr or in_ips or in_domains:
                 return
             in_domains_any_port = any(
                 _scope_rule_matches(r, host, host_ip, None) for r in domain_rules
@@ -520,11 +582,17 @@ class DomainPolicy:
             if allow_about_blank:
                 return "about:blank", ""
             raise UrlBlockedError("about:blank is not allowed for this action")
-        parsed = urlparse(raw)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in ("http", "https"):
-            raise UrlBlockedError(f"URL scheme '{scheme or '?'}' is not allowed (only http/https)")
-        host = _normalize_host(parsed.hostname or "")
+        try:
+            parsed = urlparse(raw)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("http", "https"):
+                raise UrlBlockedError(f"URL scheme '{scheme or '?'}' is not allowed (only http/https)")
+            host = _normalize_host(parsed.hostname or "")
+        except UrlBlockedError:
+            raise
+        except ValueError as exc:
+            # Malformed bracketed IPv6 / invalid authority: fail closed as a policy error.
+            raise UrlBlockedError(f"invalid URL: {exc}") from exc
         if not host:
             raise UrlBlockedError("URL has no host")
         return raw, host
@@ -563,11 +631,20 @@ class DomainPolicy:
         return raw
 
     async def validate_url(self, url: Any, *, allow_about_blank: bool = False) -> str:
-        """Full validation, including DNS resolution checks (fail closed)."""
+        """Full validation, including DNS resolution checks (fail closed).
+
+        Note: DNS is resolved here and Chrome resolves the hostname again when it connects, so
+        a rebinding DNS server can still swap the address between check and use. Request-level
+        interception (``Fetch``) re-validates every request URL; pinning the resolved address
+        for Chrome would require a local proxy / host-resolver rules and is not done today.
+        """
         raw = self.validate_sync(url, allow_about_blank=allow_about_blank)
         if raw == "about:blank":
             return raw
-        host = _normalize_host(urlparse(raw).hostname or "")
+        try:
+            host = _normalize_host(urlparse(raw).hostname or "")
+        except ValueError as exc:
+            raise UrlBlockedError(f"invalid URL: {exc}") from exc
         exact_allowed = is_exact_allow_host(host, self.allow_domains)
         need_dns = _parse_ip(host) is None and (
             (self.block_private and not exact_allowed) or not self.allow_metadata
@@ -601,6 +678,131 @@ class DomainPolicy:
                         f"host '{host}' resolves to blocked private address '{address}' (block_private)"
                     )
         return raw
+
+    # ------------------------------------------------------------------ raw TCP/WebSocket targets
+
+    @staticmethod
+    def _format_probe_url(scheme: str, host: str, port: int, path: str = "/") -> str:
+        literal = f"[{host}]" if ":" in host else host
+        default = 80 if scheme == "http" else 443
+        authority = literal if port == default else f"{literal}:{port}"
+        return f"{scheme}://{authority}{path}"
+
+    @staticmethod
+    def _ws_probe_for_target(ws_url: str, host: str, port: int) -> str | None:
+        """Convert a CDP ``ws://``/``wss://`` URL into an http(s) probe if it targets host:port."""
+        raw = (ws_url or "").strip()
+        lower = raw.lower()
+        if lower.startswith("wss://"):
+            probe, default_port = "https://" + raw[6:], 443
+        elif lower.startswith("ws://"):
+            probe, default_port = "http://" + raw[5:], 80
+        elif lower.startswith("https://"):
+            probe, default_port = raw, 443
+        elif lower.startswith("http://"):
+            probe, default_port = raw, 80
+        else:
+            return None
+        try:
+            parsed = urlparse(probe)
+            ws_host = parsed.hostname or ""
+            ws_port = parsed.port if parsed.port is not None else default_port
+        except ValueError:
+            return None
+        if ws_port != port or not ws_host:
+            return None
+        target_ip = _canonical_scope_ip(host)
+        ws_ip = _canonical_scope_ip(ws_host)
+        if target_ip is not None or ws_ip is not None:
+            if target_ip is None or ws_ip is None or target_ip != ws_ip:
+                return None
+        elif _normalize_host(ws_host) != _normalize_host(host):
+            return None
+        return probe
+
+    async def _resolve_connect_addresses(self, host: str) -> list[str]:
+        cached = self._dns_cache.get(_normalize_host(host))
+        if cached is not None and cached[0] > time.monotonic():
+            return list(cached[1])
+        try:
+            addresses = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, _resolve_host, host),
+                timeout=_DNS_TIMEOUT,
+            )
+        except asyncio.TimeoutError as exc:
+            raise UrlBlockedError(f"DNS resolution timed out for host '{host}'") from exc
+        except Exception as exc:
+            raise UrlBlockedError(f"DNS resolution failed for host '{host}': {exc}") from exc
+        if not addresses:
+            raise UrlBlockedError(f"DNS resolution returned no addresses for host '{host}'")
+        return list(addresses)
+
+    async def validate_connect_target(
+        self, host: str, port: int, *, ws_url: str | None = None
+    ) -> list[str]:
+        """Validate a raw TCP target (e.g. a SOCKS5 CONNECT from Chrome) under this policy.
+
+        HTTP(S) URLs carry scheme and path; a raw connect only has host/port, so both
+        ``http`` and ``https`` probes for that exact authority are tried and either may
+        satisfy scheme-shaped rules (``allow_domains`` URL globs, scope entries). When the
+        browser already told us the WebSocket handshake URL (``ws_url``) that exact URL is
+        validated instead so path-scoped rules behave the same as for HTTP requests. An exact
+        HTTP(S) URL recently announced by CDP for that target is accepted the same way (Fetch
+        already validated it; using it here preserves path-scoped ``allow_domains`` globs).
+
+        Returns the resolved IP address strings to dial. Dialing those pinned addresses
+        (instead of re-resolving the hostname) also closes the DNS-rebinding window for
+        WebSocket/WebTransport-style connections.
+        """
+        if not isinstance(host, str):
+            raise UrlBlockedError("connection target has no host")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise UrlBlockedError("invalid connection target port")
+        raw_host = host.strip()
+        if not raw_host:
+            raise UrlBlockedError("connection target has no host")
+        if (
+            "\\" in raw_host
+            or "/" in raw_host
+            or "@" in raw_host
+            or "%" in raw_host
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw_host)
+        ):
+            raise UrlBlockedError(f"invalid connection target host: {raw_host!r}")
+        if raw_host.startswith("[") and raw_host.endswith("]"):
+            raw_host = raw_host[1:-1]
+        if not raw_host:
+            raise UrlBlockedError("connection target has no host")
+
+        primary = self._ws_probe_for_target(ws_url, raw_host, port) if ws_url else None
+        if primary is not None:
+            probes = [primary]
+        elif port == 443:
+            probes = [
+                self._format_probe_url("https", raw_host, port),
+                self._format_probe_url("http", raw_host, port),
+            ]
+        else:
+            probes = [
+                self._format_probe_url("http", raw_host, port),
+                self._format_probe_url("https", raw_host, port),
+            ]
+
+        errors: list[UrlBlockedError] = []
+        for probe in probes:
+            try:
+                await self.validate_url(probe)
+            except UrlBlockedError as exc:
+                errors.append(exc)
+                continue
+            except Exception as exc:
+                errors.append(UrlBlockedError(f"invalid connection target: {exc}"))
+                continue
+            ip_literal = _parse_ip(raw_host)
+            if ip_literal is not None:
+                return [str(ip_literal)]
+            return await self._resolve_connect_addresses(raw_host)
+        raise errors[0]
 
 
 # --------------------------------------------------------------------------- upload confinement

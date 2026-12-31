@@ -204,9 +204,10 @@ fn is_metadata_ip(ip: &IpAddr) -> bool {
 }
 
 /// Canonicalize an address for SSRF / private-range checks: IPv4-mapped IPv6
-/// (`::ffff:127.0.0.1`) collapses to IPv4 and 6to4 (`2002::/16`) addresses expose their
-/// embedded IPv4 address (`2002:0a00:0001::` -> `10.0.0.1`), matching the Python sidecar
-/// (`security.py::_canonical_ips`). BUG-17.
+/// (`::ffff:127.0.0.1`) collapses to IPv4, 6to4 (`2002::/16`) addresses expose their
+/// embedded IPv4 address (`2002:0a00:0001::` -> `10.0.0.1`) and NAT64 (`64:ff9b::/96`,
+/// `64:ff9b:1::/48`) exposes the embedded IPv4 in the low 32 bits, matching the Python
+/// sidecar (`security.py::_canonical_ips`). BUG-17.
 fn canonical_ip_for_policy(ip: &IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
@@ -219,6 +220,15 @@ fn canonical_ip_for_policy(ip: &IpAddr) -> IpAddr {
                         (segs[1] & 0xff) as u8,
                         (segs[2] >> 8) as u8,
                         (segs[2] & 0xff) as u8,
+                    );
+                    return IpAddr::V4(embedded);
+                }
+                if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                    let embedded = Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
                     );
                     return IpAddr::V4(embedded);
                 }
@@ -572,6 +582,24 @@ mod tests {
             ..Default::default()
         };
         assert!(check_url_policy("http://[2002:a9fe:a9fe::]/", &allow_meta).is_ok());
+    }
+
+    #[test]
+    fn nat64_embedded_ipv4_uses_private_and_metadata_rules() {
+        let strict = BrowserPolicyConfig { block_private: true, ..Default::default() };
+        for url in [
+            "http://[64:ff9b::7f00:1]/",      // NAT64 -> 127.0.0.1
+            "http://[64:ff9b::a00:1]/",       // NAT64 -> 10.0.0.1
+            "http://[64:ff9b::a9fe:a9fe]/",   // NAT64 -> 169.254.169.254 (metadata)
+            "http://[64:ff9b:1::a9fe:a9fe]/", // local-use NAT64 -> metadata
+        ] {
+            assert!(check_url_policy(url, &strict).is_err(), "{url} must be blocked");
+        }
+        // Metadata stays blocked even with block_private=false...
+        let open_local = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        assert!(check_url_policy("http://[64:ff9b::a9fe:a9fe]/", &open_local).is_err());
+        // ...while a public embedded IPv4 is allowed.
+        assert!(check_url_policy("http://[64:ff9b::808:808]/", &strict).is_ok());
     }
 
     #[test]

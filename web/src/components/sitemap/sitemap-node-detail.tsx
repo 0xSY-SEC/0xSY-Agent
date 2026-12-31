@@ -44,6 +44,10 @@ import { cn, copyText, errorMessage, isAbortError } from "@/lib/utils";
 export interface SitemapNodeDetailProps {
   node: SitemapNode;
   sessionId: string | null;
+  /** Current sitemap project scope (`null` = all projects / unset). */
+  projectId?: string | null;
+  /** Current sitemap session scope (`null` = all sessions / unset). */
+  scopeSessionId?: string | null;
   ownerBrowser?: SitemapBrowserMeta | null;
   trace?: AiTraceInfo | null;
   selectedIds: string[];
@@ -86,8 +90,21 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
 }
 
 export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
-  const { node, sessionId, ownerBrowser, trace, selectedIds, getNodeById, onClose } = props;
-  const [detail, setDetail] = React.useState<SitemapNodeDetail | null>(null);
+  const {
+    node,
+    sessionId,
+    projectId = null,
+    scopeSessionId = null,
+    ownerBrowser,
+    trace,
+    selectedIds,
+    getNodeById,
+    onClose,
+  } = props;
+  const [detailState, setDetailState] = React.useState<{ nodeId: string; detail: SitemapNodeDetail } | null>(null);
+  // Render-time guard: only expose detail fetched for the node currently shown, so switching
+  // nodes never flashes the previous node's URL/sources/traffic samples under the new header.
+  const detail = detailState && detailState.nodeId === node.id ? detailState.detail : null;
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
@@ -113,14 +130,16 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
 
   React.useEffect(() => {
     void refreshNonce;
+    const targetNodeId = node.id;
     const controller = new AbortController();
-    // Drop the previous node's detail immediately so its URL/sources are never shown for the new node.
-    setDetail((prev) => (prev && prev.node.id === node.id ? prev : null));
     setLoading(true);
     setError(null);
-    fetchSitemapDetail(node.id, controller.signal)
+    fetchSitemapDetail(targetNodeId, controller.signal, {
+      project_id: projectId,
+      session_id: scopeSessionId,
+    })
       .then((res) => {
-        if (!controller.signal.aborted) setDetail(res);
+        if (!controller.signal.aborted) setDetailState({ nodeId: targetNodeId, detail: res });
       })
       .catch((err) => {
         if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
@@ -129,7 +148,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [node.id, refreshNonce]);
+  }, [node.id, projectId, scopeSessionId, refreshNonce]);
 
   React.useEffect(() => {
     return () => {
@@ -216,6 +235,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
     try {
       await postBrowserViewAction({
         session_id: ownerBrowser?.session_id || sessionId || null,
+        project_id: projectId,
         browser_session: ownerBrowser?.browser_session || null,
         action: "navigate",
         url: resolvedUrl,
@@ -226,14 +246,19 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
     } finally {
       setOpenBusy(false);
     }
-  }, [isHttpUrl, openBusy, ownerBrowser, sessionId, resolvedUrl]);
+  }, [isHttpUrl, openBusy, ownerBrowser, sessionId, projectId, resolvedUrl]);
 
   const handleReplay = React.useCallback(async () => {
     if (trafficIds.length === 0 || replayBusy) return;
     const startedNodeId = node.id;
     setReplayBusy(true);
     try {
-      const res = await replaySitemapTraffic(trafficIds[0]);
+      // Traffic samples don't carry per-entry ownership; forward the current sitemap scope (the
+      // caller scope the backend replay endpoint expects) when one is selected.
+      const res = await replaySitemapTraffic(trafficIds[0], undefined, {
+        project_id: projectId,
+        session_id: scopeSessionId,
+      });
       if (nodeIdRef.current !== startedNodeId) return;
       const r = res.response;
       const ms = r.duration_ms !== null ? `${Math.round(r.duration_ms)} ms` : "—";
@@ -252,7 +277,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
     } finally {
       setReplayBusy(false);
     }
-  }, [trafficIds, replayBusy, node.id]);
+  }, [trafficIds, replayBusy, node.id, projectId, scopeSessionId]);
 
   const handleSendAi = React.useCallback(async () => {
     if (sendBusy) return;
@@ -260,13 +285,16 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
     try {
       const targets = collectTargetNodes();
       const preset = detail && detail.node.id === node.id ? { nodeId: node.id, detail } : null;
-      await sendSitemapNodesToAi(targets, preset);
+      await sendSitemapNodesToAi(targets, preset, undefined, {
+        project_id: projectId,
+        session_id: scopeSessionId,
+      });
     } catch (err) {
       toast.error("发送给 AI 失败", { description: errorMessage(err) });
     } finally {
       setSendBusy(false);
     }
-  }, [sendBusy, collectTargetNodes, detail, node.id]);
+  }, [sendBusy, collectTargetNodes, detail, node.id, projectId, scopeSessionId]);
 
   const targetNodes = collectTargetNodes();
   const dragNodes = targetNodes.length > 0 ? targetNodes : [node];

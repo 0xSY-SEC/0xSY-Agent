@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 
-function RestartBadge() {
+export function RestartBadge() {
   return (
     <span
       className="inline-flex h-control-xs items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] leading-none font-normal text-amber-700 dark:text-amber-300"

@@ -61,6 +61,8 @@ interface AppStoreValue {
   sessionsLoading: boolean;
   /** Non-null when the backend could not be reached. */
   error: string | null;
+  /** Backend-provided reason for the latest failed project session-list request (400/403 etc.). */
+  sessionsErrorDetail: string | null;
   /** True when the latest `/api/meta` fetch failed (even if an older `meta` snapshot is kept). */
   metaError: boolean;
   /** Error detail from the latest failed `/api/meta` fetch. */
@@ -130,6 +132,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [metaError, setMetaError] = React.useState(false);
   const [metaErrorDetail, setMetaErrorDetail] = React.useState<string | null>(null);
   const [sessionsError, setSessionsError] = React.useState(false);
+  const [sessionsErrorDetail, setSessionsErrorDetail] = React.useState<string | null>(null);
   const [projectsError, setProjectsError] = React.useState(false);
   const [activeChatSessionId, setActiveChatSessionId] = React.useState<string | null>(null);
   const [runningSessionId, setRunningSessionId] = React.useState<string | null>(null);
@@ -296,6 +299,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     if (!projectId) {
       setSessions([]);
       setSessionsError(false);
+      setSessionsErrorDetail(null);
       setSessionsLoading(false);
       return [];
     }
@@ -326,11 +330,15 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           ),
         );
         setSessionsError(false);
+        setSessionsErrorDetail(null);
         return next;
-      } catch {
+      } catch (err) {
         if (seq !== sessionsSeqRef.current) return joinLatest();
+        // A 400/403 for the project the user already switched away from is stale: discard it
+        // silently instead of showing an error for the new project.
         if (activeProjectIdRef.current !== projectId) return null;
         setSessionsError(true);
+        setSessionsErrorDetail(errorMessage(err));
         return null;
       } finally {
         if (seq === sessionsSeqRef.current) setSessionsLoading(false);
@@ -378,6 +386,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         sessionsSeqRef.current += 1;
         setSessions([]);
         setSessionsError(false);
+        setSessionsErrorDetail(null);
         setSessionsLoading(Boolean(id));
       }
     },
@@ -623,6 +632,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       projectsLoading,
       sessionsLoading,
       error,
+      sessionsErrorDetail,
       metaError,
       metaErrorDetail,
       refreshMeta,
@@ -664,6 +674,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       projectsLoading,
       sessionsLoading,
       error,
+      sessionsErrorDetail,
       metaError,
       metaErrorDetail,
       refreshMeta,

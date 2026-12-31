@@ -253,6 +253,9 @@ impl SearchEngine {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(providers::BROWSER_UA)
+            // Never follow provider redirects automatically: a redirect could bounce a search
+            // request to a private/metadata host without any URL policy check.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let health = HealthStore::new(crate::config::oxsy_home_dir().map(|p| p.join("search_health.json")));
@@ -428,6 +431,12 @@ impl SearchEngine {
         let timeout_dur = if keyed { Duration::from_secs(12) } else { Duration::from_secs(8) };
 
         shared.begin_call(id, keyed);
+        if let Some(base_url) = cred.base_url.as_deref()
+            && let Err(err) = providers::validate_search_endpoint(base_url)
+        {
+            shared.finish_call(id);
+            return self.record_call_error(id, err, keyed);
+        }
         let call_result = tokio::time::timeout(
             timeout_dur,
             prov.search(req, &cred, &self.inner.http),

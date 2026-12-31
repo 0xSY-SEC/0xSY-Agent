@@ -236,12 +236,18 @@ function PanelModeSwitch({
 function SitemapPanelInner(props: SitemapPanelProps) {
   const { sessionId, embedded = false, onRequestFloat, onRequestDock, onClose } = props;
 
-  const { projects, activeProjectId } = useAppStore();
+  const { projects, sessions, activeProjectId } = useAppStore();
   // Scope & filter state
   const [scope, setScope] = React.useState<"session" | "all">(sessionId ? "session" : "all");
   const activeSessionId = scope === "session" && sessionId ? sessionId : null;
   const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const filterProjectId = resolveProjectFilterId(projectFilter, activeProjectId);
+  /** The session's own project (not the sitemap filter token) for session-scoped endpoints. */
+  const sessionProjectId = React.useMemo(() => {
+    if (!sessionId) return activeProjectId;
+    const listed = sessions.find((session) => session.id === sessionId)?.project_id?.trim();
+    return listed || activeProjectId || null;
+  }, [sessions, sessionId, activeProjectId]);
   const [displayMode, setDisplayMode] = React.useState<"tree" | "list" | "graph">("tree");
   const [treeBy, setTreeBy] = React.useState<"dir" | "js">("dir");
   const [browserFilter, setBrowserFilter] = React.useState("");
@@ -271,7 +277,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   // lightweight `/topology` snapshot once per session (also providing the node count for
   // auto-selection) and only keeps the SSE stream open while the topology view is visible,
   // avoiding a second long-lived SSE competing with the AI trace stream.
-  const topologyState = useSessionTopology(sessionId, panelMode === "topology");
+  const topologyState = useSessionTopology(sessionId, panelMode === "topology", sessionProjectId);
   const topologyNodeCount = topologyState.topology?.nodes.length ?? 0;
 
   // Overview & lazy tree state
@@ -287,6 +293,11 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const [overviewEnabled, setOverviewEnabled] = React.useState(true);
   const [overviewLoading, setOverviewLoading] = React.useState(false);
   const [overviewError, setOverviewError] = React.useState<string | null>(null);
+  /** Scope key (`session|project`) whose overview data is currently loaded; null while loading. */
+  const [overviewScopeKey, setOverviewScopeKey] = React.useState<string | null>(null);
+  const overviewScopeKeyNow = `${activeSessionId ?? "all"}|${filterProjectId ?? "all"}`;
+  const overviewScopeKeyRef = React.useRef(overviewScopeKeyNow);
+  overviewScopeKeyRef.current = overviewScopeKeyNow;
   const [expanded, setExpanded] = React.useState<Record<string, boolean>>({});
   const [childrenByParent, setChildrenByParent] = React.useState<Record<string, SitemapNode[]>>({});
   const [childMeta, setChildMeta] = React.useState<Record<string, ChildPageMeta>>({});
@@ -319,6 +330,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   });
   const overviewReqRef = React.useRef(0);
   const overviewCtrlRef = React.useRef<AbortController | null>(null);
+  const overviewScopeIdRef = React.useRef<string>("");
+  const fitTimerRef = React.useRef<number | null>(null);
   const refreshSeqRef = React.useRef(0);
   const autoExpandKeyRef = React.useRef<string>("");
   const autoExpandedOnceRef = React.useRef(false);
@@ -374,6 +387,10 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       mountCtrlRef.current = null;
       overviewCtrlRef.current?.abort();
       overviewCtrlRef.current = null;
+      if (fitTimerRef.current !== null) {
+        window.clearTimeout(fitTimerRef.current);
+        fitTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -498,7 +515,9 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           if (endpointChildren) {
             pendingAutoFitRef.current = false;
             const focus = [parent.id, ...nextList.slice(0, 6).map((c) => c.id)];
-            window.setTimeout(() => {
+            if (fitTimerRef.current !== null) window.clearTimeout(fitTimerRef.current);
+            fitTimerRef.current = window.setTimeout(() => {
+              fitTimerRef.current = null;
               if (!mountedRef.current) return;
               setFitFocusIds(focus);
               setFitSignal((s) => s + 1);
@@ -509,23 +528,29 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         }
       } catch (err) {
         if (!mountedRef.current || signal.aborted || isAbortError(err)) return;
+        // Filters/scope changed while this children request was in flight: never surface its error.
+        if (filterRef.current.querySig !== reqSig) return;
         if (mode !== "merge") {
           toast.error("加载子节点失败", { description: errorMessage(err) });
         }
       } finally {
-        loadingParentsRef.current.delete(parent.id);
-        if (mountedRef.current) {
-          setLoadingParents((prev) => ({ ...prev, [parent.id]: false }));
-          const currentSig = filterRef.current.querySig;
-          // Self-heal when filters changed during a single-flight request: the effect could not
-          // start the new request while this parent was busy, so issue it now.
-          if (
-            currentSig !== reqSig &&
-            expandedRef.current[parent.id] &&
-            sigStateRef.current.loaded.get(parent.id) !== currentSig &&
-            sigStateRef.current.attempted.get(parent.id) !== currentSig
-          ) {
-            void loadChildren(parent, { mode: "replace" });
+        // A clear/scope switch rotates the controller: an aborted request must not touch the
+        // loading lock or state owned by requests started after it.
+        if (signal === mountCtrlRef.current?.signal) {
+          loadingParentsRef.current.delete(parent.id);
+          if (mountedRef.current) {
+            setLoadingParents((prev) => ({ ...prev, [parent.id]: false }));
+            const currentSig = filterRef.current.querySig;
+            // Self-heal when filters changed during a single-flight request: the effect could not
+            // start the new request while this parent was busy, so issue it now.
+            if (
+              currentSig !== reqSig &&
+              expandedRef.current[parent.id] &&
+              sigStateRef.current.loaded.get(parent.id) !== currentSig &&
+              sigStateRef.current.attempted.get(parent.id) !== currentSig
+            ) {
+              void loadChildren(parent, { mode: "replace" });
+            }
           }
         }
       }
@@ -536,6 +561,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const loadOverview = React.useCallback(
     async (opts?: { silent?: boolean }): Promise<boolean> => {
       const silent = opts?.silent === true;
+      const scopeKey = `${activeSessionId ?? "all"}|${filterProjectId ?? "all"}`;
       const reqId = ++overviewReqRef.current;
       overviewCtrlRef.current?.abort();
       const controller = new AbortController();
@@ -547,6 +573,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           controller.signal,
         );
         if (!mountedRef.current || reqId !== overviewReqRef.current || controller.signal.aborted) return false;
+        // Scope changed while this overview request was in flight: discard the stale result.
+        if (overviewScopeKeyRef.current !== scopeKey) return false;
         const tree = overviewToTreeNodes(raw);
         setBrowsers(tree.browsers);
         const siteObj: Record<string, SitemapNode[]> = {};
@@ -555,6 +583,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         setTotals(tree.totals);
         setOverviewEnabled(tree.enabled);
         setOverviewError(null);
+        setOverviewScopeKey(scopeKey);
 
         for (const b of tree.browsers) {
           const bCtx: NodeContextInfo = {
@@ -602,6 +631,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         return true;
       } catch (err) {
         if (!mountedRef.current || reqId !== overviewReqRef.current || isAbortError(err)) return false;
+        // A 403 (or any failure) from a superseded session/project scope is discarded silently.
+        if (overviewScopeKeyRef.current !== scopeKey) return false;
         if (!silent) setOverviewError(errorMessage(err));
         return false;
       } finally {
@@ -616,6 +647,21 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   // Initial load + reload on scope or browser instance filter change. Scope changes also drop the
   // lazy child-node cache so children from the previous session/project/browser never linger.
   React.useEffect(() => {
+    if (fitTimerRef.current !== null) {
+      window.clearTimeout(fitTimerRef.current);
+      fitTimerRef.current = null;
+    }
+    const scopeId = `${activeSessionId ?? "all"}|${filterProjectId ?? "all"}`;
+    if (overviewScopeIdRef.current !== scopeId) {
+      // Scope changed: drop the previous session/project's overview data immediately so it is
+      // never shown or interacted with while the new overview is loading (or if it fails).
+      overviewScopeIdRef.current = scopeId;
+      setBrowsers([]);
+      setSitesByBrowser({});
+      setTotals({ browsers: 0, sites: 0, scripts: 0, endpoints: 0, hidden: 0 });
+      setOverviewError(null);
+      setOverviewScopeKey(null);
+    }
     childrenByParentRef.current = {};
     childMetaRef.current = {};
     sigStateRef.current.attempted.clear();
@@ -633,7 +679,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     autoExpandKeyRef.current = "";
     autoExpandedOnceRef.current = false;
     void loadOverview();
-  }, [loadOverview, applyExpanded]);
+  }, [activeSessionId, filterProjectId, loadOverview, applyExpanded]);
 
   const handleSelectPanelMode = React.useCallback(
     (mode: "web" | "topology" | "intel") => {
@@ -657,10 +703,19 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   React.useEffect(() => {
     if (manualModeRef.current) return;
     if (!sessionId) return;
+    if (overviewScopeKey !== overviewScopeKeyNow) return;
     if (overviewLoading || overviewError || !sitemapOverviewEmpty) return;
     if (topologyNodeCount === 0) return;
     setPanelModeState({ sessionId, mode: "topology" });
-  }, [sessionId, sitemapOverviewEmpty, overviewLoading, overviewError, topologyNodeCount]);
+  }, [
+    sessionId,
+    sitemapOverviewEmpty,
+    overviewLoading,
+    overviewError,
+    overviewScopeKey,
+    overviewScopeKeyNow,
+    topologyNodeCount,
+  ]);
 
   // Switching views resets transient detail/selection so tree/list and graph selections stay coherent.
   const prevDisplayModeRef = React.useRef(displayMode);
@@ -877,6 +932,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   React.useEffect(() => {
     if (!pendingAutoFitRef.current || treeModel.records.length === 0) return;
     pendingAutoFitRef.current = false;
+    pendingFitParentRef.current = null;
     const timer = window.setTimeout(() => {
       if (mountedRef.current) setFitSignal((s) => s + 1);
     }, 180);
@@ -894,11 +950,17 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       const isOpen = Boolean(expandedRef.current[nodeId]);
       if (!isOpen) {
         pendingAutoFitRef.current = true;
-        pendingFitParentRef.current = nodeId;
         const sig = filterRef.current.querySig;
         sigStateRef.current.attempted.delete(nodeId);
         const hasLoaded = sigStateRef.current.loaded.get(nodeId) === sig;
-        if (!hasLoaded) void loadChildren(target, { mode: "replace" });
+        if (!hasLoaded) {
+          pendingFitParentRef.current = nodeId;
+          void loadChildren(target, { mode: "replace" });
+        } else {
+          // Already loaded (expand with no request): do not leave a stale pending parent that a
+          // later SSE merge / load-more would mistake for a fresh expansion.
+          pendingFitParentRef.current = null;
+        }
       }
       applyExpanded((prev) => ({ ...prev, [nodeId]: !isOpen }));
     },
@@ -1070,6 +1132,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       while (!controller.signal.aborted) {
         try {
           await openSessionEvents(sessionId, {
+            projectId: sessionProjectId,
             signal: controller.signal,
             onOpen: () => {
               if (!controller.signal.aborted) setAiTraceConnected(true);
@@ -1092,7 +1155,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       cancelled = true;
       controller.abort();
     };
-  }, [sessionId, showAiTrace, panelMode]);
+  }, [sessionId, showAiTrace, panelMode, sessionProjectId]);
 
   // Recompute node positions/traces object periodically? Keep trace glow edges fresh with a lightweight tick.
   const [traceTick, setTraceTick] = React.useState(0);
@@ -1215,7 +1278,10 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     if (batchBusy || selectedRealNodes.length === 0) return;
     setBatchBusy(true);
     try {
-      await sendSitemapNodesToAi(selectedRealNodes);
+      await sendSitemapNodesToAi(selectedRealNodes, undefined, undefined, {
+        project_id: filterProjectId,
+        session_id: activeSessionId,
+      });
     } catch (err) {
       toast.error("发送给 AI 失败", { description: errorMessage(err) });
     } finally {
@@ -1233,16 +1299,49 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const handleClear = async () => {
     if (clearBusy) return;
     const scopedProjectId = filterProjectId ?? undefined;
-    const confirmText = scopedProjectId
-      ? "确定清空当前项目的路径图索引数据吗？不会删除原始抓包记录，其它项目数据不受影响。"
-      : "确定清空全部项目的路径图索引数据吗？不会删除原始抓包记录。";
+    // The panel shows the intersection of the active session and project scopes, so forward
+    // BOTH when present (backend clears the intersection). A browser filter alone is not a valid
+    // backend scope (it can only narrow a project/session clear).
+    const scopedSessionId = activeSessionId ?? undefined;
+    if (!scopedProjectId && !scopedSessionId && browserFilter) {
+      toast.error("无法按浏览器实例清空", {
+        description: "请先选择项目或会话范围，或清除浏览器过滤后再清空全部项目",
+      });
+      return;
+    }
+    const browserPart = browserFilter ? `（浏览器实例 ${browserFilter}）` : "";
+    let confirmText: string;
+    if (scopedProjectId && scopedSessionId) {
+      confirmText = `确定清空当前项目下当前会话${browserPart}的路径图索引数据吗？不会删除原始抓包记录，只清空该项目下当前会话的数据，该项目下其它会话不受影响。`;
+    } else if (scopedProjectId) {
+      confirmText = `确定清空当前项目下所有会话${browserPart}的路径图索引数据吗？不会删除原始抓包记录，会清空该项目下所有会话的数据，其它项目不受影响。`;
+    } else if (scopedSessionId) {
+      confirmText = `确定清空当前会话${browserPart}的路径图索引数据吗？不会删除原始抓包记录，其它会话的数据不受影响。`;
+    } else {
+      confirmText = "确定清空全部项目的路径图索引数据吗？不会删除原始抓包记录。";
+    }
     if (!window.confirm(confirmText)) return;
     setClearBusy(true);
     try {
-      const params: { browser_instance?: string; project_id?: string } = {};
-      if (browserFilter) params.browser_instance = browserFilter;
+      const params: { browser_instance?: string; project_id?: string; session_id?: string; all?: boolean } = {};
       if (scopedProjectId) params.project_id = scopedProjectId;
+      if (scopedSessionId) params.session_id = scopedSessionId;
+      if (browserFilter) params.browser_instance = browserFilter;
+      if (!scopedProjectId && !scopedSessionId) {
+        // No project/session/browser scope selected: explicit confirmation clears all projects.
+        params.all = true;
+      }
       const res = await clearSitemap(params);
+      // Abort in-flight children requests and rotate the controller so a pre-clear response can
+      // never write the cleared children back after this point.
+      mountCtrlRef.current?.abort();
+      mountCtrlRef.current = new AbortController();
+      loadingParentsRef.current.clear();
+      setLoadingParents({});
+      if (fitTimerRef.current !== null) {
+        window.clearTimeout(fitTimerRef.current);
+        fitTimerRef.current = null;
+      }
       childrenByParentRef.current = {};
       childMetaRef.current = {};
       setChildrenByParent({});
@@ -1255,6 +1354,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       autoExpandKeyRef.current = "";
       autoExpandedOnceRef.current = false;
       pendingAutoFitRef.current = false;
+      pendingFitParentRef.current = null;
       setDetailNodeId(null);
       setSelectedNodeIds([]);
       setExtraNodes({});
@@ -1930,6 +2030,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
               <SitemapNodeDetailPanel
                 node={detailNode}
                 sessionId={sessionId}
+                projectId={filterProjectId}
+                scopeSessionId={activeSessionId}
                 ownerBrowser={detailOwnerBrowser}
                 trace={showAiTrace ? (aiTrace[detailNode.id] ?? null) : null}
                 selectedIds={selectedNodeIds}

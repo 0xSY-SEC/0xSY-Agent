@@ -18,9 +18,9 @@ pub use definition::{
     SkillContext, SkillDefinition, SkillSource, load_skill_file, parse_skill_markdown,
 };
 pub use expansion::{
-    SHELL_EMBED_TIMEOUT, expand_skill, expand_skill_with_shell,
+    SHELL_EMBED_TIMEOUT, expand_cli_slash_command, expand_skill, expand_skill_with_shell,
     expand_skill_with_shell_with_traffic, expand_slash_command,
-    expand_slash_command_with_traffic, parse_slash_invocation,
+    expand_slash_command_guarded, expand_slash_command_with_traffic, parse_slash_invocation,
 };
 pub use registry::{
     COMMIT_SKILL_NAME, DEFAULT_SKILL_LISTING_CHAR_BUDGET, LISTING_TRUNCATION_NOTE,

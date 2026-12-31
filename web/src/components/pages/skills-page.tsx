@@ -56,12 +56,18 @@ const BUILTIN_SKILL_META: Record<string, BuiltinSkillMeta> = {
     ],
     note: "内置技能：多来源在线调研并整理带引用的结论。",
   },
+  "js-attack-surface": {
+    label: "JS 攻击面测绘",
+    allowedTools: ["agent", "task_output", "send_message", "blackboard", "site_map"],
+    note: "内置技能：从页面 JS 情报测绘攻击面与接口入口。",
+  },
 };
 
 type SourceFilter = "all" | "builtin" | "custom";
 
 function isBuiltinSkill(skill: ToolInfo): boolean {
-  return skill.name in BUILTIN_SKILL_META;
+  // `Object.hasOwn` avoids matching Object.prototype keys (constructor / toString / __proto__).
+  return Object.hasOwn(BUILTIN_SKILL_META, skill.name);
 }
 
 function skillSourceLabel(skill: ToolInfo): string {
@@ -87,7 +93,7 @@ function SkillDetailSheet({
   );
 
   if (!skill) return null;
-  const builtin = BUILTIN_SKILL_META[skill.name];
+  const builtin = Object.hasOwn(BUILTIN_SKILL_META, skill.name) ? BUILTIN_SKILL_META[skill.name] : undefined;
   const slashCommand = `/${skill.name}`;
   const toolInput = JSON.stringify({ name: skill.name }, null, 2);
 

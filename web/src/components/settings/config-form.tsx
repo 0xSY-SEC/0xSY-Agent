@@ -1,6 +1,17 @@
 "use client";
 
-import { Brain, ListRestart, Loader2, RotateCcw, Save, ShieldCheck, Terminal } from "lucide-react";
+import {
+  Brain,
+  ListRestart,
+  Loader2,
+  Radar,
+  RotateCcw,
+  Save,
+  ScrollText,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+} from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import {
@@ -18,14 +29,15 @@ import {
   setModelLimitOverride,
   validateDraft,
 } from "@/components/settings/draft";
-import { NumberInputField, SwitchField } from "@/components/settings/fields";
+import { NumberInputField, RestartBadge, SwitchField } from "@/components/settings/fields";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { ApiError, getModelLimits } from "@/lib/api";
-import { type AppConfig, type ConfigPatch, updateConfig } from "@/lib/config-api";
+import { type AppConfig, type ConfigPatch, RISK_GATE_LEVEL_OPTIONS, updateConfig } from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
 import type { ModelInfo } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
@@ -48,9 +60,23 @@ const RESTART_REQUIRED_LABELS: Record<string, string> = {
   browser_headless: "无头浏览器",
   browser_idle_timeout_ms: "浏览器空闲回收超时",
   browser_block_private: "内网地址拦截",
+  log_retention_days: "日志保留天数",
 };
 
 const EMPTY_MODELS: ModelInfo[] = [];
+
+/** All dangerous-operation categories intercepted by the risk gate (mirrors `src/tools/risk.rs`). */
+const RISK_GATE_CATEGORY_ITEMS = [
+  { code: "delete", label: "删除" },
+  { code: "move", label: "移动 / 重命名" },
+  { code: "overwrite", label: "覆盖 / 截断" },
+  { code: "disk", label: "磁盘 / 分区" },
+  { code: "remote_destructive", label: "远程破坏性操作" },
+  { code: "sql", label: "数据库破坏性语句" },
+  { code: "vcs", label: "版本库破坏性操作" },
+  { code: "permissions", label: "权限 / 所有者变更" },
+  { code: "interpreted", label: "解释执行 / 无法解析的命令" },
+] as const;
 
 /** Friendly labels for `/api/model-limits` `source` values. */
 const MODEL_LIMIT_SOURCE_LABELS: Record<string, string> = {
@@ -117,6 +143,14 @@ export function ConfigForm({
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [serverFieldErrors, setServerFieldErrors] = React.useState<Partial<Record<string, string>>>({});
+  /**
+   * Settings that need a restart (or a freshly started browser) according to the latest
+   * `PUT /api/config` response (`restart_required`). `browser_headless` is shown by default
+   * because it only applies to newly started browser instances.
+   */
+  const [restartRequiredKeys, setRestartRequiredKeys] = React.useState<Set<string>>(
+    () => new Set(["browser_headless"]),
+  );
 
   // Model-limit override editing + auto-fill lookup state (模型与推理 card).
   const [limitEdit, setLimitEdit] = React.useState<{
@@ -296,7 +330,8 @@ export function ConfigForm({
       setSnapshot(nextSnapshot);
       setDraft(draftFromConfig(nextSnapshot));
       setLimitEdit(null);
-      const restart = serverConfig.restart_required ?? [];
+      const restart = (serverConfig.restart_required ?? []).filter((key) => key !== "risk_gate");
+      setRestartRequiredKeys(new Set(restart));
       const restartLabels = restart.map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
       // Fields are optional on older backends: missing runtime_updated keeps the legacy wording.
       const runtimeUpdated = serverConfig.runtime_updated;
@@ -527,8 +562,8 @@ export function ConfigForm({
               min={NUMERIC_FIELD_LIMITS.max_tokens.min}
               value={draft.max_tokens}
               error={errors.max_tokens}
-              restartRequired
-              hint="单次模型回复的最大输出 token 数，整数 ≥ 256；共享 provider 已创建，需重启服务生效。"
+              restartRequired={restartRequiredKeys.has("max_tokens")}
+              hint="单次模型回复的最大输出 token 数，整数 ≥ 256。"
               onChange={(value) => patchDraft("max_tokens", value)}
             />
           </div>
@@ -551,12 +586,7 @@ export function ConfigForm({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Label htmlFor="cfg-models">备用模型链</Label>
-                <span
-                  className="inline-flex h-control-xs items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] leading-none font-normal text-amber-700 dark:text-amber-300"
-                  title="保存后需重启 oxsy web 才能生效"
-                >
-                  需重启
-                </span>
+                {restartRequiredKeys.has("llm_fallback_models") ? <RestartBadge /> : null}
               </div>
               <span className="font-mono text-[11px] text-muted-foreground/80">逗号分隔</span>
             </div>
@@ -570,7 +600,7 @@ export function ConfigForm({
               onChange={(event) => patchDraft("llm_models_text", event.target.value)}
             />
             <p className="text-xs text-muted-foreground">
-              主模型失败时按顺序尝试的备用模型 ID 列表；多个模型用英文逗号分隔，留空表示不使用备用模型。需重启服务生效。
+              主模型失败时按顺序尝试的备用模型 ID 列表；多个模型用英文逗号分隔，留空表示不使用备用模型。
             </p>
           </div>
         </CardContent>
@@ -619,7 +649,120 @@ export function ConfigForm({
         </CardContent>
       </Card>
 
-      {/* 3. 上下文与压缩 */}
+      {/* 3. 危险操作拦截 */}
+      <Card className="gap-0 py-0" data-testid="cfg-risk-gate-section">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldAlert className="size-icon text-muted-foreground" />
+            危险操作拦截
+          </CardTitle>
+          <CardDescription>在工具执行前拦截删除、移动、覆盖等危险操作，并要求确认</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-x-6 gap-y-5 px-5 py-5 md:grid-cols-2">
+          <div className="md:col-span-2">
+            <SwitchField
+              id="cfg-risk-gate-enabled"
+              label="启用危险操作拦截（risk_gate.enabled）"
+              description={
+                draft.risk_gate_enabled
+                  ? "删除、移动、覆盖等危险操作执行前需要确认。关闭后，移动和覆盖类操作不再确认；删除类操作始终需要确认。"
+                  : "当前已关闭：移动和覆盖类操作不再确认，删除类操作仍然需要确认。计划模式和不询问模式下，被拦截的操作直接拒绝。"
+              }
+              checked={draft.risk_gate_enabled}
+              onCheckedChange={(checked) => patchDraft("risk_gate_enabled", checked)}
+            />
+          </div>
+
+          <div className="space-y-2 md:max-w-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-risk-gate-level">严格程度</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">risk_gate.level</span>
+            </div>
+            <Select
+              value={draft.risk_gate_level}
+              onValueChange={(value) => patchDraft("risk_gate_level", value as ConfigDraft["risk_gate_level"])}
+            >
+              <SelectTrigger id="cfg-risk-gate-level" aria-invalid={Boolean(errors.risk_gate_level)} className="w-full">
+                <SelectValue placeholder="选择严格程度" />
+              </SelectTrigger>
+              <SelectContent>
+                {RISK_GATE_LEVEL_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {errors.risk_gate_level ? (
+              <p role="alert" className="text-xs text-destructive">
+                {errors.risk_gate_level}
+              </p>
+            ) : (
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                只拦高风险：删除与高风险操作需要确认；拦高和中风险（推荐）：还包括覆盖、权限变更、数据库语句等；拦截所有写操作：无法解析的命令也会要求确认。
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-2 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-risk-gate-exempt-paths">免确认路径</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">risk_gate.exempt_paths</span>
+            </div>
+            <Textarea
+              id="cfg-risk-gate-exempt-paths"
+              rows={4}
+              value={draft.risk_gate_exempt_paths_text}
+              placeholder={"/tmp/scratch\n/workspace/build-output"}
+              aria-invalid={Boolean(errors.risk_gate_exempt_paths)}
+              aria-describedby={
+                errors.risk_gate_exempt_paths ? "cfg-risk-gate-exempt-paths-error" : "cfg-risk-gate-exempt-paths-hint"
+              }
+              className="font-mono text-xs"
+              onChange={(event) => patchDraft("risk_gate_exempt_paths_text", event.target.value)}
+            />
+            {errors.risk_gate_exempt_paths ? (
+              <p id="cfg-risk-gate-exempt-paths-error" role="alert" className="text-xs text-destructive">
+                {errors.risk_gate_exempt_paths}
+              </p>
+            ) : (
+              <p id="cfg-risk-gate-exempt-paths-hint" className="text-xs leading-relaxed text-muted-foreground">
+                每行一个绝对路径（以 /
+                开头），命中这些路径前缀的移动、覆盖类操作不再确认；删除类操作始终需要确认。留空表示没有免确认路径。
+              </p>
+            )}
+          </div>
+
+          <div
+            className="rounded-md border border-border/60 bg-muted/20 px-4 py-3 text-xs md:col-span-2"
+            data-testid="cfg-risk-gate-categories"
+          >
+            <p className="font-medium text-foreground">被拦截的操作类别</p>
+            <ul className="mt-2 flex flex-wrap gap-1.5">
+              {RISK_GATE_CATEGORY_ITEMS.map((item) => (
+                <li
+                  key={item.code}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/60 px-2.5 py-0.5 text-[11px] text-muted-foreground"
+                >
+                  <span className="text-foreground">{item.label}</span>
+                  <span className="font-mono text-[10px] text-muted-foreground/80">{item.code}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-3 leading-relaxed text-muted-foreground">
+              计划模式和不询问模式下，被拦截的操作直接拒绝。保存后立即生效。
+            </p>
+          </div>
+
+          {errors.risk_gate ? (
+            <p role="alert" className="text-xs text-destructive md:col-span-2">
+              {errors.risk_gate}
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      {/* 4. 上下文与压缩 */}
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="text-base">上下文与压缩</CardTitle>
@@ -669,7 +812,7 @@ export function ConfigForm({
         </CardContent>
       </Card>
 
-      {/* 4. Shell 与浏览器 */}
+      {/* 5. Shell 与浏览器 */}
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -696,30 +839,87 @@ export function ConfigForm({
             min={NUMERIC_FIELD_LIMITS.browser_idle_timeout_ms.min}
             value={draft.browser_idle_timeout_ms}
             error={errors.browser_idle_timeout_ms}
-            restartRequired
-            hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收；对已启动实例需重启生效。"
+            restartRequired={restartRequiredKeys.has("browser_idle_timeout_ms")}
+            hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收。"
             onChange={(value) => patchDraft("browser_idle_timeout_ms", value)}
           />
           <SwitchField
             id="cfg-browser-headless"
             label="无头浏览器（browser_headless）"
-            description="以无界面模式运行浏览器；保存后新启动的浏览器实例生效，已运行的实例需重启浏览器。"
+            description="以无界面模式运行浏览器；新启动的浏览器生效。"
             checked={draft.browser_headless}
-            restartRequired
+            restartRequired={restartRequiredKeys.has("browser_headless")}
             onCheckedChange={(checked) => patchDraft("browser_headless", checked)}
           />
           <SwitchField
             id="cfg-browser-block-private"
             label="拦截内网地址（browser_block_private）"
-            description="拦截内网与回环段地址访问；云元数据地址始终拦截。保存后新启动的浏览器实例生效。"
+            description="拦截内网与回环段地址访问；云元数据地址始终拦截。"
             checked={draft.browser_block_private}
-            restartRequired
+            restartRequired={restartRequiredKeys.has("browser_block_private")}
             onCheckedChange={(checked) => patchDraft("browser_block_private", checked)}
           />
         </CardContent>
       </Card>
 
-      {/* 5. 模型请求重试 */}
+      {/* 6. 资产收集 */}
+      <Card className="gap-0 py-0" data-testid="cfg-asset-card">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Radar className="size-icon text-muted-foreground" />
+            资产收集
+          </CardTitle>
+          <CardDescription>域名收集、域名爆破、HOST 碰撞与端口扫描的请求速率与自动字典</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
+          <NumberInputField
+            id="cfg-asset-rate-per-sec"
+            testId="cfg-asset-rate-per-sec"
+            label="每秒请求上限"
+            monoFieldName="asset_rate_per_sec"
+            min={NUMERIC_FIELD_LIMITS.asset_rate_per_sec.min}
+            max={NUMERIC_FIELD_LIMITS.asset_rate_per_sec.max}
+            value={draft.asset_rate_per_sec}
+            error={errors.asset_rate_per_sec}
+            hint="每个目标每秒最多发起的请求数，必须为正整数，默认 20；保存后新启动的资产收集/爆破/碰撞/扫描任务即时生效。"
+            onChange={(value) => patchDraft("asset_rate_per_sec", value)}
+          />
+          <SwitchField
+            id="cfg-auto-add-dictionary"
+            label="自动加入字典（auto_add_dictionary）"
+            description="开启后，字典提取结果自动写入全局/项目字典；关闭后提取结果只展示，由用户手动确认加入。"
+            checked={draft.auto_add_dictionary}
+            onCheckedChange={(checked) => patchDraft("auto_add_dictionary", checked)}
+          />
+        </CardContent>
+      </Card>
+
+      {/* 7. 日志 */}
+      <Card className="gap-0 py-0" data-testid="cfg-log-card">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ScrollText className="size-icon text-muted-foreground" />
+            日志
+          </CardTitle>
+          <CardDescription>日志中心的保留与自动清理策略</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
+          <NumberInputField
+            id="cfg-log-retention-days"
+            testId="cfg-log-retention-days"
+            label="日志保留天数"
+            monoFieldName="log_retention_days"
+            min={NUMERIC_FIELD_LIMITS.log_retention_days.min}
+            max={NUMERIC_FIELD_LIMITS.log_retention_days.max}
+            value={draft.log_retention_days}
+            error={errors.log_retention_days}
+            hint="超过这个天数的日志会被自动清理；必须为正整数，默认 30。"
+            onChange={(value) => patchDraft("log_retention_days", value)}
+          />
+        </CardContent>
+      </Card>
+
+      {/* 8. 模型请求重试 */}
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -737,8 +937,8 @@ export function ConfigForm({
             max={NUMERIC_FIELD_LIMITS.llm_max_retries.max}
             value={draft.llm_max_retries}
             error={errors.llm_max_retries}
-            restartRequired
-            hint="0 表示关闭自动重试；范围 0 – 20，需重启服务生效。"
+            restartRequired={restartRequiredKeys.has("llm_max_retries")}
+            hint="0 表示关闭自动重试；范围 0 – 20。"
             onChange={(value) => patchDraft("llm_max_retries", value)}
           />
           <NumberInputField
@@ -748,8 +948,8 @@ export function ConfigForm({
             min={NUMERIC_FIELD_LIMITS.llm_retry_base_ms.min}
             value={draft.llm_retry_base_ms}
             error={errors.llm_retry_base_ms}
-            restartRequired
-            hint="首次重试前的基础等待毫秒数，需重启服务生效。"
+            restartRequired={restartRequiredKeys.has("llm_retry_base_ms")}
+            hint="首次重试前的基础等待毫秒数。"
             onChange={(value) => patchDraft("llm_retry_base_ms", value)}
           />
           <NumberInputField
@@ -759,8 +959,8 @@ export function ConfigForm({
             min={NUMERIC_FIELD_LIMITS.llm_retry_max_ms.min}
             value={draft.llm_retry_max_ms}
             error={errors.llm_retry_max_ms}
-            restartRequired
-            hint="指数退避后的单次重试最大等待毫秒数，需重启服务生效。"
+            restartRequired={restartRequiredKeys.has("llm_retry_max_ms")}
+            hint="指数退避后的单次重试最大等待毫秒数。"
             onChange={(value) => patchDraft("llm_retry_max_ms", value)}
           />
         </CardContent>

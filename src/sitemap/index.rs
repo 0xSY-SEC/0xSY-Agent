@@ -349,6 +349,14 @@ impl SiteData {
         removed
     }
 
+    /// Remove `session_id` from this site's session ownership (and its per-session project
+    /// mapping). Returns whether the site previously recorded that session.
+    fn detach_session(&mut self, session_id: &str) -> bool {
+        let removed = self.session_ids.remove(session_id);
+        self.session_projects.remove(session_id);
+        removed
+    }
+
     /// Default listing counts: assets are hidden unless `include_assets` is requested, so
     /// overview counts must exclude them to match `/api/sitemap/tree` and `children` totals.
     fn visible_endpoint_count(&self) -> usize {
@@ -628,25 +636,34 @@ impl IndexInner {
         }
     }
 
-    /// Clear sites matching the optional instance/site/project filters. Returns
+    /// Clear sites matching the optional instance/site/session/project filters. Returns
     /// `(cleared_count, full_clear)`:
-    /// * without a project filter, matching sites are removed entirely (`cleared_count` counts
-    ///   removed endpoints + scripts);
-    /// * with a project filter, sites owned only by that project are removed, while shared sites
-    ///   merely lose that project's membership (counted as 1 each) so other projects keep their
-    ///   data.
+    /// * with a session filter, only that session's association is removed; the site is kept
+    ///   while other sessions or any project still own it, and deleted only when no ownership
+    ///   remains (counted as 1 when detached, else removed endpoints + scripts);
+    /// * without a project or session filter, matching sites are removed entirely
+    ///   (`cleared_count` counts removed endpoints + scripts);
+    /// * with a project filter (and no session filter), sites owned only by that project are
+    ///   removed, while shared sites merely lose that project's membership (counted as 1 each)
+    ///   so other projects keep their data.
+    ///
+    /// `full_clear` is true only when **no** filter at all was supplied (an explicit `all=true`
+    /// clear); every scoped clear leaves the per-tab/per-instance document-origin caches alone.
     fn clear_matching(
         &mut self,
         inst_filter: Option<&str>,
         site_filter: Option<&str>,
+        session_filter: Option<&str>,
         project_filter: Option<&str>,
         pool: Option<&BrowserPool>,
     ) -> (usize, bool) {
         let inst_f = inst_filter.map(str::trim).filter(|s| !s.is_empty());
         let site_f = site_filter.map(str::trim).filter(|s| !s.is_empty());
+        let sess_f = session_filter.map(str::trim).filter(|s| !s.is_empty());
         let proj_f = project_filter.map(str::trim).filter(|s| !s.is_empty());
         let mut to_clear: Vec<String> = Vec::new();
         let mut to_detach: Vec<(String, String)> = Vec::new();
+        let mut to_detach_sessions: Vec<(String, String)> = Vec::new();
         for (sk, site) in &self.sites {
             let inst_ok = match inst_f {
                 None => true,
@@ -661,12 +678,27 @@ impl IndexInner {
             if !inst_ok {
                 continue;
             }
+            if let Some(sid) = sess_f
+                && !(site.session_ids.contains(sid) || site.browser_instance_key == sid)
+            {
+                continue;
+            }
             if site_f.is_some_and(|sf| !site_matches_param(site, sf)) {
+                continue;
+            }
+            if !SiteMapStore::site_matches_session_project(site, sess_f, proj_f) {
                 continue;
             }
             if let (Some(bi), Some(pid)) = (inst_f, proj_f)
                 && !SiteMapStore::site_matches_browser_session_project(site, Some(bi), Some(pid))
             {
+                continue;
+            }
+            if let Some(sid) = sess_f {
+                // Session-scoped clear only detaches this session's association; the site is
+                // kept while other sessions or any project still own it (deleted below only
+                // when no ownership remains).
+                to_detach_sessions.push((sk.clone(), sid.to_string()));
                 continue;
             }
             match proj_f {
@@ -703,7 +735,31 @@ impl IndexInner {
                 cleared += 1;
             }
         }
-        let full_clear = inst_f.is_none() && site_f.is_none() && proj_f.is_none();
+        for (sk, sid) in to_detach_sessions {
+            let remove = match self.sites.get_mut(&sk) {
+                Some(site) => {
+                    let detached = site.detach_session(&sid);
+                    let no_owner = site.session_ids.is_empty() && site.project_ids.is_empty();
+                    if detached && !no_owner {
+                        cleared += 1;
+                    }
+                    no_owner
+                }
+                None => false,
+            };
+            if remove && let Some(site) = self.sites.remove(&sk) {
+                cleared += site.endpoints.len() + site.scripts.len();
+                self.node_locs.remove(&site.node_id);
+                for s in site.scripts.values() {
+                    self.node_locs.remove(&s.node_id);
+                }
+                for e in site.endpoints.values() {
+                    self.node_locs.remove(&e.node_id);
+                }
+            }
+        }
+        let full_clear =
+            inst_f.is_none() && site_f.is_none() && sess_f.is_none() && proj_f.is_none();
         if full_clear {
             self.last_doc_origin_by_tab.clear();
             self.last_doc_origin_by_instance.clear();
@@ -978,6 +1034,18 @@ fn script_node_value(site: &SiteData, s: &ScriptRecord) -> Value {
 }
 
 fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> Value {
+    endpoint_node_value_scoped(site, e, parent_id, None)
+}
+
+/// [`endpoint_node_value`] with an optional set of traffic ids visible under the request scope.
+/// When present, only ids in the set are emitted (newest first), matching the scope applied by
+/// `detail_json_scoped`; `None` keeps the unscoped behavior.
+fn endpoint_node_value_scoped(
+    site: &SiteData,
+    e: &EndpointRecord,
+    parent_id: &str,
+    visible_traffic_ids: Option<&HashSet<u64>>,
+) -> Value {
     let mut methods: BTreeSet<String> = e.methods.clone();
     if methods.is_empty()
         && let Some(m) = &e.inferred_method
@@ -994,6 +1062,9 @@ fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> 
     // Newest traffic first so UI actions that pick `traffic_ids[0]` (replay / cURL export)
     // use the most recent observation, matching `detail.traffic_samples` ordering.
     let mut traffic_ids = e.traffic_ids.clone();
+    if let Some(visible) = visible_traffic_ids {
+        traffic_ids.retain(|id| visible.contains(id));
+    }
     traffic_ids.sort_unstable_by(|a, b| b.cmp(a));
     let mut stats = base_stats();
     stats["child_count"] = json!(e.js_set.len());
@@ -1038,6 +1109,53 @@ fn traffic_sample_value(s: &crate::traffic::TrafficSummary) -> Value {
         "mime": s.mime,
         "duration_ms": s.duration_ms,
     })
+}
+
+/// Whether a traffic entry belongs to the requested detail scope (direct `project_id` /
+/// `session_id` attribution, matching the traffic API filters).
+fn traffic_summary_in_scope(
+    s: &crate::traffic::TrafficSummary,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> bool {
+    if let Some(pid) = project_id
+        && s.project_id.as_deref() != Some(pid)
+    {
+        return false;
+    }
+    if let Some(sid) = session_id
+        && s.session_id.as_deref() != Some(sid)
+    {
+        return false;
+    }
+    true
+}
+
+/// Visible traffic ids for a `children`/`tree` request scope. Returns `None` when the request
+/// carries no scope (unfiltered behavior). The project filter comes from `project_id`; a
+/// session scope applies when `browser_instance` names one of the site's sessions (the request
+/// selector may be a session id or a browser instance key). Matching entries must satisfy both,
+/// mirroring `detail_json_scoped` so endpoint `traffic_ids` never point at another project's
+/// traffic on a shared site.
+fn scoped_traffic_visibility(
+    traffic: &TrafficStore,
+    site: &SiteData,
+    project_id: Option<&str>,
+    browser_instance: &str,
+) -> Option<HashSet<u64>> {
+    let project_f = project_id.map(str::trim).filter(|p| !p.is_empty());
+    let bi = browser_instance.trim();
+    let session_f = (!bi.is_empty() && site.session_ids.contains(bi)).then_some(bi);
+    if project_f.is_none() && session_f.is_none() {
+        return None;
+    }
+    let filter = crate::traffic::TrafficFilter {
+        project_id: project_f.map(str::to_string),
+        session_id: session_f.map(str::to_string),
+        limit: usize::MAX,
+        ..crate::traffic::TrafficFilter::default()
+    };
+    Some(traffic.query(&filter).into_iter().map(|s| s.id).collect())
 }
 
 /// Allowed semantic endpoint tags (plus `all` / empty meaning no filter).
@@ -1269,7 +1387,11 @@ fn leaf_tree_entry<'a>(e: &'a EndpointRecord) -> TreeEntry<'a> {
     }
 }
 
-fn tree_entry_value(site: &SiteData, entry: &TreeEntry<'_>) -> Value {
+fn tree_entry_value(
+    site: &SiteData,
+    entry: &TreeEntry<'_>,
+    visible_traffic_ids: Option<&HashSet<u64>>,
+) -> Value {
     let dominant = primary_risk_of_counts(&entry.risk_counts);
     if let Some(e) = entry.leaf {
         json!({
@@ -1283,7 +1405,7 @@ fn tree_entry_value(site: &SiteData, entry: &TreeEntry<'_>) -> Value {
             "has_children": false,
             "risk_counts": risk_counts_json(&entry.risk_counts),
             "primary": RISK_KEYS[dominant],
-            "node": endpoint_node_value(site, e, &site.node_id),
+            "node": endpoint_node_value_scoped(site, e, &site.node_id, visible_traffic_ids),
         })
     } else {
         json!({
@@ -2866,6 +2988,13 @@ impl SiteMapStore {
         let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
             return Ok(paginated_json(Vec::new(), 0, p.offset, limit, true));
         };
+        let visible_traffic_ids = scoped_traffic_visibility(
+            &self.traffic,
+            site,
+            p.project_id.as_deref(),
+            &p.browser_instance,
+        );
+        let visible_traffic_ids = visible_traffic_ids.as_ref();
 
         if p.parent_kind == "site" && p.view != "paths" {
             let q = p
@@ -2921,7 +3050,7 @@ impl SiteMapStore {
             let end = start.saturating_add(limit).min(total);
             let nodes: Vec<Value> = eps[start..end]
                 .iter()
-                .map(|e| endpoint_node_value(site, e, &site.node_id))
+                .map(|e| endpoint_node_value_scoped(site, e, &site.node_id, visible_traffic_ids))
                 .collect();
             return Ok(paginated_json(nodes, total, p.offset, limit, true));
         }
@@ -2968,7 +3097,7 @@ impl SiteMapStore {
         let end = start.saturating_add(limit).min(total);
         let nodes: Vec<Value> = eps[start..end]
             .iter()
-            .map(|e| endpoint_node_value(site, e, &script.node_id))
+            .map(|e| endpoint_node_value_scoped(site, e, &script.node_id, visible_traffic_ids))
             .collect();
         Ok(paginated_json(nodes, total, p.offset, limit, true))
     }
@@ -3026,6 +3155,13 @@ impl SiteMapStore {
         let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
             return Ok(tree_response(true, mode, &prefix, 0, 0, 0, p.offset, limit, Vec::new()));
         };
+        let visible_traffic_ids = scoped_traffic_visibility(
+            &self.traffic,
+            site,
+            p.project_id.as_deref(),
+            &p.browser_instance,
+        );
+        let visible_traffic_ids = visible_traffic_ids.as_ref();
 
         let script_filter = p.script.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let mut script_missing = false;
@@ -3098,7 +3234,7 @@ impl SiteMapStore {
                 .iter()
                 .map(|e| {
                     let entry = leaf_tree_entry(e);
-                    tree_entry_value(site, &entry)
+                    tree_entry_value(site, &entry, visible_traffic_ids)
                 })
                 .collect();
             return Ok(tree_response(
@@ -3206,7 +3342,7 @@ impl SiteMapStore {
         let end = start.saturating_add(limit).min(entry_total);
         let entries: Vec<Value> = tree_entries[start..end]
             .iter()
-            .map(|entry| tree_entry_value(site, entry))
+            .map(|entry| tree_entry_value(site, entry, visible_traffic_ids))
             .collect();
         Ok(tree_response(
             true, "tree", &prefix, total, hidden_count, entry_total, p.offset, limit, entries,
@@ -3214,6 +3350,23 @@ impl SiteMapStore {
     }
 
     pub fn detail_json(&self, traffic: &TrafficStore, node_id: &str) -> Option<Value> {
+        self.detail_json_scoped(traffic, node_id, None, None)
+    }
+
+    /// Like [`SiteMapStore::detail_json`] with an optional ownership scope: `traffic_samples`
+    /// and an endpoint's `traffic_ids` only include traffic entries matching the requested
+    /// `project_id` / `session_id`. Passing neither scope keeps the existing (unfiltered)
+    /// behavior.
+    pub fn detail_json_scoped(
+        &self,
+        traffic: &TrafficStore,
+        node_id: &str,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<Value> {
+        let project_f = project_id.map(str::trim).filter(|p| !p.is_empty());
+        let session_f = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let scoped = project_f.is_some() || session_f.is_some();
         let nid = node_id.trim();
         if nid.is_empty() {
             return None;
@@ -3223,7 +3376,7 @@ impl SiteMapStore {
             Some(NodeLocator::Endpoint { site_key, ep_key }) => {
                 let site = g.sites.get(&site_key)?;
                 let e = site.endpoints.get(&ep_key)?;
-                let node = endpoint_node_value(site, e, &site.node_id);
+                let mut node = endpoint_node_value(site, e, &site.node_id);
                 let sources: Vec<Value> = e
                     .snippets
                     .iter()
@@ -3240,10 +3393,22 @@ impl SiteMapStore {
                     })
                     .collect();
                 let mut sums: Vec<crate::traffic::TrafficSummary> = Vec::new();
+                let mut visible_ids: Vec<u64> = Vec::new();
                 for tid in &e.traffic_ids {
                     if let Some(d) = traffic.get(*tid) {
+                        if scoped
+                            && !traffic_summary_in_scope(&d.summary, project_f, session_f)
+                        {
+                            continue;
+                        }
+                        visible_ids.push(*tid);
                         sums.push(d.summary);
                     }
+                }
+                if scoped {
+                    // Newest first, matching the unscoped `traffic_ids` ordering.
+                    visible_ids.sort_unstable_by(|a, b| b.cmp(a));
+                    node["endpoint"]["traffic_ids"] = json!(visible_ids);
                 }
                 sums.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
                 sums.truncate(20);
@@ -3262,10 +3427,16 @@ impl SiteMapStore {
             Some(NodeLocator::Script { site_key, script_key }) => {
                 let site = g.sites.get(&site_key)?;
                 let s = site.scripts.get(&script_key)?;
-                let node = script_node_value(site, s);
+                let mut node = script_node_value(site, s);
                 let mut traffic_samples = Vec::new();
                 if let Some(d) = traffic.get(s.traffic_id) {
-                    traffic_samples.push(traffic_sample_value(&d.summary));
+                    if !scoped
+                        || traffic_summary_in_scope(&d.summary, project_f, session_f)
+                    {
+                        traffic_samples.push(traffic_sample_value(&d.summary));
+                    } else {
+                        node["script"]["traffic_id"] = Value::Null;
+                    }
                 }
                 Some(json!({
                     "ok": true,
@@ -3337,7 +3508,7 @@ impl SiteMapStore {
     }
 
     pub fn clear(&self, browser_instance: Option<&str>, site: Option<&str>) -> usize {
-        self.clear_with_pool_opt(None, browser_instance, site, None)
+        self.clear_with_pool_opt(None, browser_instance, site, None, None)
     }
 
     pub fn clear_with_pool(
@@ -3346,20 +3517,25 @@ impl SiteMapStore {
         browser_instance: Option<&str>,
         site: Option<&str>,
     ) -> usize {
-        self.clear_with_pool_opt(Some(pool), browser_instance, site, None)
+        self.clear_with_pool_opt(Some(pool), browser_instance, site, None, None)
     }
 
-    /// Project-scoped clear: sites owned only by `project_id` are removed; shared sites lose
-    /// that project's membership but keep data for other projects. Without `project_id` this
-    /// behaves like [`SiteMapStore::clear_with_pool`] (all matching sites cleared).
+    /// Scoped clear: sites matching the optional `browser_instance` / `site` / `session_id` /
+    /// `project_id` filters are cleared. With `session_id`, only that session's association is
+    /// removed; the site is deleted only when no other session or project ownership remains.
+    /// With `project_id`, sites owned only by that project are removed while shared sites lose
+    /// that project's membership but keep data for other projects. With no filter at all this
+    /// clears everything (callers must require an explicit `all=true` for that, see
+    /// `src/sitemap/http.rs::clear`).
     pub fn clear_with_pool_filtered(
         &self,
         pool: &BrowserPool,
         browser_instance: Option<&str>,
         site: Option<&str>,
+        session_id: Option<&str>,
         project_id: Option<&str>,
     ) -> usize {
-        self.clear_with_pool_opt(Some(pool), browser_instance, site, project_id)
+        self.clear_with_pool_opt(Some(pool), browser_instance, site, session_id, project_id)
     }
 
     fn clear_with_pool_opt(
@@ -3367,11 +3543,12 @@ impl SiteMapStore {
         pool: Option<&BrowserPool>,
         browser_instance: Option<&str>,
         site: Option<&str>,
+        session_id: Option<&str>,
         project_id: Option<&str>,
     ) -> usize {
         let (cleared, full_clear) = {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            g.clear_matching(browser_instance, site, project_id, pool)
+            g.clear_matching(browser_instance, site, session_id, project_id, pool)
         };
         if full_clear {
             self.processed_traffic
@@ -3739,5 +3916,143 @@ axios.post("/system/user/export");
         assert_eq!(node["endpoint"]["base_inferred"], false);
         assert_eq!(node["endpoint"]["category_tag"], "list");
         assert_eq!(node["endpoint"]["js_count"], 2);
+    }
+
+    #[test]
+    fn children_and_tree_filter_traffic_ids_by_project_and_session_scope() {
+        let (traffic, store) = new_store();
+        let pool = pool_for(&traffic);
+        let feed = |key: &str, sid: &str, pid: &str, ts: u64| -> u64 {
+            assert!(traffic.handle_notification_for_project(
+                &json!({
+                    "key": key,
+                    "phase": "request",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://shared.test/api/item",
+                        "headers": {},
+                        "timestamp_ms": ts
+                    }
+                }),
+                Some(sid),
+                Some("inst-shared"),
+                Some(pid),
+            ));
+            assert!(traffic.handle_notification_for_project(
+                &json!({
+                    "key": key,
+                    "phase": "response",
+                    "response": {
+                        "status": 200,
+                        "status_text": "OK",
+                        "mime": "application/json",
+                        "resource_type": "XHR",
+                        "headers": {"Content-Type": "application/json"},
+                        "body": "{}",
+                        "body_encoding": "text",
+                        "body_truncated": false,
+                        "encoded_data_length": 2
+                    }
+                }),
+                Some(sid),
+                Some("inst-shared"),
+                Some(pid),
+            ));
+            traffic
+                .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() })
+                .into_iter()
+                .find(|s| s.key == key)
+                .expect("traffic entry")
+                .id
+        };
+        // Two projects share the same site/browser instance and hit the same endpoint.
+        let a_id = feed("shared-a", "sess-a", "proj-a", 1000);
+        let b_id = feed("shared-b", "sess-b", "proj-b", 2000);
+        assert!(b_id > a_id);
+        for id in [a_id, b_id] {
+            let detail = traffic.get(id).expect("detail");
+            store.ingest_detail(&detail);
+        }
+        let all_ids = json!([b_id, a_id]);
+
+        let children = |project_id: Option<&str>, inst: &str| ChildrenParams {
+            parent_kind: "site".to_string(),
+            browser_instance: inst.to_string(),
+            site: "shared.test".to_string(),
+            script: None,
+            view: "paths".to_string(),
+            offset: 0,
+            limit: 100,
+            q: None,
+            source: "all".to_string(),
+            include_assets: false,
+            hide_third_party: true,
+            project_id: project_id.map(str::to_string),
+        };
+        let tree = |project_id: Option<&str>, inst: &str, flat: bool, prefix: &str| TreeParams {
+            browser_instance: inst.to_string(),
+            site: "shared.test".to_string(),
+            prefix: prefix.to_string(),
+            script: None,
+            q: None,
+            flat,
+            source: "all".to_string(),
+            include_assets: false,
+            sort: "path".to_string(),
+            offset: 0,
+            limit: 100,
+            project_id: project_id.map(str::to_string),
+        };
+
+        // Unscoped requests keep every traffic id (newest first), as before.
+        let ch_all = store.children_json(Some(pool.as_ref()), &children(None, "inst-shared")).unwrap();
+        assert_eq!(ch_all["nodes"][0]["endpoint"]["traffic_ids"], all_ids);
+        let tree_all = store.tree_json(Some(pool.as_ref()), &tree(None, "inst-shared", true, "")).unwrap();
+        let leaf_all = tree_all["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "endpoint")
+            .expect("endpoint leaf");
+        assert_eq!(leaf_all["node"]["endpoint"]["traffic_ids"], all_ids);
+
+        // Project scope only exposes traffic owned by that project.
+        let ch_a = store
+            .children_json(Some(pool.as_ref()), &children(Some("proj-a"), "inst-shared"))
+            .unwrap();
+        assert_eq!(ch_a["nodes"][0]["endpoint"]["traffic_ids"], json!([a_id]));
+        for tree_a in [
+            store
+                .tree_json(Some(pool.as_ref()), &tree(Some("proj-a"), "inst-shared", true, ""))
+                .unwrap(),
+            // Non-flat tree view drills into the `/api` directory (leaf built there too).
+            store
+                .tree_json(Some(pool.as_ref()), &tree(Some("proj-a"), "inst-shared", false, "/api"))
+                .unwrap(),
+        ] {
+            let leaf_a = tree_a["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "endpoint")
+                .expect("endpoint leaf");
+            assert_eq!(leaf_a["node"]["endpoint"]["traffic_ids"], json!([a_id]));
+        }
+
+        // Session scope (browser_instance naming a session) narrows to that session's traffic.
+        let ch_sess_b = store
+            .children_json(Some(pool.as_ref()), &children(None, "sess-b"))
+            .unwrap();
+        assert_eq!(ch_sess_b["nodes"][0]["endpoint"]["traffic_ids"], json!([b_id]));
+        let tree_sess_b = store
+            .tree_json(Some(pool.as_ref()), &tree(None, "sess-b", true, ""))
+            .unwrap();
+        let leaf_sess_b = tree_sess_b["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "endpoint")
+            .expect("endpoint leaf");
+        assert_eq!(leaf_sess_b["node"]["endpoint"]["traffic_ids"], json!([b_id]));
     }
 }

@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { formatDateTime } from "@/lib/format";
 import {
   buildSearchSuggestions,
@@ -56,7 +57,7 @@ interface IntelHookState {
   error: string | null;
 }
 
-function useSessionJsIntel(sessionId: string | null, refreshKey: number | string) {
+function useSessionJsIntel(sessionId: string | null, refreshKey: number | string, projectId: string | null) {
   const [state, setState] = React.useState<IntelHookState>({
     sessionId,
     bundle: null,
@@ -64,6 +65,8 @@ function useSessionJsIntel(sessionId: string | null, refreshKey: number | string
     error: null,
   });
   const [retryNonce, setRetryNonce] = React.useState(0);
+  const projectIdRef = React.useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
 
   React.useEffect(() => {
     void refreshKey;
@@ -78,13 +81,17 @@ function useSessionJsIntel(sessionId: string | null, refreshKey: number | string
         ? { ...prev, loading: true, error: null }
         : { sessionId, bundle: null, loading: true, error: null },
     );
-    fetchSessionJsIntel(sessionId, controller.signal)
+    fetchSessionJsIntel(sessionId, controller.signal, projectId)
       .then((bundle) => {
         if (controller.signal.aborted) return;
         setState({ sessionId, bundle, loading: false, error: null });
       })
       .catch((error) => {
         if (controller.signal.aborted || isAbortError(error)) return;
+        // 403 from a superseded project/session scope: discard silently.
+        if (isStaleScopeError(error, { projectId, sessionId }, { projectId: projectIdRef.current, sessionId })) {
+          return;
+        }
         setState((prev) => ({
           sessionId,
           bundle: prev.sessionId === sessionId ? prev.bundle : null,
@@ -93,7 +100,7 @@ function useSessionJsIntel(sessionId: string | null, refreshKey: number | string
         }));
       });
     return () => controller.abort();
-  }, [sessionId, refreshKey, retryNonce]);
+  }, [sessionId, refreshKey, retryNonce, projectId]);
 
   const refresh = React.useCallback(() => setRetryNonce((n) => n + 1), []);
   return { ...state, refresh };
@@ -457,11 +464,17 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
 // Config blocks
 // ---------------------------------------------------------------------------
 
+function configBlockKey(block: { key: string; script_url: string }, index: number): string {
+  // Backend dedupes config blocks by (key, content, script_url), so two blocks can share the
+  // same key + script_url with different content; include the index to keep keys unique.
+  return `${block.key}|${block.script_url}|${index}`;
+}
+
 function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
   const { data, meta, parseError } = bundle.configs;
   const items = React.useMemo(() => data?.items ?? [], [data]);
   const [openKey, setOpenKey] = React.useState<string | null>(null);
-  const firstKey = items.length > 0 ? `${items[0].key}|${items[0].script_url}` : null;
+  const firstKey = items.length > 0 ? configBlockKey(items[0], 0) : null;
   const expandedKey = openKey ?? firstKey;
 
   return (
@@ -483,8 +496,8 @@ function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
         <>
           {data.truncated ? <TruncatedNote text="配置对象过多，黑板已截断（最多 50 条）。" /> : null}
           <div className="space-y-2">
-            {items.map((block) => {
-              const keyId = `${block.key}|${block.script_url}`;
+            {items.map((block, index) => {
+              const keyId = configBlockKey(block, index);
               const open = expandedKey === keyId;
               const formatted = formatConfigContent(block.content);
               return (
@@ -668,6 +681,14 @@ function SearchSuggestionsSection({ bundle }: { bundle: JsIntelBundle }) {
     [tech, domains, bundle.extras],
   );
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyText(text);
@@ -676,7 +697,11 @@ function SearchSuggestionsSection({ bundle }: { bundle: JsIntelBundle }) {
       return;
     }
     setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1500);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedKey((cur) => (cur === key ? null : cur));
+    }, 1500);
     toast.success(`已复制 ${label}`);
   };
 
@@ -760,18 +785,26 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
   const { sessionId, projectId = null } = props;
   const { sessions, projects } = useAppStore();
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const { sessionId: stateSessionId, bundle, loading, error, refresh } = useSessionJsIntel(sessionId, refreshKey);
-  // Never flash a previous session's intel while the new session's blackboard is loading.
-  const stateCurrent = stateSessionId === sessionId;
-  const visibleBundle = stateCurrent ? bundle : null;
-  const visibleError = stateCurrent ? error : null;
-  const visibleLoading = !stateCurrent || loading;
-
   const session = React.useMemo(
     () => (sessionId ? sessions.find((s) => s.id === sessionId) : undefined),
     [sessionId, sessions],
   );
   const sessionProjectId = session?.project_id ?? null;
+  // Session-scoped blackboard request uses the session's own project (falling back to the
+  // panel's project filter while the session is not in the loaded list yet).
+  const requestProjectId = sessionProjectId ?? projectId;
+  const {
+    sessionId: stateSessionId,
+    bundle,
+    loading,
+    error,
+    refresh,
+  } = useSessionJsIntel(sessionId, refreshKey, requestProjectId);
+  // Never flash a previous session's intel while the new session's blackboard is loading.
+  const stateCurrent = stateSessionId === sessionId;
+  const visibleBundle = stateCurrent ? bundle : null;
+  const visibleError = stateCurrent ? error : null;
+  const visibleLoading = !stateCurrent || loading;
   const sessionProjectName =
     session?.project_name ??
     (sessionProjectId ? projects.find((p) => p.id === sessionProjectId)?.name : undefined) ??

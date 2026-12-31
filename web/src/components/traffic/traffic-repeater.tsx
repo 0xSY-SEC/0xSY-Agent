@@ -41,6 +41,32 @@ function nextHeaderRowId(): string {
   return `hr-${headerRowSeq}`;
 }
 
+interface RepeaterPrefill {
+  method: string;
+  url: string;
+  headers: Array<{ key: string; value: string }>;
+  body: string;
+  bodyMode: "base64" | "text";
+}
+
+function prefillFromDetail(detail: TrafficDetail): RepeaterPrefill {
+  return {
+    method: detail.method === "WS" ? "GET" : detail.method || "GET",
+    url: detail.url,
+    headers: Object.entries(detail.request?.headers ?? {}).map(([key, value]) => ({ key, value })),
+    body: detail.request?.body ?? "",
+    bodyMode: detail.request?.body_encoding === "base64" ? "base64" : "text",
+  };
+}
+
+function headerRowsMatch(rows: HeaderRow[], headers: Array<{ key: string; value: string }>): boolean {
+  if (rows.length !== headers.length) return false;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i].key !== headers[i].key || rows[i].value !== headers[i].value) return false;
+  }
+  return true;
+}
+
 function prettyMaybeJson(text: string | null): string {
   if (!text) return "";
   const trimmed = text.trim();
@@ -249,6 +275,42 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
     return () => abortRef.current?.abort();
   }, []);
 
+  // Same-entry detail refreshes (pending → complete / SSE silent refresh) may fill in fields
+  // that were missing when the panel was opened. Update the prefill only while the user has not
+  // edited any field; manual edits always win.
+  const lastPrefillRef = React.useRef<RepeaterPrefill | null>(null);
+  // Only detail changes should trigger a prefill sync; state reads are intentional snapshots.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: prefill sync runs on detail updates only
+  React.useEffect(() => {
+    const next = prefillFromDetail(detail);
+    const prev = lastPrefillRef.current;
+    lastPrefillRef.current = next;
+    if (prev === null) return;
+    const changed =
+      next.method !== prev.method ||
+      next.url !== prev.url ||
+      next.body !== prev.body ||
+      next.bodyMode !== prev.bodyMode ||
+      !headerRowsMatch(
+        next.headers.map((h, i) => ({ localId: String(i), ...h })),
+        prev.headers,
+      );
+    if (!changed) return;
+    const userEdited =
+      method !== prev.method ||
+      url !== prev.url ||
+      body !== prev.body ||
+      bodyMode !== prev.bodyMode ||
+      !headerRowsMatch(rows, prev.headers);
+    if (userEdited) return;
+    setMethod(next.method);
+    setUrl(next.url);
+    setRows(next.headers.map((h) => ({ localId: nextHeaderRowId(), key: h.key, value: h.value })));
+    setBody(next.body);
+    setBodyMode(next.bodyMode);
+    setBodyInputError(null);
+  }, [detail]);
+
   const updateRow = (localId: string, patch: Partial<Omit<HeaderRow, "localId">>) => {
     setRows((prev) => prev.map((row) => (row.localId === localId ? { ...row, ...patch } : row)));
   };
@@ -310,6 +372,8 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
     setSending(true);
     setReplayError(null);
     try {
+      const detailProjectId = detail.project_id?.trim();
+      const detailSessionId = detail.session_id?.trim();
       const payload: TrafficReplayRequest = {
         id: detail.id,
         method: (method.trim() || "GET").toUpperCase(),
@@ -321,6 +385,8 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
         insecure_tls: insecureTls,
         timeout_ms: 15000,
         via,
+        ...(detailProjectId ? { project_id: detailProjectId } : {}),
+        ...(detailSessionId ? { session_id: detailSessionId } : {}),
       };
       const res = await replayTraffic(payload, controller.signal);
       if (controller.signal.aborted) return;

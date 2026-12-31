@@ -5,10 +5,60 @@ import { ApiError } from "./api";
 import type { ModelLimitOverride } from "./types";
 import { isRecord } from "./utils";
 
+export const RISK_GATE_LEVEL_OPTIONS = [
+  { value: "high", label: "只拦高风险" },
+  { value: "high_and_medium", label: "拦高和中风险（推荐）" },
+  { value: "all_writes", label: "拦截所有写操作" },
+] as const;
+
+export type RiskGateLevel = (typeof RISK_GATE_LEVEL_OPTIONS)[number]["value"];
+
+export interface RiskGateConfig {
+  enabled: boolean;
+  level: RiskGateLevel;
+  exempt_paths: string[];
+}
+
+export const DEFAULT_RISK_GATE: RiskGateConfig = {
+  enabled: true,
+  level: "high_and_medium",
+  exempt_paths: [],
+};
+
+export function normalizeRiskGateLevel(raw: unknown): RiskGateLevel {
+  const value =
+    typeof raw === "string"
+      ? raw
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, "")
+      : "";
+  if (value === "high") return "high";
+  if (value === "allwrites" || value === "all") return "all_writes";
+  return "high_and_medium";
+}
+
+export function normalizeRiskGateConfig(raw: unknown): RiskGateConfig {
+  const data = isRecord(raw) ? raw : {};
+  const exemptPaths = Array.isArray(data.exempt_paths)
+    ? data.exempt_paths
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0)
+    : [];
+  return {
+    enabled: typeof data.enabled === "boolean" ? data.enabled : DEFAULT_RISK_GATE.enabled,
+    level: normalizeRiskGateLevel(data.level),
+    exempt_paths: exemptPaths,
+  };
+}
+
 export interface AppConfig {
   model: string;
   cwd: string;
   permission_mode: string;
+  /** Dangerous-operation gate: master switch, strictness and exempt target prefixes. */
+  risk_gate: RiskGateConfig;
   reasoning_effort: string;
   max_turns: number;
   subagent_max_turns: number;
@@ -26,6 +76,18 @@ export interface AppConfig {
   llm_retry_base_ms: number;
   llm_retry_max_ms: number;
   llm_fallback_models: string[];
+  /** Asset collection per-target request rate (positive integer, default 20). */
+  asset_rate_per_sec: number;
+  /** Whether dictionary extraction results are added to dictionaries automatically (default true). */
+  auto_add_dictionary: boolean;
+  /** Number of days logs are kept before automatic cleanup (positive integer, default 30). */
+  log_retention_days: number;
+  /** Whether new projects use an independent container environment by default. */
+  project_env_enabled: boolean;
+  /** Docker image used for project environments. */
+  project_env_image: string;
+  /** Auto-pause idle project containers after this many minutes (0 = never). */
+  project_env_idle_minutes: number;
   /** Per-model context window / max output overrides (persisted in `settings.json`). */
   model_limits?: Record<string, ModelLimitOverride>;
 }
@@ -33,6 +95,7 @@ export interface AppConfig {
 export const CONFIG_PATCH_KEYS = [
   "model",
   "permission_mode",
+  "risk_gate",
   "reasoning_effort",
   "max_turns",
   "subagent_max_turns",
@@ -51,6 +114,12 @@ export const CONFIG_PATCH_KEYS = [
   "llm_retry_max_ms",
   "llm_fallback_models",
   "model_limits",
+  "asset_rate_per_sec",
+  "auto_add_dictionary",
+  "log_retention_days",
+  "project_env_enabled",
+  "project_env_image",
+  "project_env_idle_minutes",
 ] as const;
 
 export type ConfigPatchKey = (typeof CONFIG_PATCH_KEYS)[number];
@@ -94,6 +163,10 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
 }
 
+function nonNegativeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
 /**
  * Normalize one `model_limits` entry using backend `merge_model_limits` semantics (integer
  * values, `max_output_tokens` ≤ 0 → `null`). Entries with a missing/invalid `context_window`
@@ -131,6 +204,7 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     model: str(data.model, ""),
     cwd: str(data.cwd, ""),
     permission_mode: str(data.permission_mode, "bypassPermissions"),
+    risk_gate: normalizeRiskGateConfig(data.risk_gate),
     reasoning_effort: str(data.reasoning_effort, "none"),
     max_turns: num(data.max_turns, 50),
     subagent_max_turns: num(data.subagent_max_turns, 50),
@@ -148,6 +222,12 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     llm_retry_base_ms: num(data.llm_retry_base_ms, 500),
     llm_retry_max_ms: num(data.llm_retry_max_ms, 15000),
     llm_fallback_models: modelsList(data.llm_fallback_models),
+    asset_rate_per_sec: positiveInt(data.asset_rate_per_sec) ?? 20,
+    auto_add_dictionary: bool(data.auto_add_dictionary, true),
+    log_retention_days: positiveInt(data.log_retention_days) ?? 30,
+    project_env_enabled: bool(data.project_env_enabled, true),
+    project_env_image: str(data.project_env_image, "oxsy-agent/project-env").trim() || "oxsy-agent/project-env",
+    project_env_idle_minutes: nonNegativeInt(data.project_env_idle_minutes) ?? 30,
     model_limits: normalizeModelLimits(data.model_limits),
   };
 }
@@ -159,7 +239,12 @@ export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
   for (const key of CONFIG_PATCH_KEYS) {
     if (Object.hasOwn(source, key) && source[key] !== undefined) {
       // `model_limits` replaces the whole override map, so ship a pruned/integer-normalized copy.
-      body[key] = key === "model_limits" ? normalizeModelLimits(source[key]) : source[key];
+      body[key] =
+        key === "model_limits"
+          ? normalizeModelLimits(source[key])
+          : key === "risk_gate"
+            ? normalizeRiskGateConfig(source[key])
+            : source[key];
     }
   }
   return body as ConfigPatch;

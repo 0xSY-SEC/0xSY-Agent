@@ -1,6 +1,7 @@
 // Session shared blackboard (agents post findings here so the main agent and every
 // subagent can reuse them). Read-only viewer API for the web console.
 
+import { scopeQueryString } from "./api-scope";
 import { isRecord } from "./utils";
 
 export const BLACKBOARD_KINDS = ["note", "finding", "host", "credential", "vuln", "flag", "task", "other"] as const;
@@ -106,11 +107,16 @@ export function normalizeBlackboard(raw: unknown): BlackboardSnapshot {
   };
 }
 
-/** Fetch the session's shared blackboard (`GET /api/sessions/{id}/blackboard`). */
-export async function fetchSessionBlackboard(sessionId: string, signal?: AbortSignal): Promise<BlackboardSnapshot> {
+/** Fetch the session's shared blackboard (`GET /api/sessions/{id}/blackboard[?project_id=]`). */
+export async function fetchSessionBlackboard(
+  sessionId: string,
+  signal?: AbortSignal,
+  projectId?: string | null,
+): Promise<BlackboardSnapshot> {
+  const query = scopeQueryString({ projectId });
   let res: Response;
   try {
-    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/blackboard`, {
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/blackboard${query}`, {
       headers: { Accept: "application/json" },
       cache: "no-store",
       signal,

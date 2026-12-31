@@ -695,7 +695,7 @@ async fn execute_replay_impl(
 
     match resolved.via.as_str() {
         "reqwest" => execute_reqwest(pool, resolved, scope, record_mode).await,
-        "browser" => execute_in_browser(pool, resolved).await,
+        "browser" => execute_in_browser(pool, resolved, scope).await,
         other => Err(ReplayError::bad_request(format!("unsupported `via` `{other}`"))),
     }
 }
@@ -1074,6 +1074,7 @@ fn browser_fetch_script(
 async fn execute_in_browser(
     pool: &Arc<BrowserPool>,
     resolved: ResolvedReplay,
+    scope: Option<&ScopePolicy>,
 ) -> Result<ReplaySuccess, ReplayError> {
     // Browser replay must use the caller's own session/browser-session instance. Never fall
     // back to `most_recent_instance()` (which would borrow another agent's browser) and verify
@@ -1113,6 +1114,10 @@ async fn execute_in_browser(
         )));
     }
     inst.manager.touch_last_used();
+    // Forward the project/session scope to the sidecar so browser-side URL changes (HSTS /
+    // HTTPS-First upgrades, subresources) stay gated at the CDP Fetch layer as well.
+    inst.manager
+        .set_scope(scope.filter(|policy| policy.is_enforced()).cloned());
 
     let max_body_bytes = pool.traffic_store().config().max_body_bytes.max(1);
     let script = browser_fetch_script(

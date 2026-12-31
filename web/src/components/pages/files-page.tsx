@@ -212,11 +212,24 @@ export function FilesPage() {
     [],
   );
 
-  const navigateTo = React.useCallback((nextPath: string) => {
-    setPath(nextPath);
-    setSelectedPath(null);
-    setQuery("");
-  }, []);
+  const navigateTo = React.useCallback(
+    (nextPath: string) => {
+      if (nextPath === path) {
+        setSelectedPath(null);
+        setQuery("");
+        return;
+      }
+      setPath(nextPath);
+      setSelectedPath(null);
+      setQuery("");
+      // Drop the previous directory listing while the new one loads so stale entries are not
+      // clickable (and a failed navigation cannot leave the old parent in the up button).
+      setList(null);
+      setListError(null);
+      setListLoading(true);
+    },
+    [path],
+  );
 
   const refreshAll = React.useCallback(() => {
     setListNonce((value) => value + 1);
@@ -243,6 +256,7 @@ export function FilesPage() {
     [entries, needle],
   );
   const crumbs = React.useMemo(() => splitBreadcrumbs(path), [path]);
+  const parentPath = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
   const rootLabel = activeProject?.name || list?.project_name || "项目根目录";
   const selectedEntry = selectedPath ? entries.find((entry) => entry.path === selectedPath) : undefined;
   const previewName = file?.name || (selectedPath ? fileBasename(selectedPath) : "");
@@ -312,7 +326,7 @@ export function FilesPage() {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => navigateTo(list?.parent ?? (path ? "" : path))}
+          onClick={() => navigateTo(list?.parent ?? parentPath)}
           disabled={!path || listLoading}
           aria-label="上级目录"
           title="上级目录"

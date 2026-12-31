@@ -22,6 +22,7 @@
 //! - [`vulns`]: persistent vulnerability/finding annotations over captured traffic + live stream
 
 pub mod agents;
+pub mod assets;
 pub mod attachments;
 pub mod blackboard;
 pub mod browser;
@@ -34,11 +35,13 @@ pub mod engagement;
 pub mod fetch;
 pub mod hooks;
 pub mod jsintel;
+pub mod logs;
 pub mod mcp;
 pub mod memory;
 pub mod memory_auto;
 pub mod permissions;
 pub mod plan;
+pub mod project_env;
 pub mod projects;
 pub mod prompts;
 pub mod providers;

@@ -35,6 +35,7 @@ from typing import Any, Callable
 
 from websockets.asyncio.client import connect
 
+from .pageguard import page_guard_script
 from .security import sanitize_traffic_payload
 
 logger = logging.getLogger("oxsy_browser.traffic")
@@ -68,6 +69,15 @@ _RESPONSE_HEADERS_GRACE_S = 0.5  # emit status+headers if loadingFinished has no
 # can legitimately never emit Network.loadingFinished (unread fetch bodies, SSE / streaming
 # responses, sendBeacon), so status + headers are forwarded early after the grace period.
 _EARLY_HEADERS_RESOURCE_TYPES = frozenset({"Fetch", "XHR", "EventSource", "Ping", "Preflight"})
+# CDP target types whose network requests must be intercepted: top-level pages plus their
+# child targets (cross-origin iframes / OOPIFs, dedicated & shared workers, service workers).
+_INTERCEPTED_TARGET_TYPES = frozenset(
+    {"page", "iframe", "worker", "shared_worker", "service_worker", "background_page", "webview", "other"}
+)
+# Child target types that can themselves own nested targets (OOPIFs with workers, etc.).
+# These are also the target types on which Chrome implements the Fetch domain.
+_AUTO_ATTACH_PARENT_TYPES = frozenset({"page", "iframe"})
+
 # Request-interception (CDP Fetch) hard gate: how many times ``Fetch.enable`` is attempted per
 # page session and how long to wait between attempts. If every attempt fails the session is
 # reported as *unprotected* and the sidecar refuses to drive it (fail closed, never fail open).
@@ -593,6 +603,32 @@ def _round_ms(value: float | None) -> float | None:
     return round(float(value), 2)
 
 
+_TARGET_URL_TTL = 30.0
+_TARGET_URL_MAX = 1024
+
+
+def _url_target_key(url: str) -> tuple[str, int] | None:
+    """Return the normalized ``(host, port)`` a ws(s)/http(s) URL connects to."""
+    try:
+        parsed = urllib.parse.urlparse((url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except Exception:
+        return None
+    if not host:
+        return None
+    if scheme in ("ws", "http"):
+        default = 80
+    elif scheme in ("wss", "https"):
+        default = 443
+    else:
+        return None
+    if port is None:
+        port = default
+    return host, int(port)
+
+
 def _extract_request_time(response: dict) -> float | None:
     timing = response.get("timing")
     if isinstance(timing, dict):
@@ -661,6 +697,7 @@ class TrafficCapture:
         secrets: dict[str, str] | None = None,
         policy: Any | None = None,
         on_blocked: Callable[[str | None, str, str, Any], None] | None = None,
+        ws_proxy_active: bool = False,
     ):
         self._ws_url = ws_url
         self._emit = emit
@@ -672,6 +709,11 @@ class TrafficCapture:
         # pauses HTTP(S) requests before they leave Chrome and fails disallowed ones.
         self._policy = policy
         self._on_blocked = on_blocked
+        # True when self-launched Chromium routes every TCP connection through the sidecar's
+        # SOCKS5 policy proxy; it (not the CDP event-time check) blocks WebSocket handshakes.
+        self._ws_proxy_active = bool(ws_proxy_active)
+        self._pending_ws_targets: dict[tuple[str, int], tuple[str, float]] = {}
+        self._recent_http_targets: dict[tuple[str, int], tuple[str, float]] = {}
         if script_max_body_bytes is None:
             try:
                 script_max_body_bytes = int(os.environ.get("OXSY_TRAFFIC_SCRIPT_MAX_BODY_BYTES", ""))
@@ -693,12 +735,21 @@ class TrafficCapture:
         self._hops: dict[tuple[str, str], _Hop] = {}
         self._redirects: list[_RedirectWaiter] = []
         self._seq: dict[tuple[str, str], int] = {}
+        # Every attached CDP session whose requests must be intercepted: top-level pages plus
+        # their OOPIFs / workers / service workers (child targets auto-attach on the page session).
         self._page_sessions: set[str] = set()
+        # CDP target type per attached session (`page`, `iframe`, `worker`, ...).
+        self._session_types: dict[str, str] = {}
         # Page sessions whose ``Fetch.enable`` was acknowledged by Chrome, and the sessions whose
         # enable failed after all retries (``{session_id: error}``). While a session is unprotected
         # its requests would leave Chrome unchecked, so the sidecar must not act on it.
         self._fetch_enabled: set[str] = set()
         self._fetch_broken: dict[str, str] = {}
+        # Page/worker guard installation (WebSocket for external CDP; WebTransport/WebRTC media
+        # guard in every mode) per attached session.
+        self._guard_installed: set[str] = set()
+        self._guard_scripts: dict[str, str] = {}
+        self._guard_broken: dict[str, str] = {}
         self._bg: set[asyncio.Task] = set()
         self._enable_tasks: set[asyncio.Task] = set()
         self._ready = asyncio.Event()
@@ -724,6 +775,7 @@ class TrafficCapture:
         if policy is None:
             return
         failures = await self.ensure_interception()
+        await self.ensure_guard()
         if failures:
             raise InterceptionError(failures)
 
@@ -732,15 +784,20 @@ class TrafficCapture:
         return self._policy is not None
 
     def unprotected_sessions(self) -> dict[str, str]:
-        """Page sessions currently attached without a working ``Fetch`` interception.
+        """Page sessions currently attached without ``Fetch`` interception or the page guard.
 
-        Returns ``{session_id: error}``. Empty when every attached page session is intercepted.
+        Returns ``{session_id: error}``. Empty when every attached page session is intercepted
+        and has the connection guard installed.
         """
-        return {
+        result = {
             sid: err
             for sid, err in self._fetch_broken.items()
             if sid in self._page_sessions
         }
+        for sid, err in self._guard_broken.items():
+            if sid in self._page_sessions and sid not in result:
+                result[sid] = err
+        return result
 
     async def ensure_interception(self) -> dict[str, str]:
         """(Re-)enable ``Fetch`` on every attached page session that does not have it yet.
@@ -765,7 +822,115 @@ class TrafficCapture:
                 failures[sid] = str(result) or type(result).__name__
             elif isinstance(result, str) and result:
                 failures[sid] = result
+        # Re-assert child auto-attach on the sessions enabled here too: a page/iframe session
+        # that attached while no policy was set never sent `Target.setAutoAttach`, so its
+        # OOPIFs/workers would otherwise stay uninstrumented.
+        for sid in pending:
+            if sid in failures:
+                continue
+            if self._session_types.get(sid, "") in _AUTO_ATTACH_PARENT_TYPES:
+                error = await self._auto_attach_children(sid)
+                if error is not None:
+                    failures[sid] = error
+                    self._fetch_enabled.discard(sid)
+                    self._fetch_broken[sid] = error
         return failures
+
+    async def ensure_guard(self) -> dict[str, str]:
+        """Install/refresh the injected connection guard on every attached session.
+
+        Returns ``{session_id: last_error}`` for sessions whose guard could not be installed.
+        """
+        if self._policy is None:
+            return {}
+        for sid in list(self._page_sessions):
+            await self._install_guard(sid, self._session_types.get(sid, ""))
+        return {
+            sid: err
+            for sid, err in self._guard_broken.items()
+            if sid in self._page_sessions
+        }
+
+    async def _install_guard(self, session_id: str, target_type: str = "") -> str | None:
+        """Install the page/worker guard, or refresh its active-policy flag, on one session."""
+        if self._policy is None:
+            return None
+        policy_active = bool(getattr(self._policy, "active", False))
+        guard_ws = not self._ws_proxy_active
+        if session_id in self._guard_installed:
+            flag = "true" if policy_active else "false"
+            try:
+                await self._send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            "globalThis.__oxsyGuardSetPolicyActive && "
+                            f"globalThis.__oxsyGuardSetPolicyActive({flag})"
+                        ),
+                        "returnByValue": True,
+                    },
+                    session_id,
+                )
+            except Exception as exc:
+                logger.debug("guard policy-active refresh failed for %s: %s", session_id, exc)
+            return None
+        script = page_guard_script(guard_websocket=guard_ws, policy_active=policy_active)
+        errors: list[str] = []
+        if guard_ws:
+            # Bindings are per execution context in Chromium and do not survive navigation.
+            # Enable Runtime to observe new execution contexts (re-bound in
+            # _bind_execution_context) and bind the current contexts now.
+            try:
+                await self._send("Runtime.enable", {}, session_id)
+            except Exception as exc:
+                errors.append(f"Runtime.enable failed: {exc}")
+            for binding_name in ("__oxsyWsCheck", "__oxsyWsLog"):
+                try:
+                    await self._send("Runtime.addBinding", {"name": binding_name}, session_id)
+                except Exception as exc:
+                    errors.append(f"Runtime.addBinding({binding_name}) failed: {exc}")
+        try:
+            await self._send(
+                "Runtime.evaluate",
+                {"expression": script, "returnByValue": True},
+                session_id,
+            )
+        except Exception as exc:
+            errors.append(f"Runtime.evaluate guard failed: {exc}")
+        if not errors and target_type in (
+            "page",
+            "iframe",
+            "background_page",
+            "webview",
+        ):
+            try:
+                # Chromium only applies new-document scripts once the Page domain is enabled
+                # on this session (otherwise addScript returns an identifier but never runs).
+                await self._send("Page.enable", {}, session_id)
+                res = await self._send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": script},
+                    session_id,
+                )
+                identifier = res.get("identifier") if isinstance(res, dict) else None
+                if isinstance(identifier, str) and identifier:
+                    self._guard_scripts[session_id] = identifier
+            except Exception as exc:
+                errors.append(f"Page.addScriptToEvaluateOnNewDocument guard failed: {exc}")
+        if errors:
+            error = "; ".join(errors)
+            self._guard_broken[session_id] = error
+            self._guard_installed.discard(session_id)
+            logger.warning(
+                "connection guard installation failed for session %s (%s): %s",
+                session_id,
+                target_type or "?",
+                error,
+            )
+            return error
+        self._guard_broken.pop(session_id, None)
+        self._guard_installed.add(session_id)
+        return None
 
     async def start(self) -> None:
         if self._task is None:
@@ -813,13 +978,19 @@ class TrafficCapture:
         for hop in self._hops.values():
             self._cancel_hop(hop)
         self._page_sessions.clear()
+        self._session_types.clear()
         self._session_targets.clear()
         self._net_ready_targets.clear()
         self._hops.clear()
         self._seq.clear()
         self._ws_sockets.clear()
+        self._pending_ws_targets.clear()
+        self._recent_http_targets.clear()
         self._fetch_enabled.clear()
         self._fetch_broken.clear()
+        self._guard_installed.clear()
+        self._guard_scripts.clear()
+        self._guard_broken.clear()
 
     def _fail_pending(self, exc: Exception) -> None:
         for fut in list(self._pending.values()):
@@ -849,7 +1020,7 @@ class TrafficCapture:
                         await self._send("Target.setDiscoverTargets", {"discover": True})
                         await self._send(
                             "Target.setAutoAttach",
-                            {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+                            {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
                         )
                         # Existing page targets were attached before setAutoAttach resolved;
                         # make sure their Network.enable calls completed before signalling readiness.
@@ -959,24 +1130,28 @@ class TrafficCapture:
         if method == "Target.attachedToTarget":
             info = params.get("targetInfo") or {}
             sid = params.get("sessionId")
-            if info.get("type") == "page" and sid:
+            target_type = info.get("type") if isinstance(info.get("type"), str) else ""
+            if isinstance(sid, str) and sid and target_type in _INTERCEPTED_TARGET_TYPES:
                 self._page_sessions.add(sid)
+                self._session_types[sid] = target_type
                 target_id = info.get("targetId")
                 if isinstance(target_id, str) and target_id:
                     self._session_targets[sid] = target_id
                 logger.debug(
-                    "attached to page target ...%s (%s) session=%s",
+                    "attached to %s target ...%s (%s) session=%s",
+                    target_type,
                     str(info.get("targetId", ""))[-4:],
                     info.get("url", ""),
                     sid,
                 )
-                task = self._spawn(self._enable_network(sid, str(target_id or "")))
+                task = self._spawn(self._enable_network(sid, str(target_id or ""), target_type))
                 self._enable_tasks.add(task)
                 task.add_done_callback(self._enable_tasks.discard)
         elif method == "Target.detachedFromTarget":
             sid = params.get("sessionId")
             if sid:
                 self._page_sessions.discard(sid)
+                self._session_types.pop(sid, None)
                 self._fetch_enabled.discard(sid)
                 self._fetch_broken.pop(sid, None)
                 dead_target = self._session_targets.pop(sid, None)
@@ -1018,6 +1193,101 @@ class TrafficCapture:
         elif method == "Fetch.requestPaused":
             if session_id is not None and self._policy is not None:
                 self._spawn(self._handle_fetch_paused(session_id, params))
+        elif method == "Runtime.bindingCalled":
+            if session_id is not None:
+                self._spawn(self._on_binding_called(session_id, params))
+        elif method == "Runtime.executionContextCreated":
+            if session_id is not None and self._policy is not None and not self._ws_proxy_active:
+                self._spawn(self._bind_execution_context(session_id, params))
+
+    async def _bind_execution_context(self, session_id: str, params: dict) -> None:
+        """Bind the WebSocket guard bindings on a newly created execution context."""
+        context = params.get("context") if isinstance(params.get("context"), dict) else {}
+        context_id = context.get("id")
+        if not isinstance(context_id, int):
+            return
+        for binding_name in ("__oxsyWsCheck", "__oxsyWsLog"):
+            try:
+                await self._send(
+                    "Runtime.addBinding",
+                    {"name": binding_name, "executionContextId": context_id},
+                    session_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Runtime.addBinding(%s) failed for session %s context %s: %s",
+                    binding_name,
+                    session_id,
+                    context_id,
+                    exc,
+                )
+
+    async def _on_binding_called(self, session_id: str, params: dict) -> None:
+        """Handle calls from the injected page guard (WebSocket policy checks/logs)."""
+        name = params.get("name")
+        payload = params.get("payload")
+        if name not in ("__oxsyWsCheck", "__oxsyWsLog") or not isinstance(payload, str):
+            return
+        try:
+            data = json.loads(payload)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        target_id = self._session_targets.get(session_id)
+        if name == "__oxsyWsLog":
+            url = data.get("url")
+            reason = data.get("reason")
+            if isinstance(url, str) and url and isinstance(reason, str) and reason:
+                self._report_blocked(url, reason, "WebSocket", target_id)
+            return
+        req_id = data.get("id")
+        url = data.get("url")
+        if not isinstance(req_id, str) or not req_id:
+            return
+        allowed = False
+        reason = ""
+        if not isinstance(url, str) or not url:
+            reason = "request has no URL (fail closed)"
+        else:
+            policy = self._policy
+            if policy is None:
+                reason = "no active URL policy (fail closed)"
+            else:
+                lower = url.lower()
+                if lower.startswith("wss://"):
+                    probe = "https://" + url[6:]
+                elif lower.startswith("ws://"):
+                    probe = "http://" + url[5:]
+                elif lower.startswith("https://") or lower.startswith("http://"):
+                    probe = url
+                else:
+                    probe = ""
+                    scheme = url.split(":", 1)[0] if ":" in url else "?"
+                    reason = (
+                        f"URL scheme `{scheme}` is not allowed by request interception "
+                        "(only ws/wss)"
+                    )
+                if probe:
+                    try:
+                        await policy.validate_url(probe)
+                        allowed = True
+                    except Exception as exc:
+                        reason = str(exc) or type(exc).__name__
+        if not allowed:
+            self._report_blocked(url if isinstance(url, str) else "", reason, "WebSocket", target_id)
+        result = json.dumps({"id": req_id, "allowed": allowed})
+        expression = f"globalThis.__oxsyWsResult && globalThis.__oxsyWsResult({result})"
+        try:
+            await self._send(
+                "Runtime.evaluate", {"expression": expression, "returnByValue": True}, session_id
+            )
+        except Exception as exc:
+            logger.debug(
+                "failed to deliver WebSocket policy result to session %s: %s", session_id, exc
+            )
 
     def _cancel_hop(self, hop: _Hop) -> None:
         if hop.request_timer is not None:
@@ -1041,23 +1311,73 @@ class TrafficCapture:
                 waiter.timer.cancel()
             self._cancel_hop(waiter.hop)
             self._redirects.remove(waiter)
+        for key in [k for k in self._seq if k[0] == session_id]:
+            self._seq.pop(key, None)
+        for key in [k for k in self._ws_sockets if k[0] == session_id]:
+            self._ws_sockets.pop(key, None)
+        self._guard_installed.discard(session_id)
+        self._guard_scripts.pop(session_id, None)
+        self._guard_broken.pop(session_id, None)
 
-    async def _enable_network(self, session_id: str, target_id: str = "") -> None:
+    async def _auto_attach_children(self, session_id: str) -> str | None:
+        """Auto-attach child targets (OOPIFs, workers, service workers) on a page/iframe session.
+
+        Browser-level ``Target.setAutoAttach`` only sees top-level targets; without this call a
+        page's cross-origin iframes and workers get their own CDP sessions that are never
+        intercepted (their requests would leave Chrome unchecked). Returns an error string or
+        ``None`` on success.
+        """
+        try:
+            await self._send(
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                session_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return f"Target.setAutoAttach failed: {exc}"
+        return None
+
+    async def _enable_network(self, session_id: str, target_id: str = "", target_type: str = "page") -> None:
         try:
             await self._send("Network.enable", dict(_NETWORK_ENABLE_PARAMS), session_id)
         except Exception as exc:
             logger.warning("Network.enable failed for session %s: %s", session_id, exc)
         # Request interception is a hard gate, not a capture nicety: enable it independently of
         # Network.enable and record the outcome so an unprotected session is never driven silently.
+        error: str | None = None
         if self.interception_wanted():
             error = await self._enable_fetch(session_id)
+            if error is None and target_type in _AUTO_ATTACH_PARENT_TYPES:
+                error = await self._auto_attach_children(session_id)
             if error is not None:
+                self._fetch_enabled.discard(session_id)
+                self._fetch_broken[session_id] = error
                 logger.error(
-                    "Fetch.enable failed for session %s after %d attempts: %s; the session is "
+                    "request interception failed for session %s (%s): %s; the session is "
                     "NOT intercepted and will be refused",
                     session_id,
-                    _FETCH_ENABLE_ATTEMPTS,
+                    target_type or "?",
                     error,
+                )
+        if error is None and self._policy is not None:
+            guard_error = await self._install_guard(session_id, target_type)
+            if guard_error is not None:
+                self._fetch_enabled.discard(session_id)
+                self._fetch_broken[session_id] = guard_error
+                error = guard_error
+        if error is None:
+            # Targets attach paused (`waitForDebuggerOnStart: true`) so their first request
+            # cannot race `Fetch.enable`; resume only after the interception gate is armed.
+            # When interception failed the target stays paused (fail closed).
+            try:
+                await self._send("Runtime.runIfWaitingForDebugger", {}, session_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Runtime.runIfWaitingForDebugger failed for session %s: %s", session_id, exc
                 )
         if target_id:
             self._net_ready_targets.add(target_id)
@@ -1078,6 +1398,11 @@ class TrafficCapture:
                         "patterns": [
                             {"urlPattern": "http://*", "requestStage": "Request"},
                             {"urlPattern": "https://*", "requestStage": "Request"},
+                            # WebSocket handshakes: harmless if a Chrome build does not match
+                            # them, but when they do pause they go through the default-deny
+                            # handler below instead of bypassing the policy.
+                            {"urlPattern": "ws://*", "requestStage": "Request"},
+                            {"urlPattern": "wss://*", "requestStage": "Request"},
                         ]
                     },
                     session_id,
@@ -1097,39 +1422,46 @@ class TrafficCapture:
         return last_error
 
     async def _handle_fetch_paused(self, session_id: str, params: dict) -> None:
-        """CDP Fetch request-stage handler: fail disallowed HTTP(S) requests before they leave
-        Chrome (blocks metadata/private subresources, JS fetches and redirect targets even when
-        the navigation itself was not validated by the caller)."""
+        """CDP Fetch request-stage handler: fail disallowed requests before they leave Chrome.
+
+        Fail closed: only HTTP(S) URLs that pass the active policy are continued; any other
+        scheme, a missing/empty URL, or a policy error is failed with ``BlockedByClient``
+        (blocks metadata/private subresources, JS fetches and redirect targets even when the
+        navigation itself was not validated by the caller).
+        """
         request_id = params.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             return
         request = params.get("request") if isinstance(params.get("request"), dict) else {}
         url = request.get("url") if isinstance(request.get("url"), str) else ""
-        allowed = True
+        allowed = False
         reason = ""
-        if url and (url.lower().startswith("http://") or url.lower().startswith("https://")):
-            try:
-                await self._policy.validate_url(url)
-            except Exception as exc:
-                allowed = False
-                reason = str(exc)
+        lower = url.lower()
+        if url and (lower.startswith("http://") or lower.startswith("https://")):
+            policy = self._policy
+            if policy is None:
+                reason = "no active URL policy (fail closed)"
+            else:
+                try:
+                    await policy.validate_url(url)
+                    allowed = True
+                except Exception as exc:
+                    reason = str(exc)
+        elif not url:
+            reason = "request has no URL (fail closed)"
+        else:
+            scheme = url.split("://", 1)[0] if "://" in url else "?"
+            reason = f"URL scheme `{scheme}` is not allowed by request interception (only http/https)"
         try:
             if allowed:
                 await self._send("Fetch.continueRequest", {"requestId": request_id}, session_id)
             else:
-                logger.warning(
-                    "blocked HTTP request by URL policy at CDP Fetch level: %s (%s)", url, reason
+                self._report_blocked(
+                    url,
+                    reason,
+                    params.get("resourceType"),
+                    self._session_targets.get(session_id),
                 )
-                try:
-                    if callable(self._on_blocked):
-                        self._on_blocked(
-                            self._session_targets.get(session_id),
-                            url,
-                            reason,
-                            params.get("resourceType"),
-                        )
-                except Exception:
-                    pass
                 await self._send(
                     "Fetch.failRequest",
                     {"requestId": request_id, "errorReason": "BlockedByClient"},
@@ -1150,6 +1482,93 @@ class TrafficCapture:
             await asyncio.sleep(0.02)
         logger.debug("traffic capture not ready for target ...%s within %.1fs", target_id[-6:], timeout)
         return False
+
+    # ------------------------------------------------------------------ blocked reporting
+
+    def _report_blocked(
+        self, url: str, reason: str, resource_type: Any, target_id: str | None = None
+    ) -> None:
+        """Log a policy block in the same format used by the CDP Fetch gate + notify the backend."""
+        logger.warning(
+            "blocked HTTP request by URL policy at CDP Fetch level: %s (%s)", url, reason
+        )
+        try:
+            if callable(self._on_blocked):
+                self._on_blocked(target_id, url, reason, resource_type)
+        except Exception:
+            pass
+
+    def _remember_target_url(
+        self,
+        table: dict[tuple[str, int], tuple[str, float]],
+        url: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        key = _url_target_key(url)
+        if key is None:
+            return
+        stamp = time.monotonic() if now is None else now
+        table[key] = (url, stamp)
+        if len(table) > _TARGET_URL_MAX:
+            cutoff = stamp - _TARGET_URL_TTL
+            for old_key in [k for k, (_, ts) in table.items() if ts < cutoff]:
+                table.pop(old_key, None)
+            if len(table) > _TARGET_URL_MAX:
+                oldest = sorted(table.items(), key=lambda item: item[1][1])[: len(table) // 2]
+                for old_key, _ in oldest:
+                    table.pop(old_key, None)
+
+    def lookup_target_url(self, host: str, port: int) -> tuple[str, str] | None:
+        """Return ``(url, resource_type)`` recently announced by CDP for host:port.
+
+        Used to attribute a SOCKS-proxy rejection to the WebSocket handshake (or HTTP request)
+        Chrome was opening and to log the same URL/reason format as the Fetch gate.
+        """
+        normalized = (host or "").strip().strip("[]").lower().rstrip(".")
+        try:
+            port_int = int(port)
+        except (TypeError, ValueError):
+            return None
+        key = (normalized, port_int)
+        now = time.monotonic()
+        candidates: list[tuple[str, float, str]] = []
+        ws = self._pending_ws_targets.get(key)
+        if ws is not None and now - ws[1] <= _TARGET_URL_TTL:
+            candidates.append((ws[0], ws[1], "WebSocket"))
+        http = self._recent_http_targets.get(key)
+        if http is not None and now - http[1] <= _TARGET_URL_TTL:
+            candidates.append((http[0], http[1], "Other"))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[1], reverse=True)
+        best = candidates[0]
+        return best[0], best[2]
+
+    async def record_proxy_block(self, host: str, port: int, reason: str) -> None:
+        """Callback for the SOCKS5 policy proxy: log a connection-blocked event.
+
+        ``Network.webSocketCreated`` normally arrives a fraction of a millisecond before the TCP
+        connect reaches the proxy; give a freshly emitted CDP event a tiny grace window so the
+        recorded URL is the real ``ws://``/``wss://`` handshake URL.
+        """
+        found = self.lookup_target_url(host, port)
+        if found is None:
+            # Give the CDP event a short grace window (normally it leads the TCP connect by
+            # less than a millisecond; loaded hosts can delay event delivery slightly).
+            for _ in range(10):
+                await asyncio.sleep(0.005)
+                found = self.lookup_target_url(host, port)
+                if found is not None:
+                    break
+        if found is not None:
+            url, resource_type = found
+        else:
+            literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            scheme = "https" if port == 443 else "http"
+            url = f"{scheme}://{literal}:{port}/"
+            resource_type = "Other"
+        self._report_blocked(url, reason, resource_type, None)
 
     # ------------------------------------------------------------------ emission helpers
 
@@ -1538,6 +1957,8 @@ class TrafficCapture:
             request_id=request_id,
         )
         self._hops[ident] = hop
+        if hop.url:
+            self._remember_target_url(self._recent_http_targets, hop.url)
         if body_unavailable:
             # hasPostData was true but Chrome omitted postData/postDataEntries: recover it via
             # Network.getRequestPostData before the request notification may be emitted.
@@ -1729,6 +2150,7 @@ class TrafficCapture:
         if not isinstance(request_id, str) or not request_id:
             return
         ident = (session_id, request_id)
+        self._seq.pop(ident, None)
         hop = self._hops.get(ident)
         if hop is not None and hop.finish_timer is not None:
             hop.finish_timer.cancel()
@@ -1794,6 +2216,7 @@ class TrafficCapture:
         if not isinstance(request_id, str) or not request_id:
             return
         ident = (session_id, request_id)
+        self._seq.pop(ident, None)
         hop = self._hops.get(ident)
         if hop is not None and hop.finish_timer is not None:
             hop.finish_timer.cancel()
@@ -1821,10 +2244,33 @@ class TrafficCapture:
         request_id = params.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             return
+        url = str(params.get("url") or "")
+        if url:
+            self._remember_target_url(self._pending_ws_targets, url)
+        if self._policy is not None and url and not self._ws_proxy_active:
+            # External CDP mode: the local SOCKS proxy cannot be injected into a Chrome we
+            # did not launch, so the injected page guard blocks the handshake. Keep an event-time
+            # check as defense in depth (it cannot stop the TCP connect itself).
+            lower = url.lower()
+            probe = url
+            if lower.startswith("wss://"):
+                probe = "https://" + url[6:]
+            elif lower.startswith("ws://"):
+                probe = "http://" + url[5:]
+            self._spawn(self._check_ws_url(session_id, probe, url, params))
         self._ws_sockets[(session_id, request_id)] = {
-            "url": str(params.get("url") or ""),
+            "url": url,
             "socket_key": f"{session_id}:{request_id}",
         }
+
+    async def _check_ws_url(self, session_id: str, probe: str, url: str, params: dict) -> None:
+        policy = self._policy
+        if policy is None:
+            return
+        try:
+            await policy.validate_url(probe)
+        except Exception as exc:
+            self._report_blocked(url, str(exc), "WebSocket", self._session_targets.get(session_id))
 
     def _on_ws_frame(self, session_id: str, params: dict, direction: str) -> None:
         if self._emit_ws is None or session_id not in self._page_sessions:

@@ -4,6 +4,94 @@ use super::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[tokio::test]
+async fn pt1_pool_resolution_uses_session_project_and_errors_in_web() {
+    let fake = FakeSidecar::new("pt1-pool");
+    let dir = std::env::temp_dir().join(format!("oxsy-pt1-pool-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let traffic = Arc::new(crate::traffic::TrafficStore::new(Default::default()));
+    let pool = Arc::new(BrowserPool::new(
+        fake.config(),
+        Arc::clone(&traffic),
+        dir.join("profiles"),
+        dir.join("shots"),
+    ));
+    let main_tools = Arc::new(ToolRegistry::new());
+    bind_pool_to_tools(&main_tools, &pool);
+    bind_pool_to_scope(&pool, Some("sess-shared"), Some("proj-shared"));
+
+    // A subagent uses a different ToolRegistry and a different tool_output_dir; lookup by
+    // session/project must still return the WebState's shared pool.
+    let child_tools = Arc::new(ToolRegistry::new());
+    let child_output = dir.join("subagent-tool-output");
+    let resolved = resolve_pool_for_tool_scoped(
+        None,
+        Some(&child_tools),
+        &dir,
+        &child_output,
+        Some("sess-shared"),
+        Some("proj-shared"),
+        true,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&resolved, &pool));
+    assert!(Arc::ptr_eq(&resolved.traffic_store(), &traffic));
+    assert!(Arc::ptr_eq(&resolved.vuln_store(), &pool.vuln_store()));
+    assert!(Arc::ptr_eq(&resolved.sitemap_store(), &pool.sitemap_store()));
+
+    // Session-only and project-only lookups also work.
+    let by_session = resolve_pool_for_tool_scoped(
+        None,
+        None,
+        &dir,
+        &child_output,
+        Some("sess-shared"),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&by_session, &pool));
+    let by_project = resolve_pool_for_tool_scoped(
+        None,
+        None,
+        &dir,
+        &child_output,
+        None,
+        Some("proj-shared"),
+        true,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&by_project, &pool));
+
+    // Web mode must error (and never create an isolated fallback pool) if unbound.
+    let err = resolve_pool_for_tool_scoped(
+        None,
+        Some(&child_tools),
+        &dir,
+        &child_output,
+        Some("sess-unbound"),
+        Some("proj-unbound"),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not bound"), "{err}");
+
+    // Standalone/CLI mode keeps the fallback pool behavior.
+    let cli = resolve_pool_for_tool_scoped(
+        None,
+        None,
+        &dir,
+        &child_output,
+        Some("sess-cli"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!Arc::ptr_eq(&cli, &pool));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn browser_dir_and_python_resolution_order() {
     let base = std::env::temp_dir().join(format!("oxsy-bdir-{}", uuid::Uuid::new_v4()));
@@ -171,6 +259,7 @@ async fn manager_lazy_start_status_and_traffic_and_headless_cdp_options() {
     let mut cfg = fake.config();
     cfg.headless = false;
     cfg.cdp_url = Some("http://127.0.0.1:9333".to_string());
+    cfg.profiles_root = Some(fake.path().join("profiles-root"));
     let manager = Arc::new(BrowserManager::new(cfg));
 
     // status() before any tool call must NOT start sidecar / Chrome.
@@ -199,6 +288,11 @@ async fn manager_lazy_start_status_and_traffic_and_headless_cdp_options() {
     assert_eq!(start_params["cdp_url"], "http://127.0.0.1:9333");
     assert_eq!(start_params["capture_traffic"], true);
     assert!(start_params.get("user_data_dir").is_some());
+    assert_eq!(
+        start_params["profiles_root"],
+        json!(fake.path().join("profiles-root").to_string_lossy()),
+        "profiles_root is forwarded to the sidecar for legacy-profile marker backfill"
+    );
     assert_eq!(start_params["window_size"], json!([1280, 800]));
 
     manager.shutdown().await;
@@ -459,5 +553,52 @@ async fn manager_takeover_human_refreshes_view_cache_best_effort() {
     assert_eq!(res_agent["mode"], "agent");
     assert_eq!(manager.control_mode(), "agent");
 
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn manager_pushes_changed_policy_to_running_sidecar_before_next_request() {
+    let fake = FakeSidecar::new("mgr-policy-hot");
+    let manager = fake.manager();
+    manager.ensure_running().await.unwrap();
+    let log_path = manager.screenshot_dir().join("rpc_log.jsonl");
+    let start_params: Value = serde_json::from_str(
+        &std::fs::read_to_string(manager.screenshot_dir().join("start_params.json"))
+            .expect("start_params.json written by fake sidecar"),
+    )
+    .unwrap();
+    assert_eq!(start_params["block_private"], false);
+    assert!(!manager.policy_config().block_private);
+    let read_log = |path: &std::path::Path| -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    };
+
+    // Change the live policy without restarting: the next request pushes it via set_policy.
+    manager.set_policy_config(crate::browser::policy::BrowserPolicyConfig {
+        block_private: true,
+        ..manager.policy_config()
+    });
+    manager
+        .request("view", json!({"action": "state"}), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let log = read_log(&log_path);
+    let set_policies: Vec<&Value> =
+        log.iter().filter(|v| v["method"] == "set_policy").collect();
+    assert_eq!(set_policies.len(), 1, "{log:?}");
+    assert_eq!(set_policies[0]["params"]["block_private"], true, "{log:?}");
+
+    // Unchanged policy does not resend set_policy.
+    manager
+        .request("view", json!({"action": "state"}), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let log = read_log(&log_path);
+    let count = log.iter().filter(|v| v["method"] == "set_policy").count();
+    assert_eq!(count, 1, "{log:?}");
     manager.shutdown().await;
 }

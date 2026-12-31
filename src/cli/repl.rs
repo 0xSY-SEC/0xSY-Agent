@@ -5,7 +5,7 @@
 
 use crate::cli::{CtrlCWatcher, EventPrinter, ensure_cancel_flag};
 use crate::core::{AgentContext, AgentEvent, run_agent_loop};
-use crate::skills::expand_slash_command;
+use crate::skills::expand_cli_slash_command;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -68,7 +68,7 @@ pub async fn run_repl(mut ctx: AgentContext) -> ExitCode {
 
         // A `/name args` line that names a user-invocable skill expands to its prompt
         // (arguments + embedded `!` commands); anything else is sent as typed.
-        let message = expand_slash_command(&ctx.skills, &ctx.cwd, prompt)
+        let message = expand_cli_slash_command(&ctx, prompt)
             .await
             .unwrap_or_else(|| prompt.to_string());
 

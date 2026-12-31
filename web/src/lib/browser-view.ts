@@ -45,6 +45,7 @@ export type BrowserInputEvent =
 
 export interface BrowserViewTarget {
   session_id?: string | null;
+  project_id?: string | null;
   browser_session?: string | null;
 }
 
@@ -114,6 +115,7 @@ export async function postBrowserTakeover(
 ): Promise<TakeoverResult> {
   const body: Record<string, unknown> = { mode: target.mode };
   if (target.session_id) body.session_id = target.session_id;
+  if (target.project_id) body.project_id = target.project_id;
   if (target.browser_session) body.browser_session = target.browser_session;
   const data = await requestJson<Partial<TakeoverResult>>("/api/browser/takeover", {
     method: "POST",
@@ -135,6 +137,7 @@ export async function postBrowserViewInput(
 ): Promise<{ ok: boolean }> {
   const body: Record<string, unknown> = { event: target.event };
   if (target.session_id) body.session_id = target.session_id;
+  if (target.project_id) body.project_id = target.project_id;
   if (target.browser_session) body.browser_session = target.browser_session;
   const data = await requestJson<{ ok?: unknown }>("/api/browser/view/input", {
     method: "POST",
@@ -147,6 +150,7 @@ export async function postBrowserViewInput(
 
 export interface BrowserViewActionParams {
   session_id?: string | null;
+  project_id?: string | null;
   browser_session?: string | null;
   action: "state" | "navigate" | "back" | "forward" | "reload" | "new_tab" | "activate_tab" | "close_tab";
   url?: string | null;
@@ -161,6 +165,7 @@ export async function postBrowserViewAction(
 ): Promise<BrowserPageInfo & { ok: boolean }> {
   const body: Record<string, unknown> = { action: params.action };
   if (params.session_id?.trim()) body.session_id = params.session_id.trim();
+  if (params.project_id?.trim()) body.project_id = params.project_id.trim();
   if (params.browser_session?.trim()) body.browser_session = params.browser_session.trim();
   if (params.url !== null && params.url !== undefined) body.url = params.url;
   if (params.tab_id !== null && params.tab_id !== undefined) body.tab_id = params.tab_id;

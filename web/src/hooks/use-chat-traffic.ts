@@ -11,6 +11,7 @@ import {
   trafficStreamUrl,
   upsertTrafficSummaries,
 } from "@/lib/traffic";
+import { errorMessage, isAbortError } from "@/lib/utils";
 
 export type ChatTrafficConnState = "connecting" | "connected" | "reconnecting";
 
@@ -46,9 +47,10 @@ function normalizeChatTrafficScope(scope: ChatTrafficScope): TrafficStreamParams
 export function useChatTraffic(
   enabled = true,
   scope?: ChatTrafficScope,
-): { entries: TrafficSummary[]; connState: ChatTrafficConnState } {
+): { entries: TrafficSummary[]; connState: ChatTrafficConnState; error: string | null } {
   const [entries, setEntries] = React.useState<TrafficSummary[]>([]);
   const [connState, setConnState] = React.useState<ChatTrafficConnState>("connecting");
+  const [error, setError] = React.useState<string | null>(null);
   const [keepAlive, setKeepAlive] = React.useState(false);
   const liveSeqRef = React.useRef(0);
   const liveLogRef = React.useRef<LoggedTrafficEvent[]>([]);
@@ -60,6 +62,9 @@ export function useChatTraffic(
     [session_id, project_id, unassigned, owner, source, q, method, status, host],
   );
   const hasScope = trafficStreamUrl(streamParams) !== "/api/traffic/stream";
+  const scopeKey = trafficStreamUrl(streamParams);
+  const scopeKeyRef = React.useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
   const shouldConnect = (enabled || keepAlive) && hasScope;
 
   // Keep the stream alive after the panel closes while traffic entries exist, so the header
@@ -75,11 +80,14 @@ export function useChatTraffic(
     liveSeqRef.current = 0;
     liveLogRef.current = [];
     setEntries([]);
+    setError(null);
   }, [hasScope]);
 
   React.useEffect(() => {
     if (!shouldConnect) return;
     setConnState("connecting");
+    setError(null);
+    const requestedScopeKey = scopeKey;
     // Scope changed: discard the previous scope's replay log so events cannot leak across scopes.
     liveSeqRef.current = 0;
     liveLogRef.current = [];
@@ -106,9 +114,13 @@ export function useChatTraffic(
           if (ev.entry) next = upsertTrafficSummaries(next, [ev.entry]);
         }
         setEntries(next);
+        setError(null);
         snapshotOk = true;
-      } catch {
-        // Stream still delivers live entries even if initial snapshot fails.
+      } catch (err) {
+        // Stream still delivers live entries even if initial snapshot fails; surface a current
+        // scope's 400/403 reason instead of silently showing an empty list.
+        if (disposed || isAbortError(err) || scopeKeyRef.current !== requestedScopeKey) return;
+        setError(errorMessage(err));
       }
     };
 
@@ -163,7 +175,7 @@ export function useChatTraffic(
       disposed = true;
       disposeStream();
     };
-  }, [shouldConnect, streamParams]);
+  }, [shouldConnect, streamParams, scopeKey]);
 
-  return { entries, connState };
+  return { entries, connState, error };
 }

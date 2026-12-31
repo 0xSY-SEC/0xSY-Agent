@@ -24,7 +24,7 @@
 //! (inline array, block list or comma-separated string; `*` or omitted = all tools),
 //! `disallowed_tools` / `disallowedTools`, `model` (`inherit` = parent model), `effort`
 //! (`none` / `low` / `medium` / `high` / `xhigh` / `max`; `inherit` = parent effort),
-//! `max_turns` / `maxTurns`, `background` (default false: always launch this agent in the
+//! `max_turns` / `maxTurns` (1..=500; values above 500 are clamped to 500), `background` (default false: always launch this agent in the
 //! background), `omit_claude_md` / `omitClaudeMd`, `context` (`fresh` (default) or `fork`:
 //! inherit the parent conversation / system prompt / exact tool array, design doc §2.8) and
 //! `isolation` (`worktree`: run in an isolated git worktree of the parent repository, design
@@ -146,7 +146,8 @@ pub struct AgentDefinition {
     /// Reasoning effort override (`none`, `low`, `medium`, `high`, `xhigh`, `max`); `None`
     /// inherits the parent agent's reasoning effort.
     pub effort: Option<String>,
-    /// Maximum number of model turns for the subagent (`None` = runtime default 50).
+    /// Maximum number of model turns for the subagent (`None` = runtime default 50). Values
+    /// are clamped to 1..=500 when parsed.
     pub max_turns: Option<u32>,
     /// Always launch this agent in the background (frontmatter `background: true`).
     pub background: bool,
@@ -240,7 +241,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<AgentDefinition, String> {
                     if parsed == 0 {
                         return Err("invalid `max_turns` value `0` (must be at least 1)".to_string());
                     }
-                    max_turns = Some(parsed);
+                    max_turns = Some(parsed.min(crate::config::MAX_SUBAGENT_MAX_TURNS));
                 }
             }
             "background" => {
@@ -635,6 +636,17 @@ Body text\n";
         assert!(err.contains("context"), "{err}");
         let err = parse_agent_markdown("---\nname: x\nisolation: remote\n---\nbody").unwrap_err();
         assert!(err.contains("isolation"), "{err}");
+    }
+
+    #[test]
+    fn max_turns_above_the_limit_is_clamped_to_500() {
+        let huge = parse_agent_markdown("---\nname: x\nmax_turns: 100000\n---\nbody").unwrap();
+        assert_eq!(huge.max_turns, Some(crate::config::MAX_SUBAGENT_MAX_TURNS));
+        assert_eq!(huge.max_turns, Some(500));
+        let at_limit = parse_agent_markdown("---\nname: x\nmaxTurns: 500\n---\nbody").unwrap();
+        assert_eq!(at_limit.max_turns, Some(500));
+        let just_over = parse_agent_markdown("---\nname: x\nmax_turns: 501\n---\nbody").unwrap();
+        assert_eq!(just_over.max_turns, Some(500));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Helpers for the main agent's network/attack topology (`update_topology` tool / `topology` SSE event).
 
 import { Box, Bug, Flag, Globe, KeyRound, type LucideIcon, Monitor, Network, Shield, User, Users } from "lucide-react";
+import { scopeQueryString } from "./api-scope";
 import { readStorage, writeStorage } from "./models";
 import { isRecord } from "./utils";
 
@@ -618,19 +619,24 @@ async function readErrorMessage(res: Response): Promise<string> {
  * do not expose the lightweight route (404/405) so the transcript is not re-downloaded on
  * normal operation.
  */
-export async function fetchSessionTopology(sessionId: string, signal?: AbortSignal): Promise<SessionTopology | null> {
+export async function fetchSessionTopology(
+  sessionId: string,
+  signal?: AbortSignal,
+  projectId?: string | null,
+): Promise<SessionTopology | null> {
   const id = sessionId.trim();
   if (!id) throw new Error("缺少会话 ID");
   const encoded = encodeURIComponent(id);
+  const query = scopeQueryString({ projectId });
   const init: RequestInit = {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
   };
-  let res = await fetch(`/api/sessions/${encoded}/topology`, init);
+  let res = await fetch(`/api/sessions/${encoded}/topology${query}`, init);
   if ((res.status === 404 || res.status === 405) && !signal?.aborted) {
     // Older backend without the lightweight endpoint: fall back to the session detail payload.
-    res = await fetch(`/api/sessions/${encoded}`, init);
+    res = await fetch(`/api/sessions/${encoded}${query}`, init);
   }
   if (!res.ok) throw new Error(await readErrorMessage(res));
   const data: unknown = await res.json();

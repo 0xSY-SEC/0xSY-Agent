@@ -584,12 +584,28 @@ pub const AGENT_MEMORY_DESCRIPTION: &str = "Read and write this agent's dedicate
 /// agent's user/project memories.
 #[derive(Debug, Clone)]
 pub struct AgentMemoryTool {
+    /// Project-scoped directory new writes go to.
     root: PathBuf,
+    /// Legacy (pre-project-isolation) directory, read-only fallback when `root` has no
+    /// memories yet. Existing files there are never moved or deleted automatically.
+    legacy_root: Option<PathBuf>,
 }
 
 impl AgentMemoryTool {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, legacy_root: None }
+    }
+
+    /// Tool bound to a project-scoped directory with read-back of the legacy directory when
+    /// the new directory is still empty.
+    pub fn with_legacy(root: PathBuf, legacy_root: Option<PathBuf>) -> Self {
+        Self { root, legacy_root }
+    }
+
+    /// Directory reads/listing/deletes operate on: the project-scoped directory once it has
+    /// memories, otherwise the legacy directory when that one has memories.
+    fn read_root(&self) -> &Path {
+        memory::agent_memory_effective_read_dir(&self.root, self.legacy_root.as_deref())
     }
 
     fn write(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -647,7 +663,7 @@ impl AgentMemoryTool {
             Ok(slug) => slug,
             Err(detail) => return Ok(slug_error(detail)),
         };
-        let path = self.root.join(format!("{slug}.md"));
+        let path = self.read_root().join(format!("{slug}.md"));
         if !path.is_file() {
             return Ok(ToolResult::error(format!(
                 "memory: no agent memory named \"{slug}\" found"
@@ -674,7 +690,7 @@ impl AgentMemoryTool {
             Ok(slug) => slug,
             Err(detail) => return Ok(slug_error(detail)),
         };
-        match memory::delete_memory(&self.root, &slug) {
+        match memory::delete_memory(self.read_root(), &slug) {
             Ok(true) => Ok(ToolResult::ok(format!(
                 "Deleted agent memory \"{slug}\" and removed its MEMORY.md entry"
             ))
@@ -691,7 +707,7 @@ impl AgentMemoryTool {
     }
 
     fn list(&self, parsed: ParsedInput) -> Result<ToolResult, ToolError> {
-        let mut entries = memory::list_project_memories(&self.root);
+        let mut entries = memory::list_project_memories(self.read_root());
         for entry in &mut entries {
             entry.scope = "agent".to_string();
         }
@@ -719,9 +735,9 @@ impl AgentMemoryTool {
             None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
             Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
         };
-        // Pass a guaranteed-missing sibling user directory so only `self.root` is scanned.
+        // Pass a guaranteed-missing sibling user directory so only the agent directory is scanned.
         let empty = self.root.join("__oxsy_agent_memory_user_scope_empty__");
-        let mut hits = memory::search_memories(&empty, &self.root, &query, limit);
+        let mut hits = memory::search_memories(&empty, self.read_root(), &query, limit);
         for hit in &mut hits {
             hit.scope = "agent".to_string();
         }

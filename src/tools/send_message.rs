@@ -316,6 +316,8 @@ mod tests {
     }
     #[tokio::test]
     async fn background_bash_tasks_are_rejected_and_never_queued() {
+        // Registering a bash task persists a manifest under `bash_tasks_dir()` (OXSY_HOME).
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("send-message").await;
         let tool = SendMessageTool::new();
         let (ctx, registry) = ctx_with_registry();
         let mut task = TaskState::new_bash(

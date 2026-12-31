@@ -10,20 +10,20 @@
 //!   After writing, the effective runtime config in [`WebState`] is updated and reused/next
 //!   session `AgentContext`s are synchronized so subsequent runs use the new values.
 //!
-//! Hot-reload limitation: whitelisted runtime fields (`model`, `reasoning_effort`,
-//! `permission_mode`, `max_turns`, compaction/memory toggles, `bash_timeout_ms`,
-//! `agent_background_default`/`wait_background_on_end`, etc.) take effect without restart.
-//! Provider-only fields (`max_tokens`, `llm_max_retries`, `llm_retry_base_ms`,
-//! `llm_retry_max_ms`, `llm_fallback_models`) and browser-process settings
-//! (`browser_headless`, `browser_idle_timeout_ms`, `browser_block_private`) are persisted and
-//! returned immediately but only fully apply to long-lived providers/pools after restart; the
-//! PUT response lists any such patched keys under `restart_required`.
+//! Hot-reload: every whitelisted setting takes effect without restarting the service. Model
+//! settings (`max_tokens`, `llm_max_retries`, `llm_retry_base_ms`, `llm_retry_max_ms`,
+//! `llm_fallback_models`) are re-read before every model request; `browser_idle_timeout_ms`
+//! is read on every sweeper tick; `browser_block_private` (and the rest of the URL policy) is
+//! read on every browser request and pushed to running browser instances via `set_policy`.
+//! `browser_headless` only applies to newly started browser instances (already running
+//! instances keep their mode), so it stays the only key reported under `restart_required`.
 
 use crate::config::{
     Config, FileSettings, MIN_MAX_RESULT_SIZE_CHARS, ModelLimits, normalize_reasoning_effort,
 };
 use crate::hooks::HookSettings;
 use crate::permissions::{PermissionMode, PermissionSettings};
+use crate::tools::risk::RiskGateSettings;
 use crate::providers::ModelCatalogEntry;
 use crate::web::WebState;
 use axum::body::Bytes;
@@ -49,7 +49,7 @@ static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 24] = [
+pub const WHITELIST_KEYS: [&str; 36] = [
     "model",
     "provider",
     "permission_mode",
@@ -73,7 +73,86 @@ pub const WHITELIST_KEYS: [&str; 24] = [
     EXTRA_MODELS_KEY,
     "hooks",
     "permissions",
+    "risk_gate",
     "model_limits",
+    "asset_rate_per_sec",
+    "auto_add_dictionary",
+    "fofa_key",
+    "quake_key",
+    "yingtu_key",
+    "shodan_key",
+    "fengniao_key",
+    "log_retention_days",
+    "project_env_enabled",
+    "project_env_image",
+    "project_env_idle_minutes",
+];
+
+/// 平台 Key 的只读状态视图：只返回是否已设置与末 4 位提示，绝不返回明文。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderKeyStatus {
+    pub configured: bool,
+    pub hint: String,
+}
+
+impl ProviderKeyStatus {
+    /// 从原始值计算状态；`hint` 为末 4 位（未设置时为空字符串）。
+    pub fn from_key(raw: Option<&str>) -> Self {
+        let trimmed = raw.map(str::trim).filter(|value| !value.is_empty());
+        match trimmed {
+            Some(key) => {
+                let chars: Vec<char> = key.chars().collect();
+                let start = chars.len().saturating_sub(4);
+                Self {
+                    configured: true,
+                    hint: chars[start..].iter().collect(),
+                }
+            }
+            None => Self { configured: false, hint: String::new() },
+        }
+    }
+}
+
+/// 公共配置视图的字段集合（`config_json_has_all_keys_and_no_secrets` 校验）。
+#[allow(dead_code)]
+pub const CONFIG_JSON_FIELDS: &[&str] = &[
+    "model",
+    "provider",
+    "cwd",
+    "permission_mode",
+    "reasoning_effort",
+    "max_turns",
+    "subagent_max_turns",
+    "max_tokens",
+    "max_result_size_chars",
+    "auto_compact",
+    "microcompact",
+    "auto_compact_threshold_tokens",
+    "memory_auto_extract",
+    "memory_auto_consolidate",
+    "bash_timeout_ms",
+    "browser_headless",
+    "browser_idle_timeout_ms",
+    "browser_block_private",
+    "llm_max_retries",
+    "llm_retry_base_ms",
+    "llm_retry_max_ms",
+    "llm_fallback_models",
+    "hooks",
+    "permissions",
+    "risk_gate",
+    "model_limits",
+    "asset_rate_per_sec",
+    "auto_add_dictionary",
+    "fofa_key",
+    "quake_key",
+    "yingtu_key",
+    "shodan_key",
+    "fengniao_key",
+    "log_retention_days",
+    "project_env_enabled",
+    "project_env_image",
+    "project_env_idle_minutes",
 ];
 
 /// Public configuration view (never includes `api_key` or `base_url`).
@@ -103,8 +182,29 @@ pub struct ConfigJson {
     pub llm_fallback_models: Vec<String>,
     pub hooks: HookSettings,
     pub permissions: PermissionSettings,
+    /// Dangerous-operation gate settings (master switch, strictness level, exempt paths).
+    pub risk_gate: RiskGateSettings,
     /// Per-model context-window overrides (`context_window` / optional `max_output_tokens`).
     pub model_limits: HashMap<String, ModelLimits>,
+    /// Asset collection per-target request rate (positive integer, default 20).
+    pub asset_rate_per_sec: u32,
+    /// Whether extracted dictionary words are automatically added to the dictionary (default true).
+    pub auto_add_dictionary: bool,
+    /// Mapping-platform API key statuses: `{configured, hint}` only (never plaintext).
+    pub fofa_key: ProviderKeyStatus,
+    pub quake_key: ProviderKeyStatus,
+    pub yingtu_key: ProviderKeyStatus,
+    pub shodan_key: ProviderKeyStatus,
+    /// Fengniao (riskbird) key status; reflects config-file key or `FN_API_KEY` fallback.
+    pub fengniao_key: ProviderKeyStatus,
+    /// Log center retention period in days (positive integer, default 30).
+    pub log_retention_days: u32,
+    /// Whether per-project container environments are enabled (default true).
+    pub project_env_enabled: bool,
+    /// Base image name for per-project containers.
+    pub project_env_image: String,
+    /// Idle minutes before auto-pausing a container (0 disables).
+    pub project_env_idle_minutes: u64,
 }
 
 impl ConfigJson {
@@ -144,7 +244,19 @@ impl ConfigJson {
             llm_fallback_models: cfg.llm_fallback_models.clone(),
             hooks: cfg.hooks.clone(),
             permissions: cfg.permissions.clone(),
+            risk_gate: cfg.risk_gate.clone(),
             model_limits: cfg.model_limits.clone(),
+            asset_rate_per_sec: cfg.asset_rate_per_sec,
+            auto_add_dictionary: cfg.auto_add_dictionary,
+            fofa_key: ProviderKeyStatus::from_key(cfg.fofa_key.as_deref()),
+            quake_key: ProviderKeyStatus::from_key(cfg.quake_key.as_deref()),
+            yingtu_key: ProviderKeyStatus::from_key(cfg.yingtu_key.as_deref()),
+            shodan_key: ProviderKeyStatus::from_key(cfg.shodan_key.as_deref()),
+            fengniao_key: ProviderKeyStatus::from_key(cfg.fengniao_key.as_deref()),
+            log_retention_days: cfg.log_retention_days,
+            project_env_enabled: cfg.project_env_enabled,
+            project_env_image: cfg.project_env_image.clone(),
+            project_env_idle_minutes: cfg.project_env_idle_minutes,
         }
     }
 }
@@ -156,7 +268,7 @@ pub fn default_settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// Routes for `GET` / `PUT` `/api/config` using the default user settings path.
+/// Router with the default user settings path plus the provider connection-test route.
 pub fn router() -> Router<Arc<WebState>> {
     router_with_path(default_settings_path())
 }
@@ -165,6 +277,10 @@ pub fn router() -> Router<Arc<WebState>> {
 pub fn router_with_path(settings_path: PathBuf) -> Router<Arc<WebState>> {
     Router::new()
         .route("/api/config", axum::routing::get(get_config).put(put_config))
+        .route(
+            "/api/config/providers/{provider}/test",
+            axum::routing::post(test_provider_connection),
+        )
         .layer(Extension(settings_path))
 }
 
@@ -293,13 +409,68 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("permissions must be a valid permissions object: {e}"))?;
             Ok(json!(parsed))
         }
+        "risk_gate" => {
+            let mut parsed: RiskGateSettings = serde_json::from_value(value.clone())
+                .map_err(|e| format!("risk_gate must be a valid risk gate object: {e}"))?;
+            parsed.normalize();
+            if parsed.exempt_paths.iter().any(|path| !path.starts_with('/')) {
+                return Err("免确认路径必须是绝对路径".to_string());
+            }
+            Ok(json!(parsed))
+        }
         "model_limits" => validate_model_limits(value),
+        "asset_rate_per_sec" => match value
+            .as_u64()
+            .filter(|v| *v >= 1 && *v <= u64::from(u32::MAX))
+        {
+            Some(v) => Ok(json!(v)),
+            None => Err("asset_rate_per_sec must be a positive integer".to_string()),
+        },
+        "log_retention_days" => match value
+            .as_u64()
+            .filter(|v| *v >= 1 && *v <= u64::from(u32::MAX))
+        {
+            Some(v) => Ok(json!(v)),
+            None => Err("log_retention_days must be a positive integer".to_string()),
+        },
+        "project_env_image" => {
+            let image = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+                .ok_or_else(|| {
+                    "project_env_image must be a non-empty image name without whitespace".to_string()
+                })?;
+            Ok(json!(image))
+        }
+        "project_env_idle_minutes" => value
+            .as_u64()
+            .map(|v| json!(v))
+            .ok_or_else(|| "project_env_idle_minutes must be a non-negative integer".to_string()),
+        "fofa_key" | "quake_key" | "yingtu_key" | "shodan_key" | "fengniao_key" => {
+            match value.as_str() {
+                Some(raw) => {
+                    if raw.chars().any(char::is_control) {
+                        Err(format!("{key} must not contain control characters"))
+                    } else {
+                        // Empty / whitespace-only clears the saved key; errors never echo the value.
+                        Ok(json!(raw.trim()))
+                    }
+                }
+                None => Err(format!(
+                    "{key} must be a string (pass an empty string to clear the key)"
+                )),
+            }
+        }
         "auto_compact"
         | "microcompact"
         | "memory_auto_extract"
         | "memory_auto_consolidate"
         | "browser_headless"
-        | "browser_block_private" => value
+        | "browser_block_private"
+        | "auto_add_dictionary"
+        | "project_env_enabled" => value
             .as_bool()
             .map(|b| json!(b))
             .ok_or_else(|| format!("{key} must be a boolean")),
@@ -453,6 +624,12 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
                     }
                 }
             }
+            "risk_gate" => {
+                if let Ok(mut risk_gate) = serde_json::from_value::<RiskGateSettings>(value.clone()) {
+                    risk_gate.normalize();
+                    base.risk_gate = risk_gate;
+                }
+            }
             "auto_compact" => {
                 if let Some(b) = value.as_bool() {
                     base.auto_compact = b;
@@ -510,6 +687,53 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
                     base.browser_block_private = b;
                 }
             }
+            "asset_rate_per_sec" => {
+                if let Some(n) = value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                {
+                    base.asset_rate_per_sec = n;
+                }
+            }
+            "auto_add_dictionary" => {
+                if let Some(b) = value.as_bool() {
+                    base.auto_add_dictionary = b;
+                }
+            }
+            "fofa_key" => apply_key_setting(&mut base.fofa_key, value),
+            "quake_key" => apply_key_setting(&mut base.quake_key, value),
+            "yingtu_key" => apply_key_setting(&mut base.yingtu_key, value),
+            "shodan_key" => apply_key_setting(&mut base.shodan_key, value),
+            "fengniao_key" => apply_key_setting(&mut base.fengniao_key, value),
+            "log_retention_days" => {
+                if let Some(n) = value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                {
+                    base.log_retention_days = n;
+                }
+            }
+            "project_env_enabled" => {
+                if let Some(b) = value.as_bool() {
+                    base.project_env_enabled = b;
+                }
+            }
+            "project_env_image" => {
+                if let Some(image) = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+                {
+                    base.project_env_image = image.to_string();
+                }
+            }
+            "project_env_idle_minutes" => {
+                if let Some(n) = value.as_u64() {
+                    base.project_env_idle_minutes = n;
+                }
+            }
             "llm_max_retries" => {
                 if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
                     base.llm_max_retries = n;
@@ -553,22 +777,45 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
     }
 }
 
+/// File name shown in user-facing errors (never the full server path).
+fn settings_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("settings.json")
+        .to_string()
+}
+
+/// Render a [`ConfigError`] without leaking absolute filesystem paths: file-related errors keep
+/// only the file name.
+fn sanitize_config_error(err: &crate::config::ConfigError) -> String {
+    match err {
+        crate::config::ConfigError::Io { path, source } => {
+            format!("cannot read settings file `{}`: {source}", settings_file_name(path))
+        }
+        crate::config::ConfigError::Parse { path, message } => {
+            format!("invalid settings file `{}`: {message}", settings_file_name(path))
+        }
+        other => other.to_string(),
+    }
+}
+
 fn read_settings_object(settings_path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let file_name = settings_file_name(settings_path);
     let text = match std::fs::read_to_string(settings_path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read settings {}: {e}", settings_path.display())),
+        Err(e) => return Err(format!("cannot read settings file `{file_name}`: {e}")),
     };
     if text.trim().is_empty() {
         return Ok(None);
     }
     let value: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid settings JSON in {}: {e}", settings_path.display()))?;
+        .map_err(|e| format!("invalid settings JSON in `{file_name}`: {e}"))?;
     match value {
         Value::Object(map) => Ok(Some(map)),
         _ => Err(format!(
-            "settings file {} root must be a JSON object",
-            settings_path.display()
+            "settings file `{file_name}` root must be a JSON object"
         )),
     }
 }
@@ -612,14 +859,16 @@ pub fn write_user_settings(
     let mut bytes =
         serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
+    let file_name = settings_file_name(settings_path);
     if let Some(parent) = settings_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create settings dir {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!(
+                "cannot create settings directory for `{file_name}`: {e}"
+            ))?;
         }
     }
     atomic_write(settings_path, &bytes)
-        .map_err(|e| format!("cannot write settings {}: {e}", settings_path.display()))
+        .map_err(|e| format!("cannot write settings file `{file_name}`: {e}"))
 }
 
 /// Parse one environment variable as a boolean (`true/false/1/0/yes/no/on/off`).
@@ -720,7 +969,55 @@ where
             .collect();
         map.insert(EXTRA_MODELS_KEY.into(), json!(models));
     }
+    // Mapping-platform key environment overrides (same names/precedence as Config::resolve).
+    for (key, names) in [
+        ("fofa_key", &["OXSY_FOFA_KEY", "FOFA_KEY"][..]),
+        ("quake_key", &["OXSY_QUAKE_KEY", "QUAKE_KEY"][..]),
+        ("yingtu_key", &["OXSY_YINGTU_KEY", "YINGTU_KEY"][..]),
+        (
+            "shodan_key",
+            &["OXSY_SHODAN_KEY", "SHODAN_KEY", "SHODAN_API_KEY"][..],
+        ),
+    ] {
+        if let Some(value) = names.iter().find_map(|name| get(&env, name)) {
+            map.insert(key.into(), json!(value));
+        }
+    }
+    if let Some(v) = get(&env, "OXSY_LOG_RETENTION_DAYS")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|v| *v >= 1)
+    {
+        map.insert("log_retention_days".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_PROJECT_ENV_ENABLED").and_then(|raw| env_bool(&raw)) {
+        map.insert("project_env_enabled".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_PROJECT_ENV_IMAGE") {
+        map.insert("project_env_image".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_PROJECT_ENV_IDLE_MINUTES")
+        .and_then(|raw| raw.parse::<u64>().ok())
+    {
+        map.insert("project_env_idle_minutes".into(), json!(v));
+    }
+    if ["OXSY_RISK_GATE", "OXSY_RISK_GATE_LEVEL", "OXSY_RISK_GATE_EXEMPT_PATHS"]
+        .iter()
+        .any(|name| get(&env, name).is_some())
+    {
+        let mut gate = RiskGateSettings::default();
+        if gate.apply_env(|name| get(&env, name)).is_ok() {
+            map.insert("risk_gate".into(), json!(gate));
+        }
+    }
     map
+}
+
+/// Apply a key setting from a settings map: empty/whitespace clears, otherwise replaces.
+fn apply_key_setting(target: &mut Option<String>, value: &Value) {
+    if let Some(raw) = value.as_str() {
+        let trimmed = raw.trim();
+        *target = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
 }
 
 /// Effective runtime config = startup base + user settings + project settings + environment,
@@ -782,8 +1079,11 @@ where
     // Reuse the strict layered merge/validation (`Config::resolve`) for every settings layer
     // and the environment, then overlay only the effective (whitelisted + hooks/permissions)
     // values onto the startup base so untouched base fields (session_dir, browser_python, ...) survive.
-    Config::resolve(&base.cwd, user_fs.as_ref(), project_fs.as_ref(), |name| env(name))
-        .map_err(|err| format!("invalid effective configuration: {err}"))?;
+    let resolved = Config::resolve(&base.cwd, user_fs.as_ref(), project_fs.as_ref(), |name| env(name))
+        .map_err(|err| format!(
+            "invalid effective configuration: {}",
+            sanitize_config_error(&err)
+        ))?;
     let mut cfg = base.clone();
     // `model_limits` layers merge per model id across settings files (project over user)
     // into a fresh map, matching `Config::resolve` (which starts from `model_limits: {}`).
@@ -811,37 +1111,38 @@ where
         }
     }
     cfg.model_limits = merged_model_limits;
+    // Provider keys / retention come from the freshly resolved layers + env, never from a
+    // stale startup base snapshot (removing a key from settings clears it immediately).
+    cfg.fofa_key = resolved.fofa_key;
+    cfg.quake_key = resolved.quake_key;
+    cfg.yingtu_key = resolved.yingtu_key;
+    cfg.shodan_key = resolved.shodan_key;
+    cfg.fengniao_key = resolved.fengniao_key;
+    cfg.log_retention_days = resolved.log_retention_days;
+    // Always take the fully resolved gate (layers + environment; removing the block restores
+    // defaults immediately instead of leaving the previous runtime snapshot in place).
+    cfg.risk_gate = resolved.risk_gate;
     cfg.cwd = base.cwd.clone();
     cfg.validate_effective()
-        .map_err(|err| format!("invalid effective configuration: {err}"))?;
+        .map_err(|err| format!(
+            "invalid effective configuration: {}",
+            sanitize_config_error(&err)
+        ))?;
     Ok(cfg)
 }
 
-/// Fields whose effects live in long-lived shared resources (providers / browser pool) and
-/// therefore only fully apply after a restart; persisted and returned immediately.
-const RESTART_REQUIRED_KEYS: [&str; 8] = [
-    "max_tokens",
-    "llm_max_retries",
-    "llm_retry_base_ms",
-    "llm_retry_max_ms",
-    EXTRA_MODELS_KEY,
-    "browser_headless",
-    "browser_idle_timeout_ms",
-    "browser_block_private",
-];
+/// Fields whose effects cannot be applied to already-running resources: `browser_headless`
+/// only applies to browser instances started after the change (existing instances keep their
+/// mode). All other settings apply without a restart (model settings on the next request,
+/// browser idle timeout on the next sweeper tick, URL/SSRF policy on every request and pushed
+/// to running browser instances).
+const RESTART_REQUIRED_KEYS: [&str; 1] = ["browser_headless"];
 
 /// Whether the effective value of a restart-required key actually changed between `old` and
 /// `new` (project/env overrides or a no-op patch leave the effective config unchanged).
 fn restart_required_key_changed(key: &str, old: &Config, new: &Config) -> bool {
     match key {
-        "max_tokens" => old.max_tokens != new.max_tokens,
-        "llm_max_retries" => old.llm_max_retries != new.llm_max_retries,
-        "llm_retry_base_ms" => old.llm_retry_base_ms != new.llm_retry_base_ms,
-        "llm_retry_max_ms" => old.llm_retry_max_ms != new.llm_retry_max_ms,
-        EXTRA_MODELS_KEY => old.llm_fallback_models != new.llm_fallback_models,
         "browser_headless" => old.browser_headless != new.browser_headless,
-        "browser_idle_timeout_ms" => old.browser_idle_timeout_ms != new.browser_idle_timeout_ms,
-        "browser_block_private" => old.browser_block_private != new.browser_block_private,
         _ => false,
     }
 }
@@ -907,9 +1208,28 @@ async fn get_config(
 ) -> Response {
     let base = state.config_snapshot();
     match effective_config(&base, &settings_path) {
-        Ok(cfg) => (StatusCode::OK, Json(ConfigJson::from_config(&cfg))).into_response(),
+        Ok(cfg) => (StatusCode::OK, Json(config_json_value(&cfg))).into_response(),
         Err(msg) => json_error(StatusCode::UNPROCESSABLE_ENTITY, msg),
     }
+}
+
+/// Serialize the public config view. Only `{configured, hint}` is ever exposed for API keys;
+/// when no `fengniao_key` is saved, its status reflects the `FN_API_KEY` environment fallback.
+fn config_json_value(cfg: &Config) -> Value {
+    let mut out = serde_json::to_value(ConfigJson::from_config(cfg)).unwrap_or_else(|_| json!({}));
+    let saved_fengniao = cfg
+        .fengniao_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if !saved_fengniao
+        && let Some(env_key) = crate::assets::company::api_key_from_env()
+        && let Some(map) = out.as_object_mut()
+        && let Ok(status) = serde_json::to_value(ProviderKeyStatus::from_key(Some(env_key.as_str())))
+    {
+        map.insert("fengniao_key".to_string(), status);
+    }
+    out
 }
 
 /// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
@@ -975,6 +1295,7 @@ async fn rollback_runtime_config(state: &Arc<WebState>, candidate: &Config, befo
             .collect()
     };
     state.set_config(before.clone());
+    crate::permissions::set_default_risk_gate(before.risk_gate.clone());
     for slot in &slots {
         if slot.is_deleted() {
             continue;
@@ -1070,6 +1391,10 @@ async fn put_config(
     if changed {
         state.set_config(candidate.clone());
     }
+    // New sessions and sub-agents read the process-wide default when building their
+    // PermissionChecker; update it together with the runtime snapshot so saving takes effect
+    // immediately even for contexts that do not exist yet.
+    crate::permissions::set_default_risk_gate(candidate.risk_gate.clone());
     // Apply to idle slots; a runtime hot-reload failure rolls the runtime state back and
     // returns 422 without writing the invalid config to disk.
     let (runtime_applied, runtime_errors) = apply_runtime_config_to_slots(&state).await;
@@ -1092,7 +1417,7 @@ async fn put_config(
     }
     let cfg = candidate;
     let runtime_updated = (changed || runtime_applied) && runtime_errors.is_empty();
-    let mut out = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap_or_else(|_| json!({}));
+    let mut out = config_json_value(&cfg);
     if let Some(m) = out.as_object_mut() {
         m.insert("saved".to_string(), Value::Bool(true));
         m.insert("runtime_updated".to_string(), Value::Bool(runtime_updated));
@@ -1115,12 +1440,240 @@ async fn put_config(
     (StatusCode::OK, Json(out)).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Provider connection test (`POST /api/config/providers/{provider}/test`)
+// ---------------------------------------------------------------------------
+
+/// Providers accepted by the connection-test route.
+pub const PROVIDER_TEST_KEYS: [&str; 5] = ["fofa", "quake", "yingtu", "shodan", "fengniao"];
+
+#[cfg(test)]
+mod provider_test_override {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static BASES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+    fn map() -> &'static Mutex<HashMap<String, String>> {
+        BASES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn get(provider: &str) -> Option<String> {
+        map()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(provider)
+            .cloned()
+    }
+
+    /// 测试用：临时把某个平台的接口基地址指向本地模拟服务（Drop 时恢复）。
+    pub(super) struct BaseGuard {
+        provider: String,
+    }
+
+    impl BaseGuard {
+        pub(super) fn set(provider: &str, base: &str) -> Self {
+            map()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(provider.to_string(), base.to_string());
+            Self { provider: provider.to_string() }
+        }
+    }
+
+    impl Drop for BaseGuard {
+        fn drop(&mut self) {
+            map()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.provider);
+        }
+    }
+}
+
+/// Production builds always use the fixed official platform endpoints; only unit tests install
+/// a local mock override (never configurable through settings or environment).
+#[cfg(test)]
+fn test_provider_base_override(provider: &str) -> Option<String> {
+    provider_test_override::get(provider)
+}
+
+#[cfg(not(test))]
+fn test_provider_base_override(_provider: &str) -> Option<String> {
+    None
+}
+
+/// Remove the request key (raw and URL-encoded) plus any credential-looking fragments from an
+/// error message before returning it to the client or logging.
+fn scrub_provider_error(error: &str, key: &str) -> String {
+    let mut text = error.to_string();
+    if !key.is_empty() {
+        text = text.replace(key, "***");
+        let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+        if encoded != key {
+            text = text.replace(&encoded, "***");
+        }
+    }
+    let text = crate::logs::redact_text(&text);
+    if text.chars().count() > 1000 {
+        let mut out: String = text.chars().take(1000).collect();
+        out.push('…');
+        out
+    } else {
+        text
+    }
+}
+
+fn configured_key_for_test(cfg: &Config, provider: &str) -> Option<String> {
+    let raw = match provider {
+        "fofa" => cfg.fofa_key.as_deref(),
+        "quake" => cfg.quake_key.as_deref(),
+        "yingtu" => cfg.yingtu_key.as_deref(),
+        "shodan" => cfg.shodan_key.as_deref(),
+        "fengniao" => {
+            let saved = cfg
+                .fengniao_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            return saved
+                .map(str::to_string)
+                .or_else(crate::assets::company::api_key_from_env);
+        }
+        _ => None,
+    };
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// `POST /api/config/providers/{provider}/test` — send one minimal request with the currently
+/// saved key and return `{ok, latency_ms, error}`. The key itself is never returned or logged.
+async fn test_provider_connection(
+    State(state): State<Arc<WebState>>,
+    Extension(settings_path): Extension<PathBuf>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+) -> Response {
+    let provider = provider.trim().to_ascii_lowercase();
+    if !PROVIDER_TEST_KEYS.contains(&provider.as_str()) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "unknown provider `{provider}` (expected one of: {})",
+                PROVIDER_TEST_KEYS.join(", ")
+            ),
+        );
+    }
+    let cfg = match effective_config(&state.config_snapshot(), &settings_path) {
+        Ok(cfg) => cfg,
+        Err(msg) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+    };
+    let Some(key) = configured_key_for_test(&cfg, &provider) else {
+        return Json(json!({
+            "ok": false,
+            "latency_ms": 0,
+            "error": format!("未配置 {provider} 的 API Key，请先在设置中保存"),
+        }))
+        .into_response();
+    };
+    let policy = state.browser_pool.policy_config();
+    let ctx = crate::assets::ce_sources::CeQueryContext::new(&policy, None);
+    let started = std::time::Instant::now();
+    let result: Result<(), String> = match provider.as_str() {
+        "fofa" => {
+            let source = match test_provider_base_override("fofa") {
+                Some(base) => crate::assets::ce_sources::fofa::FofaSource::with_endpoints(
+                    Some(key.clone()),
+                    base.clone(),
+                    base,
+                ),
+                None => crate::assets::ce_sources::fofa::FofaSource::new(Some(key.clone())),
+            };
+            source
+                .check_connection(&ctx)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        "quake" => {
+            use crate::assets::ce_sources::CeSource as _;
+            let source = match test_provider_base_override("quake") {
+                Some(base) => crate::assets::ce_sources::quake::QuakeSource::with_endpoint(
+                    Some(key.clone()),
+                    format!(
+                        "{}/api/v3/search/quake_service",
+                        base.trim_end_matches('/')
+                    ),
+                ),
+                None => crate::assets::ce_sources::quake::QuakeSource::new(Some(key.clone())),
+            };
+            source
+                .query_domain("example.com", &ctx)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        "yingtu" => {
+            use crate::assets::ce_sources::CeSource as _;
+            let source = match test_provider_base_override("yingtu") {
+                Some(base) => crate::assets::ce_sources::yingtu::YingtuSource::with_base_url(
+                    Some(key.clone()),
+                    base,
+                ),
+                None => crate::assets::ce_sources::yingtu::YingtuSource::new(Some(key.clone())),
+            };
+            source
+                .query_domain("example.com", &ctx)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        "shodan" => {
+            use crate::assets::ce_sources::CeSource as _;
+            let source = match test_provider_base_override("shodan") {
+                Some(base) => crate::assets::ce_sources::shodan::ShodanSource::with_base_url(
+                    Some(key.clone()),
+                    base,
+                ),
+                None => crate::assets::ce_sources::shodan::ShodanSource::new(Some(key.clone())),
+            };
+            source
+                .query_domain("example.com", &ctx)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        "fengniao" => {
+            let base = match test_provider_base_override("fengniao") {
+                Some(base) => base,
+                None => crate::assets::company::base_url_from_env(),
+            };
+            let client = crate::assets::company::CompanyClient::new(base, Some(key.clone()));
+            client
+                .search_hint(&ctx, "测试企业")
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        _ => unreachable!("provider validated above"),
+    };
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(()) => Json(json!({ "ok": true, "latency_ms": latency_ms, "error": null })).into_response(),
+        Err(err) => {
+            let message = scrub_provider_error(&err, &key);
+            Json(json!({ "ok": false, "latency_ms": latency_ms, "error": message })).into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agents::testing::{ScriptedProvider, TempDir};
     use crate::mcp::McpManager;
     use crate::providers::{LlmError, LlmFactory, LlmProvider};
+    use crate::tools::risk::RiskGateLevel;
     use crate::tools::ToolRegistry;
     use axum::body::Body;
     use axum::http::{Request, header};
@@ -1133,6 +1686,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             api_key: Some("super-secret-key-must-not-leak".into()),
             base_url: Some("https://internal-gateway.example/v1".into()),
             openai_api_key: Some("sk-openai-test-key".into()),
@@ -1161,6 +1715,14 @@ mod tests {
         make_app_state(dir, settings_path).0
     }
 
+    struct RiskGateDefaultGuard(crate::permissions::test_support::DefaultRiskGateResetGuard);
+
+    impl RiskGateDefaultGuard {
+        fn new() -> Self {
+            Self(crate::permissions::test_support::DefaultRiskGateResetGuard::new())
+        }
+    }
+
     async fn req(
         app: &axum::Router,
         method: &str,
@@ -1185,37 +1747,10 @@ mod tests {
         let dir = TempDir::new("cfg-shape");
         let cfg = base_config(&dir);
         let v = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap();
-        let expected = [
-            "model",
-            "provider",
-            "cwd",
-            "permission_mode",
-            "reasoning_effort",
-            "max_turns",
-            "subagent_max_turns",
-            "max_tokens",
-            "max_result_size_chars",
-            "auto_compact",
-            "microcompact",
-            "auto_compact_threshold_tokens",
-            "memory_auto_extract",
-            "memory_auto_consolidate",
-            "bash_timeout_ms",
-            "browser_headless",
-            "browser_idle_timeout_ms",
-            "browser_block_private",
-            "llm_max_retries",
-            "llm_retry_base_ms",
-            "llm_retry_max_ms",
-            "llm_fallback_models",
-            "hooks",
-            "permissions",
-            "model_limits",
-        ];
-        for key in expected {
-            assert!(v.get(key).is_some(), "missing {key} in {v}");
+        for key in CONFIG_JSON_FIELDS {
+            assert!(v.get(*key).is_some(), "missing {key} in {v}");
         }
-        assert_eq!(v.as_object().unwrap().len(), expected.len());
+        assert_eq!(v.as_object().unwrap().len(), CONFIG_JSON_FIELDS.len());
         assert!(v.get("api_key").is_none());
         assert!(v.get("base_url").is_none());
         assert_eq!(v["permission_mode"], "bypassPermissions");
@@ -1223,7 +1758,22 @@ mod tests {
         assert_eq!(v["provider"], "anthropic");
         assert!(v["llm_fallback_models"].is_array());
         assert_eq!(v["model_limits"], json!({}));
+        assert_eq!(
+            v["risk_gate"],
+            json!({"enabled": true, "level": "high_and_medium", "exempt_paths": []})
+        );
         assert_eq!(v["cwd"], dir.path().to_string_lossy().to_string());
+        // Key fields expose only {configured, hint}, never plaintext.
+        for key in ["fofa_key", "quake_key", "yingtu_key", "shodan_key", "fengniao_key"] {
+            assert_eq!(v[key], json!({"configured": false, "hint": ""}), "{key}: {v}");
+        }
+        assert_eq!(v["log_retention_days"], 30);
+        // A configured key yields a 4-char hint, never the full value.
+        let mut with_key = cfg.clone();
+        with_key.fengniao_key = Some("PLACEHOLDER_SAVED_FENGNIAO_KEY_9876".into());
+        let v2 = serde_json::to_value(ConfigJson::from_config(&with_key)).unwrap();
+        assert_eq!(v2["fengniao_key"], json!({"configured": true, "hint": "9876"}));
+        assert!(!v2.to_string().contains("PLACEHOLDER_SAVED_FENGNIAO_KEY_9876"));
     }
 
     #[test]
@@ -1261,6 +1811,7 @@ mod tests {
             "llm_retry_base_ms": 250,
             "llm_retry_max_ms": 5_000,
             "llm_fallback_models": [" backup-1 ", "backup-2"],
+            "risk_gate": {"enabled": false, "level": "high", "exempt_paths": ["/tmp/scratch/"]},
             "model_limits": {
                 "vendor/model-a": {"context_window": 200000, "max_output_tokens": 8192},
                 "vendor/model-b": {"context_window": 100000, "max_output_tokens": 0},
@@ -1292,6 +1843,11 @@ mod tests {
         assert_eq!(fs.permission_mode, Some(PermissionMode::Plan));
         assert_eq!(fs.max_turns, Some(9));
         assert_eq!(fs.subagent_max_turns, Some(77));
+        assert_eq!(fs.risk_gate.as_ref().map(|gate| gate.level), Some(RiskGateLevel::High));
+        assert_eq!(
+            fs.risk_gate.as_ref().map(|gate| gate.exempt_paths.clone()),
+            Some(vec!["/tmp/scratch/".to_string()])
+        );
         assert_eq!(fs.llm_retry_max_ms, Some(5_000));
         assert_eq!(
             fs.llm_fallback_models.unwrap(),
@@ -2040,17 +2596,18 @@ mod tests {
         let settings_path = dir.path().join("home").join("settings.json");
         let app = make_app(&dir, settings_path.clone());
 
-        // Effective change -> reported.
+        // Model settings now take effect on the next request, so no restart_required.
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"max_tokens":4096}"#).await;
         assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["restart_required"], json!(["max_tokens"]));
+        assert!(v.get("restart_required").is_none(), "max_tokens applies without restart: {v}");
+        assert_eq!(v["runtime_updated"], true);
 
         // Same value again -> effective config unchanged, no restart_required.
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"max_tokens":4096}"#).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         assert!(v.get("restart_required").is_none(), "no-op patch: {v}");
 
-        // Mixed patch: only keys with a real effective change are listed.
+        // Mixed patch: only browser_headless (new instances only) is still reported.
         let (st, v) = req(
             &app,
             "PUT",
@@ -2419,7 +2976,16 @@ mod tests {
                         "max_result_size_chars" => json!(15_000),
                         "hooks" => json!({"PreToolUse": []}),
                         "permissions" => json!({"allow": ["bash(echo *)"]}),
+                        "risk_gate" => json!({"enabled": true, "level": "high_and_medium", "exempt_paths": []}),
                         "model_limits" => json!({"concurrent/model": {"context_window": 100_000}}),
+                        "asset_rate_per_sec" => json!(30),
+                        "auto_add_dictionary" => json!(false),
+                        "fofa_key" | "quake_key" | "yingtu_key" | "shodan_key"
+                        | "fengniao_key" => json!("PLACEHOLDER_CONCURRENT_KEY_1234"),
+                        "log_retention_days" => json!(15),
+                        "project_env_enabled" => json!(true),
+                        "project_env_image" => json!("oxsy-agent/project-env"),
+                        "project_env_idle_minutes" => json!(30),
                         other => panic!("unhandled whitelist key {other}"),
                     };
                     patch.insert(key, value);
@@ -2436,5 +3002,750 @@ mod tests {
                 "concurrent write lost key `{key}`: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn auto_add_dictionary_is_whitelisted_validated_and_applied() {
+        let patch = json!({"auto_add_dictionary": false});
+        let clean = validate_patch(patch.as_object().unwrap()).unwrap();
+        assert_eq!(clean.get("auto_add_dictionary"), Some(&json!(false)));
+        let mut cfg = Config::default();
+        assert!(cfg.auto_add_dictionary);
+        apply_settings_map_to_config(&mut cfg, &clean);
+        assert!(!cfg.auto_add_dictionary);
+        assert!(!ConfigJson::from_config(&cfg).auto_add_dictionary);
+        assert!(validate_patch(json!({"auto_add_dictionary": "false"}).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn asset_rate_per_sec_is_whitelisted_validated_and_applied() {
+        let patch = json!({"asset_rate_per_sec": 35});
+        let clean = validate_patch(patch.as_object().unwrap()).unwrap();
+        assert_eq!(clean.get("asset_rate_per_sec"), Some(&json!(35)));
+        let mut cfg = Config::default();
+        apply_settings_map_to_config(&mut cfg, &clean);
+        assert_eq!(cfg.asset_rate_per_sec, 35);
+        assert_eq!(ConfigJson::from_config(&cfg).asset_rate_per_sec, 35);
+        for bad in [json!(0), json!(-1), json!("20"), json!(1.5), json!(u64::MAX)] {
+            let patch = json!({"asset_rate_per_sec": bad});
+            assert!(
+                validate_patch(patch.as_object().unwrap()).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_keys_get_only_status_and_put_saves_preserves_and_clears() {
+        let dir = TempDir::new("cfg-provider-keys");
+        let settings_path = dir.path().join("home").join("settings.json");
+        // Existing settings file with unrelated keys must be preserved on save.
+        crate::assets::ce_sources::test_support::write_settings_file(
+            &settings_path,
+            r#"{"custom_user_key":{"keep":true},"mcp_servers":{"fs":{"command":"echo"}}}"#,
+        );
+        let (app, _state) = make_app_state(&dir, settings_path.clone());
+
+        let (st, v) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        for key in ["fofa_key", "quake_key", "yingtu_key", "shodan_key"] {
+            assert_eq!(v[key], json!({"configured": false, "hint": ""}), "{key}: {v}");
+        }
+        assert!(v["fengniao_key"]["configured"].is_boolean());
+        assert!(v["fengniao_key"]["hint"].is_string());
+        assert!(!v.to_string().contains("PLACEHOLDER"));
+
+        let entries = [
+            ("fofa_key", "PLACEHOLDER_FOFA_SAVED_KEY_1111", "1111"),
+            ("quake_key", "PLACEHOLDER_QUAKE_SAVED_KEY_2222", "2222"),
+            ("yingtu_key", "PLACEHOLDER_YINGTU_SAVED_KEY_3333", "3333"),
+            ("shodan_key", "PLACEHOLDER_SHODAN_SAVED_KEY_4444", "4444"),
+            ("fengniao_key", "PLACEHOLDER_FN_SAVED_KEY_5555", "5555"),
+        ];
+        let mut patch = Map::new();
+        for (key, value, _) in entries {
+            patch.insert(key.to_string(), json!(value));
+        }
+        let body = serde_json::to_vec(&Value::Object(patch)).unwrap();
+        let (st, v) = req(&app, "PUT", "/api/config", &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["saved"], true);
+        let response_text = v.to_string();
+        for (key, value, hint) in entries {
+            assert_eq!(v[key], json!({"configured": true, "hint": hint}), "{key}: {v}");
+            assert!(!response_text.contains(value), "plaintext {key} leaked in PUT response");
+        }
+        // Stored file keeps every saved key and the pre-existing unrelated settings.
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        for (key, value, _) in entries {
+            assert_eq!(stored[key], json!(value), "stored {key}");
+        }
+        assert_eq!(stored["custom_user_key"], json!({"keep": true}));
+        assert!(stored["mcp_servers"]["fs"]["command"].is_string());
+
+        // GET after save returns the same status-only view (never plaintext).
+        let (st, v) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let text = v.to_string();
+        for (key, value, hint) in entries {
+            assert_eq!(v[key], json!({"configured": true, "hint": hint}), "{key}: {v}");
+            assert!(!text.contains(value), "plaintext {key} leaked in GET response");
+        }
+
+        // Replace one key and clear another with an empty string.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"fofa_key":"PLACEHOLDER_FOFA_REPLACED_KEY_9999","quake_key":""}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["fofa_key"], json!({"configured": true, "hint": "9999"}));
+        assert_eq!(v["quake_key"], json!({"configured": false, "hint": ""}));
+        let (st, v) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["fofa_key"], json!({"configured": true, "hint": "9999"}));
+        assert_eq!(v["quake_key"], json!({"configured": false, "hint": ""}));
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(stored["fofa_key"], json!("PLACEHOLDER_FOFA_REPLACED_KEY_9999"));
+        assert_eq!(stored["quake_key"], json!(""));
+        assert_eq!(stored["custom_user_key"], json!({"keep": true}));
+
+        // First use: settings file (and parent dir) does not exist yet but saving still succeeds.
+        let fresh_path = dir.path().join("fresh").join("settings.json");
+        assert!(!fresh_path.exists());
+        let (fresh_app, _) = make_app_state(&dir, fresh_path.clone());
+        let (st, v) = req(
+            &fresh_app,
+            "PUT",
+            "/api/config",
+            br#"{"fengniao_key":"PLACEHOLDER_FN_FRESH_KEY_7777"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["fengniao_key"], json!({"configured": true, "hint": "7777"}));
+        assert!(fresh_path.is_file(), "settings file must be auto-created");
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&fresh_path).unwrap()).unwrap();
+        assert_eq!(stored["fengniao_key"], json!("PLACEHOLDER_FN_FRESH_KEY_7777"));
+
+        // Invalid key values are rejected without echoing the value.
+        let (st, v) = req(&fresh_app, "PUT", "/api/config", br#"{"fofa_key":123456}"#).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(!v.to_string().contains("123456"), "{v}");
+        let (st, v) = req(
+            &fresh_app,
+            "PUT",
+            "/api/config",
+            b"{\"fofa_key\":\"bad\\nvalue\"}",
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(!v.to_string().contains("value"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn provider_key_save_takes_effect_without_restart() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("cfg-key-hot").await;
+        let dir = TempDir::new("cfg-key-hot-dir");
+        let settings_path = default_settings_path();
+        let (app, _state) = make_app_state(&dir, settings_path.clone());
+        let source = crate::assets::ce_sources::CeSettingsSource::new(dir.path())
+            .with_user_settings_path(&settings_path)
+            .with_project_settings_path(dir.path().join(".0xsy").join("settings.json"))
+            .with_env_map(HashMap::new());
+        use crate::assets::ce_sources::CePlatform;
+        let key1 = "PLACEHOLDER_HOT_FOFA_KEY_AAAA";
+        let key2 = "PLACEHOLDER_HOT_FOFA_KEY_BBBB";
+        assert!(!source.lookup(CePlatform::Fofa).is_configured());
+
+        let body = json!({"fofa_key": key1}).to_string();
+        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let resolved = source.lookup(CePlatform::Fofa);
+        assert!(resolved.is_configured());
+        assert_eq!(resolved.resolve(CePlatform::Fofa).unwrap().key, key1);
+
+        let body = json!({"fofa_key": key2}).to_string();
+        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(source.lookup(CePlatform::Fofa).resolve(CePlatform::Fofa).unwrap().key, key2);
+
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"fofa_key":""}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(!source.lookup(CePlatform::Fofa).is_configured());
+
+        // Fengniao key saved through the API is visible to Config::load immediately.
+        let body = json!({"fengniao_key": "PLACEHOLDER_HOT_FN_KEY_CCCC"}).to_string();
+        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.fengniao_key.as_deref(), Some("PLACEHOLDER_HOT_FN_KEY_CCCC"));
+
+        // log_retention_days is whitelisted, validated and applied.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"log_retention_days":7}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["log_retention_days"], 7);
+        assert_eq!(Config::load(dir.path()).unwrap().log_retention_days, 7);
+        for bad in [json!(0), json!(-1), json!("30"), json!(1.5)] {
+            let body = json!({"log_retention_days": bad}).to_string();
+            let (st, _) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "should reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_connection_test_uses_saved_key_and_scrubs_errors() {
+        use crate::assets::ce_sources::test_support::{MockReply, start_mock};
+        const FOFA_KEY: &str = "PLACEHOLDER_TEST_FOFA_KEY_A1B2";
+        const QUAKE_KEY: &str = "PLACEHOLDER_TEST_QUAKE_KEY_C3D4";
+        const YINGTU_KEY: &str = "PLACEHOLDER_TEST_YINGTU_KEY_E5F6";
+        const SHODAN_KEY: &str = "PLACEHOLDER_TEST_SHODAN_KEY_G7H8";
+        const FN_KEY: &str = "PLACEHOLDER_TEST_FN_KEY_I9J0";
+        const WRONG_KEY: &str = "PLACEHOLDER_WRONG_PROVIDER_KEY_0000";
+
+        let mock = start_mock(move |req| {
+            match req.path.as_str() {
+                "/api/v1/info/my" => {
+                    let key = req.query_value("key").unwrap_or("");
+                    if key == FOFA_KEY {
+                        MockReply::json(r#"{"username":"tester","isvip":false}"#)
+                    } else {
+                        MockReply::status(
+                            401,
+                            json!({"error": format!("invalid key {key}")}).to_string(),
+                        )
+                    }
+                }
+                "/api/v3/search/quake_service" => {
+                    let key = req.header("x-quaketoken").unwrap_or("");
+                    if key == QUAKE_KEY {
+                        MockReply::json(r#"{"code":0,"data":[]}"#)
+                    } else {
+                        MockReply::json(r#"{"code":401,"message":"invalid token"}"#)
+                    }
+                }
+                "/openApi/search" => {
+                    let key = req.query_value("api-key").unwrap_or("");
+                    if key == YINGTU_KEY {
+                        MockReply::json(r#"{"code":200,"data":{"arr":[]}}"#)
+                    } else {
+                        MockReply::json(r#"{"code":401,"message":"invalid api key"}"#)
+                    }
+                }
+                "/dns/domain/example.com" => {
+                    let key = req.query_value("key").unwrap_or("");
+                    if key == SHODAN_KEY {
+                        MockReply::json(r#"{"domain":"example.com","subdomains":[]}"#)
+                    } else {
+                        MockReply::json(json!({"error": format!("Invalid API key {key}")}).to_string())
+                    }
+                }
+                "/prod-qbb-api/skills/searchHint" => {
+                    let key = req.query_value("apikey").unwrap_or("");
+                    if key == FN_KEY {
+                        MockReply::json(r#"{"code":200,"success":true,"data":[]}"#)
+                    } else {
+                        MockReply::json(
+                            json!({"code": 9999, "success": false, "msg": format!("invalid apikey {key}")})
+                                .to_string(),
+                        )
+                    }
+                }
+                _ => MockReply::status(404, r#"{"error":"not found"}"#),
+            }
+        })
+        .await;
+        let fn_base = format!("{}/prod-qbb-api", mock.base);
+        let _guard_fofa = provider_test_override::BaseGuard::set("fofa", &mock.base);
+        let _guard_quake = provider_test_override::BaseGuard::set("quake", &mock.base);
+        let _guard_yingtu = provider_test_override::BaseGuard::set("yingtu", &mock.base);
+        let _guard_shodan = provider_test_override::BaseGuard::set("shodan", &mock.base);
+        let _guard_fn = provider_test_override::BaseGuard::set("fengniao", &fn_base);
+
+        let dir = TempDir::new("cfg-provider-test");
+        let settings_path = dir.path().join("settings.json");
+        // Local mock lives on loopback: allow private addresses for this test state only.
+        let mut cfg = base_config(&dir);
+        cfg.browser_block_private = false;
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let app = router_with_path(settings_path).with_state(Arc::clone(&state));
+        let body = json!({
+            "fofa_key": FOFA_KEY,
+            "quake_key": QUAKE_KEY,
+            "yingtu_key": YINGTU_KEY,
+            "shodan_key": SHODAN_KEY,
+            "fengniao_key": FN_KEY,
+        })
+        .to_string();
+        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        for provider in ["fofa", "quake", "yingtu", "shodan", "fengniao"] {
+            let (st, v) = req(
+                &app,
+                "POST",
+                &format!("/api/config/providers/{provider}/test"),
+                b"",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{provider}: {v}");
+            assert_eq!(v["ok"], true, "{provider}: {v}");
+            assert!(v["latency_ms"].is_u64(), "{provider}: {v}");
+            assert!(v["error"].is_null(), "{provider}: {v}");
+            let text = v.to_string();
+            for key in [FOFA_KEY, QUAKE_KEY, YINGTU_KEY, SHODAN_KEY, FN_KEY] {
+                assert!(!text.contains(key), "{provider} response leaked key: {text}");
+            }
+        }
+        // Each mock request carried the saved key (no request without credentials).
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 5, "one minimal query per provider");
+        assert!(requests.iter().any(|r| r.path == "/api/v1/info/my" && r.query_value("key") == Some(FOFA_KEY)));
+        assert!(requests.iter().any(|r| r.path == "/api/v3/search/quake_service" && r.header("x-quaketoken") == Some(QUAKE_KEY)));
+        assert!(requests.iter().any(|r| r.path == "/openApi/search" && r.query_value("api-key") == Some(YINGTU_KEY)));
+        assert!(requests.iter().any(|r| r.path == "/dns/domain/example.com" && r.query_value("key") == Some(SHODAN_KEY)));
+        assert!(requests.iter().any(|r| r.path == "/prod-qbb-api/skills/searchHint" && r.query_value("apikey") == Some(FN_KEY)));
+
+        // Failure paths: ok=false with sanitized errors (echoed key and query params masked).
+        let body = json!({"fofa_key": WRONG_KEY, "fengniao_key": WRONG_KEY}).to_string();
+        let (st, _) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
+        assert_eq!(st, StatusCode::OK);
+        for provider in ["fofa", "fengniao"] {
+            let (st, v) = req(
+                &app,
+                "POST",
+                &format!("/api/config/providers/{provider}/test"),
+                b"",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{provider}: {v}");
+            assert_eq!(v["ok"], false, "{provider}: {v}");
+            assert!(v["latency_ms"].is_u64(), "{provider}: {v}");
+            let error = v["error"].as_str().unwrap_or("");
+            assert!(!error.is_empty(), "{provider}: {v}");
+            assert!(!error.contains(WRONG_KEY), "{provider} error leaked key: {error}");
+            let text = v.to_string();
+            assert!(!text.contains(WRONG_KEY), "{provider} response leaked key: {text}");
+            assert!(!error.contains("apikey=") || error.contains("apikey=****"), "{provider}: {error}");
+            assert!(!error.contains("key=") || error.contains("key=****") || error.contains("key=***"), "{provider}: {error}");
+            assert!(!error.contains("?"), "{provider} error contains query: {error}");
+        }
+
+        // Missing key: no request sent, ok=false with a hint.
+        let (st, _) = req(&app, "PUT", "/api/config", br#"{"shodan_key":""}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        let before = mock.request_count();
+        let (st, v) = req(&app, "POST", "/api/config/providers/shodan/test", b"").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("未配置"), "{v}");
+        assert_eq!(mock.request_count(), before, "unconfigured key must not send requests");
+
+        // Unknown provider is rejected.
+        let (st, v) = req(&app, "POST", "/api/config/providers/unknown/test", b"").await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    }
+
+    #[tokio::test]
+    async fn project_env_settings_defaults_whitelist_validation_and_runtime_sync() {
+        let dir = TempDir::new("cfg-project-env");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path);
+
+        let (st, cfg) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{cfg}");
+        assert_eq!(cfg["project_env_enabled"], true);
+        assert_eq!(cfg["project_env_image"], "oxsy-agent/project-env");
+        assert_eq!(cfg["project_env_idle_minutes"], 30);
+        assert_eq!(state.project_env.config_snapshot().enabled, true);
+        assert_eq!(state.project_env.config_snapshot().idle_minutes, 30);
+
+        let patch = json!({
+            "project_env_enabled": false,
+            "project_env_image": "busybox:latest",
+            "project_env_idle_minutes": 0
+        });
+        let (st, updated) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&patch).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["project_env_enabled"], false);
+        assert_eq!(updated["project_env_image"], "busybox:latest");
+        assert_eq!(updated["project_env_idle_minutes"], 0);
+        let snapshot = state.config_snapshot();
+        assert!(!snapshot.project_env_enabled);
+        assert_eq!(snapshot.project_env_image, "busybox:latest");
+        assert_eq!(snapshot.project_env_idle_minutes, 0);
+        let manager_cfg = state.project_env.config_snapshot();
+        assert!(!manager_cfg.enabled);
+        assert_eq!(manager_cfg.image, "busybox:latest");
+        assert_eq!(manager_cfg.idle_minutes, 0);
+
+        let (st, roundtrip) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{roundtrip}");
+        assert_eq!(roundtrip["project_env_enabled"], false);
+        assert_eq!(roundtrip["project_env_image"], "busybox:latest");
+        assert_eq!(roundtrip["project_env_idle_minutes"], 0);
+
+        for bad in [
+            json!({"project_env_enabled": "yes"}),
+            json!({"project_env_image": ""}),
+            json!({"project_env_image": "bad image"}),
+            json!({"project_env_image": 12}),
+            json!({"project_env_idle_minutes": -1}),
+            json!({"project_env_idle_minutes": 1.5}),
+            json!({"project_env_idle_minutes": "30"}),
+        ] {
+            let (st, err) = req(
+                &app,
+                "PUT",
+                "/api/config",
+                serde_json::to_string(&bad).unwrap().as_bytes(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        }
+        // Environment overrides are understood by the effective-config layer.
+        let cfg = Config::default();
+        let env_map = env_settings_map(|name| match name {
+            "OXSY_PROJECT_ENV_ENABLED" => Some("0".to_string()),
+            "OXSY_PROJECT_ENV_IMAGE" => Some("custom/image:v1".to_string()),
+            "OXSY_PROJECT_ENV_IDLE_MINUTES" => Some("7".to_string()),
+            _ => None,
+        });
+        let mut resolved = cfg;
+        apply_settings_map_to_config(&mut resolved, &env_map);
+        assert!(!resolved.project_env_enabled);
+        assert_eq!(resolved.project_env_image, "custom/image:v1");
+        assert_eq!(resolved.project_env_idle_minutes, 7);
+    }
+
+    #[tokio::test]
+    async fn hot_settings_apply_to_browser_pool_without_restart_and_only_headless_is_flagged() {
+        let dir = TempDir::new("cfg-hot-browser");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+        assert!(state.browser_pool.policy_config().block_private);
+        assert!(state.browser_pool.headless());
+
+        // The seven previously restart-required settings no longer appear in restart_required.
+        let patch = json!({
+            "max_tokens": 2048,
+            "llm_max_retries": 2,
+            "llm_retry_base_ms": 100,
+            "llm_retry_max_ms": 1000,
+            "llm_fallback_models": ["backup-model"],
+            "browser_idle_timeout_ms": 1234,
+            "browser_block_private": false,
+        });
+        let (st, v) = req(&app, "PUT", "/api/config", &serde_json::to_vec(&patch).unwrap()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(v.get("restart_required").is_none(), "{v}");
+        assert_eq!(v["runtime_updated"], true);
+        // Browser pool picks up the live settings immediately.
+        assert!(!state.browser_pool.policy_config().block_private);
+        assert_eq!(state.browser_pool.idle_timeout_ms(), 1234);
+        assert!(state.browser_pool.headless());
+        let snapshot = state.config_snapshot();
+        assert_eq!(snapshot.max_tokens, 2048);
+        assert_eq!(snapshot.llm_max_retries, 2);
+        assert_eq!(snapshot.llm_retry_base_ms, 100);
+        assert_eq!(snapshot.llm_retry_max_ms, 1000);
+        assert_eq!(snapshot.llm_fallback_models, vec!["backup-model".to_string()]);
+
+        // browser_headless remains the only restart_required key (new instances only).
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"browser_headless":false}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["restart_required"], json!(["browser_headless"]));
+        assert!(!state.browser_pool.headless());
+    }
+
+    #[test]
+    fn settings_errors_do_not_leak_full_filesystem_paths() {
+        let dir = TempDir::new("cfg-error-path");
+        let secret_dir = dir.path().join("very-secret-server-dir");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let settings_path = secret_dir.join("settings.json");
+        let base = base_config(&dir);
+        let secret_path = secret_dir.to_string_lossy().into_owned();
+
+        // Invalid JSON parse error.
+        std::fs::write(&settings_path, "{not json").unwrap();
+        let err = effective_config(&base, &settings_path).expect_err("invalid JSON must fail");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!err.contains(&secret_path), "{err}");
+        assert!(!err.contains("very-secret-server-dir"), "{err}");
+
+        // Read error (settings.json is a directory -> read_to_string fails).
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir_all(&settings_path).unwrap();
+        let err = effective_config(&base, &settings_path).expect_err("read error must fail");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!err.contains(&secret_path), "{err}");
+        std::fs::remove_dir_all(&settings_path).unwrap();
+
+        // Non-object root error.
+        std::fs::write(&settings_path, "[1,2,3]").unwrap();
+        let err = effective_config(&base, &settings_path).expect_err("non-object root must fail");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!err.contains(&secret_path), "{err}");
+
+        // Write error (parent path is a regular file).
+        let blocker = secret_dir.join("not-a-directory");
+        std::fs::write(&blocker, "x").unwrap();
+        let write_path = blocker.join("settings.json");
+        let patch: Map<String, Value> = serde_json::from_value(json!({"max_turns": 5})).unwrap();
+        let err = write_user_settings(&write_path, &patch).expect_err("write must fail");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!err.contains(&secret_path), "{err}");
+        assert!(!err.contains("not-a-directory"), "{err}");
+
+        // ConfigError sanitizer keeps the file name only.
+        let config_err = crate::config::ConfigError::Parse {
+            path: secret_dir.join("settings.json"),
+            message: "boom".into(),
+        };
+        let rendered = sanitize_config_error(&config_err);
+        assert!(rendered.contains("settings.json"), "{rendered}");
+        assert!(!rendered.contains(&secret_path), "{rendered}");
+        let io_err = crate::config::ConfigError::Io {
+            path: secret_dir.join("settings.json"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let rendered = sanitize_config_error(&io_err);
+        assert!(rendered.contains("settings.json"), "{rendered}");
+        assert!(!rendered.contains(&secret_path), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn risk_gate_config_api_get_put_validation_and_env_precedence() {
+        let _default_guard = RiskGateDefaultGuard::new();
+        let dir = TempDir::new("cfg-risk-gate");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+
+        let (st, v) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["risk_gate"],
+            json!({"enabled": true, "level": "high_and_medium", "exempt_paths": []})
+        );
+
+        let patch = json!({
+            "risk_gate": {
+                "enabled": false,
+                "level": "high",
+                "exempt_paths": ["/tmp/scratch", "/var/tmp/"]
+            }
+        });
+        let (st, pv) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&patch).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pv}");
+        assert_eq!(pv["saved"], true);
+        assert_eq!(pv["runtime_updated"], true);
+        assert!(
+            pv.get("restart_required").is_none(),
+            "risk_gate must not require restart: {pv}"
+        );
+        assert_eq!(
+            pv["risk_gate"],
+            json!({"enabled": false, "level": "high", "exempt_paths": ["/tmp/scratch/", "/var/tmp/"]})
+        );
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{gv}");
+        assert_eq!(gv["risk_gate"], pv["risk_gate"]);
+        assert_eq!(
+            state.config_snapshot().risk_gate,
+            RiskGateSettings {
+                enabled: false,
+                level: RiskGateLevel::High,
+                exempt_paths: vec!["/tmp/scratch/".into(), "/var/tmp/".into()],
+            }
+        );
+
+        let after = std::fs::read_to_string(&settings_path).unwrap();
+        for bad in [
+            json!({"risk_gate": {"enabled": true, "level": "high_and_medium", "exempt_paths": ["relative/path"]}}),
+            json!({"risk_gate": {"enabled": true, "level": "not_a_level", "exempt_paths": []}}),
+            json!({"risk_gate": "not-an-object"}),
+            json!({"risk_gate": {"enabled": "yes"}}),
+        ] {
+            let (st, ev) = req(
+                &app,
+                "PUT",
+                "/api/config",
+                serde_json::to_string(&bad).unwrap().as_bytes(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "should reject {bad}: {ev}");
+            if bad["risk_gate"]["exempt_paths"][0] == "relative/path" {
+                assert!(
+                    ev["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("免确认路径必须是绝对路径")),
+                    "{ev}"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), after);
+        }
+
+        // Environment variables override the saved settings for all three gate fields.
+        let base = state.config_snapshot();
+        let env_cfg = effective_config_with_env(&base, &settings_path, |name| match name {
+            "OXSY_RISK_GATE" => Some("true".to_string()),
+            "OXSY_RISK_GATE_LEVEL" => Some("all_writes".to_string()),
+            "OXSY_RISK_GATE_EXEMPT_PATHS" => Some("/tmp/env-a:/tmp/env-b".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.risk_gate,
+            RiskGateSettings {
+                enabled: true,
+                level: RiskGateLevel::AllWrites,
+                exempt_paths: vec!["/tmp/env-a/".into(), "/tmp/env-b/".into()],
+            }
+        );
+        let env_map = env_settings_map(|name| match name {
+            "OXSY_RISK_GATE" => Some("false".to_string()),
+            "OXSY_RISK_GATE_LEVEL" => Some("high".to_string()),
+            _ => None,
+        });
+        assert_eq!(env_map["risk_gate"]["enabled"], false);
+        assert_eq!(env_map["risk_gate"]["level"], "high");
+
+        // Removing the saved block restores defaults instead of keeping the previous runtime value.
+        std::fs::write(&settings_path, b"{}").unwrap();
+        let cleared = effective_config_with_env(&base, &settings_path, |_| None).unwrap();
+        assert_eq!(cleared.risk_gate, RiskGateSettings::default());
+    }
+
+    #[tokio::test]
+    async fn put_config_risk_gate_hot_applies_to_existing_context_without_mode_change() {
+        let _default_guard = RiskGateDefaultGuard::new();
+        let dir = TempDir::new("cfg-risk-hot");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let cfg = base_config(&dir);
+        crate::permissions::set_default_risk_gate(cfg.risk_gate.clone());
+        let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let state = Arc::new(WebState::new(
+            cfg.clone(),
+            Arc::clone(&primary),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+        let slot = state.slot("cfg-risk-hot-session");
+        let ctx = super::super::runner::build_context(&state, "cfg-risk-hot-session", &slot).unwrap();
+        assert_eq!(ctx.permissions.risk_gate(), &cfg.risk_gate);
+        assert_eq!(ctx.permissions.mode(), cfg.permission_mode);
+        *slot.ctx.lock().await = Some(ctx);
+
+        // Change only risk_gate (permission_mode stays untouched).
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"risk_gate":{"enabled":true,"level":"high","exempt_paths":["/tmp/ok/"]}}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["runtime_updated"], true, "{v}");
+        assert_eq!(v["risk_gate"]["level"], "high");
+        assert_eq!(v["risk_gate"]["exempt_paths"], json!(["/tmp/ok/"]));
+        assert!(v.get("restart_required").is_none(), "{v}");
+
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("existing context");
+        assert_eq!(ctx.permissions.risk_gate().level, RiskGateLevel::High);
+        assert_eq!(ctx.permissions.risk_gate().exempt_paths, vec!["/tmp/ok/".to_string()]);
+        assert_eq!(
+            ctx.permissions.mode(),
+            cfg.permission_mode,
+            "permission mode must stay unchanged"
+        );
+        assert_eq!(
+            crate::permissions::default_risk_gate().level,
+            RiskGateLevel::High,
+            "new sessions / sub-agents see the saved gate through the process default"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_config_rollback_restores_default_risk_gate() {
+        let _default_guard = RiskGateDefaultGuard::new();
+        let dir = TempDir::new("cfg-risk-rollback");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let before_gate = RiskGateSettings {
+            enabled: false,
+            level: RiskGateLevel::High,
+            exempt_paths: vec!["/old/".into()],
+        };
+        let mut cfg = base_config(&dir);
+        cfg.risk_gate = before_gate.clone();
+        crate::permissions::set_default_risk_gate(before_gate.clone());
+        let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let secondary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_factory = Arc::clone(&calls);
+        let secondary_for_factory = Arc::clone(&secondary);
+        let factory: LlmFactory = Arc::new(move |model: &str| {
+            let call = calls_for_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                Ok(Arc::clone(&secondary_for_factory))
+            } else {
+                Err(LlmError::new(format!("boom for {model}")))
+            }
+        });
+        let state = Arc::new(
+            WebState::new(
+                cfg,
+                Arc::clone(&primary),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+        let slot = state.slot("cfg-risk-rollback-session");
+        let ctx = super::super::runner::build_context(&state, "cfg-risk-rollback-session", &slot).unwrap();
+        *slot.ctx.lock().await = Some(ctx);
+
+        let patch = json!({
+            "model": "flaky-model",
+            "risk_gate": {"enabled": true, "level": "all_writes", "exempt_paths": []}
+        });
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&patch).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(!settings_path.exists(), "rolled back PUT must not write settings");
+        assert_eq!(state.config_snapshot().risk_gate, before_gate);
+        assert_eq!(crate::permissions::default_risk_gate(), before_gate);
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().unwrap();
+        assert_eq!(ctx.permissions.risk_gate(), &before_gate);
     }
 }

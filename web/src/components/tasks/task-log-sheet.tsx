@@ -9,12 +9,14 @@ import {
   Eraser,
   Loader2,
   RefreshCw,
+  ScrollText,
   Square,
   Terminal,
   X,
 } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { AppLink } from "@/components/app-link";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useTicker } from "@/hooks/use-ticker";
@@ -30,6 +32,7 @@ import {
   type TaskItem,
   type TaskStatus,
   taskDisplayTitle,
+  taskScopeForTask,
   toEpochMs,
 } from "@/lib/tasks";
 import { cn, copyText, errorMessage, isAbortError } from "@/lib/utils";
@@ -54,6 +57,12 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
   const taskId = task?.id ?? null;
   const taskKind = task?.kind ?? "bash";
   const isAgentTask = taskKind === "agent";
+  const taskProjectId = task?.project_id ?? null;
+  const taskSessionId = task?.session_id ?? null;
+  const ownerScope = React.useMemo(
+    () => taskScopeForTask({ project_id: taskProjectId, session_id: taskSessionId }),
+    [taskProjectId, taskSessionId],
+  );
 
   const [output, setOutput] = React.useState("");
   const [committedOffset, setCommittedOffset] = React.useState(0);
@@ -140,17 +149,20 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
       inFlight = true;
       controller = new AbortController();
       try {
-        const chunk = await fetchTaskOutput(taskId, offset, controller.signal);
+        const chunk = await fetchTaskOutput(taskId, offset, ownerScope, controller.signal);
         if (disposed) return;
 
         const nextOffset =
           Number.isFinite(chunk.next_offset) && chunk.next_offset >= 0 ? Math.floor(chunk.next_offset) : offset;
 
-        // Anti-out-of-order guard: if the backend's cursor went backwards relative to what we already committed,
-        // ignore this stale response completely (no text append, no offset/status/eof overwrite).
-        if (started && nextOffset < offset) {
-          scheduleNext(POLL_INTERVAL_MS);
-          return;
+        // Cursor regression: the backend restarts from offset 0 when the log file was truncated or
+        // replaced underneath the cursor (`read_file_slice`). Treat it as a fresh log: replace the
+        // local output with the new slice and continue from its cursor (never ignore it forever).
+        const rewound = started && nextOffset < offset;
+        if (rewound) {
+          offset = 0;
+          lastSnapshot = "";
+          eofEmptyCount = 0;
         }
 
         setFetchError(null);
@@ -169,6 +181,15 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
             lastSnapshot = chunk.text;
             setOutput(chunk.text);
           }
+        } else if (rewound) {
+          if (chunk.text) {
+            appendedNew = true;
+            setOutput(chunk.text);
+          } else {
+            setOutput("");
+          }
+          offset = nextOffset;
+          setCommittedOffset(nextOffset);
         } else if (isFirst || nextOffset > prevOffset) {
           // Byte-cursor mode (Bash): only append when the cursor advanced past what we already committed.
           // If nextOffset === prevOffset the cursor did not move, so chunk.text is a duplicate of bytes we have.
@@ -249,7 +270,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
       if (timer !== null) clearTimeout(timer);
       controller?.abort();
     };
-  }, [open, taskId, taskKind, reloadNonce]);
+  }, [open, taskId, taskKind, ownerScope, reloadNonce]);
 
   // Stick to bottom on new content unless the user scrolled up.
   // biome-ignore lint/correctness/useExhaustiveDependencies: output and initialLoading are triggers for pinning to bottom
@@ -307,7 +328,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
     const isAgent = task.kind === "agent";
     setStopping(true);
     try {
-      const res = await stopTaskById(task.id);
+      const res = await stopTaskById(task.id, taskScopeForTask(task));
       toast.success(res.was_running ? (isAgent ? "已发送停止子 Agent 指令" : "已发送停止指令") : "任务已不在运行中", {
         description: res.was_running
           ? isAgent
@@ -557,6 +578,18 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   <RefreshCw className="size-icon" aria-hidden="true" />
                   刷新
                 </Button>
+                {taskId ? (
+                  <Button asChild variant="outline" size="xs" className="h-control-sm text-xs">
+                    <AppLink
+                      href={`/logs?task_id=${encodeURIComponent(taskId)}&task_name=${encodeURIComponent(titleText || taskId)}`}
+                      data-testid="task-log-center-link"
+                      title="在日志中心查看该任务的日志"
+                    >
+                      <ScrollText className="size-icon" aria-hidden="true" />
+                      任务日志
+                    </AppLink>
+                  </Button>
+                ) : null}
               </div>
             </div>
 

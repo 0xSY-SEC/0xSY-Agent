@@ -11,6 +11,7 @@
 
 use crate::permissions::normalize_permission_subject_path;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::file_read::{is_tilde_path, resolve_confined_path};
 use crate::tools::util::{display_path, input_schema_for, resolve_path};
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -100,7 +101,11 @@ impl Tool for EditTool {
     ) -> Option<crate::tools::risk::RiskHit> {
         let raw = input.get("file_path").and_then(serde_json::Value::as_str)?.trim();
         let path = resolve_path(&ctx.cwd, raw);
-        let meta = std::fs::metadata(&path).ok()?;
+        if is_tilde_path(raw) {
+            return None;
+        }
+        let real_path = resolve_confined_path(&ctx.cwd, &path).ok()?;
+        let meta = std::fs::metadata(&real_path).ok()?;
         if meta.is_dir() {
             return None;
         }
@@ -131,8 +136,24 @@ impl Tool for EditTool {
 
         let path = resolve_path(&ctx.cwd, raw_path);
         let shown_path = display_path(&path, &ctx.cwd);
+        let real_path = match if is_tilde_path(raw_path) {
+            Err(format!(
+                "path is outside the project directory (路径超出了项目目录): `{raw_path}` refers to the home directory"
+            ))
+        } else {
+            resolve_confined_path(&ctx.cwd, &path)
+        } {
+            Ok(real) => real,
+            Err(msg) => {
+                return Ok(edit_error(
+                    &shown_path,
+                    "outside project directory",
+                    format!("edit: access denied for `{raw_path}`: {msg}"),
+                ));
+            }
+        };
 
-        let meta = match std::fs::metadata(&path) {
+        let meta = match std::fs::metadata(&real_path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(edit_error(
@@ -166,7 +187,7 @@ impl Tool for EditTool {
                 format!("edit: {} is not a regular file.", path.display()),
             ));
         }
-        let bytes = match std::fs::read(&path) {
+        let bytes = match std::fs::read(&real_path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(edit_error(
@@ -215,7 +236,7 @@ impl Tool for EditTool {
         } else {
             content.replacen(parsed.old_string.as_str(), &parsed.new_string, 1)
         };
-        if let Err(e) = std::fs::write(&path, updated.as_bytes()) {
+        if let Err(e) = std::fs::write(&real_path, updated.as_bytes()) {
             return Ok(edit_error(
                 &shown_path,
                 "write failed",
@@ -352,6 +373,64 @@ mod tests {
         assert!(!tool.is_read_only(&input));
         assert!(!tool.is_concurrency_safe(&input));
         assert_eq!(tool.name(), "edit");
+    }
+
+    fn relative_sibling_path(project: &TempDir, target: &std::path::Path) -> String {
+        let base = project.path().parent().expect("temp dir has a parent");
+        let rel = target.strip_prefix(base).expect("target under same temp root");
+        format!("../{}", rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[tokio::test]
+    async fn rejects_edits_outside_project_directory_and_allows_in_project_symlinks() {
+        let dir = TempDir::new("edit-confine");
+        let outside = TempDir::new("edit-outside");
+        let ctx = dir.ctx();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "top secret\n").unwrap();
+        std::fs::write(dir.path().join("inside.txt"), "alpha\n").unwrap();
+        let tool = EditTool::new();
+
+        // Absolute outside path.
+        let result = tool
+            .call(json!({"file_path": outside_file.to_string_lossy(), "old_string": "top", "new_string": "pwn"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert!(result.content.contains("路径超出了项目目录"), "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "top secret\n");
+
+        // Relative `..` escape.
+        let rel = relative_sibling_path(&dir, &outside_file);
+        let result = tool
+            .call(json!({"file_path": rel, "old_string": "top", "new_string": "pwn"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "top secret\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_file, dir.path().join("link-out")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-out", "old_string": "top", "new_string": "pwn"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "top secret\n");
+
+            symlink(dir.path().join("inside.txt"), dir.path().join("link-in")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-in", "old_string": "alpha", "new_string": "beta"}), &ctx)
+                .await
+                .unwrap();
+            assert!(!result.is_error, "content: {}", result.content);
+            assert_eq!(std::fs::read_to_string(dir.path().join("inside.txt")).unwrap(), "beta\n");
+        }
     }
 
     #[test]

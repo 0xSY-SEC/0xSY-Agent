@@ -225,6 +225,7 @@ fn mock_site_ctx(base: &str) -> SiteContext {
             block_private: false,
             ..Default::default()
         }),
+        scope: None,
     }
 }
 
@@ -1289,4 +1290,141 @@ async fn image_urls_are_policy_checked_and_private_metadata_rejected() {
     let none = engine.fetch_images(&urls, true, None, &strict).await;
     assert!(none.is_empty(), "loopback image blocked when block_private=true");
     assert_eq!(srv.count(), 1);
+}
+
+#[tokio::test]
+async fn site_parser_download_enforces_scope_and_rejects_out_of_scope_redirects() {
+    let srv = MockServer::start(|req| {
+        if req.path() == "/redirect" {
+            let host = req.header("host").unwrap_or("127.0.0.1");
+            let port = host.rsplit_once(':').map(|(_, p)| p).unwrap_or("80");
+            MockResp::with_status(302, "text/plain", "")
+                .header("Location", &format!("http://localhost:{port}/target"))
+        } else {
+            MockResp::ok_html("<html><body>ok</body></html>")
+        }
+    })
+    .await;
+
+    // Out-of-scope host: rejected before any request leaves the process.
+    let mut blocked = mock_site_ctx(srv.base());
+    blocked.scope = Some(Arc::new(crate::scope::ScopePolicy {
+        domains: vec!["allowed.test".into()],
+        ..Default::default()
+    }));
+    let err = blocked
+        .download(&format!("{}/page", srv.base()), &[], None)
+        .await
+        .expect_err("out-of-scope download must fail");
+    assert!(err.contains("blocked by project scope") && err.contains("out of scope"), "{err}");
+    assert_eq!(srv.count(), 0, "out-of-scope request must not be sent");
+
+    // In-scope host: the same download path succeeds.
+    let mut allowed = mock_site_ctx(srv.base());
+    allowed.scope = Some(Arc::new(crate::scope::ScopePolicy {
+        domains: vec!["127.0.0.1".into()],
+        ..Default::default()
+    }));
+    let ok = allowed
+        .download(&format!("{}/page", srv.base()), &[], None)
+        .await
+        .expect("in-scope download");
+    assert_eq!(ok.status, 200);
+    assert_eq!(srv.count(), 1);
+
+    // Redirect to a host outside scope is rejected and never followed.
+    let before = srv.count();
+    let err = allowed
+        .download(&format!("{}/redirect", srv.base()), &[], None)
+        .await
+        .expect_err("out-of-scope redirect must fail");
+    assert!(err.contains("project scope"), "{err}");
+    assert_eq!(srv.count(), before + 1, "out-of-scope redirect target must not be requested");
+}
+
+#[tokio::test]
+async fn engine_jina_fallback_honors_scope_for_reader_endpoint() {
+    let jina_body = format!("Title: Reader\n\n{}", "Full reader content for the page. ".repeat(60));
+    let srv = MockServer::start(move |req| {
+        if req.header("host").is_some_and(|h| h.starts_with("localhost")) {
+            MockResp::with_status(200, "text/plain", jina_body.clone())
+        } else {
+            MockResp::ok_html("<html><head><title>Thin</title></head><body>short</body></html>")
+        }
+    })
+    .await;
+    let port = srv.base().rsplit(':').next().unwrap().to_string();
+    let cfg = local_cfg();
+
+    // Reader host `localhost` is out of scope: the jina request is rejected before connecting.
+    let tmp1 = TempDir::new("engine-jina-scope-denied");
+    let mut sctx1 = mock_site_ctx("http://127.0.0.1:1");
+    sctx1.jina_base = format!("http://localhost:{port}");
+    sctx1.allow_remote_for_local_test = true;
+    let engine1 = FetchEngine::with_components(mock_client(), PageCache::new(tmp1.path().join("cache"), 600), sctx1);
+    let out1 = engine1
+        .fetch(
+            &cfg,
+            FetchOptions {
+                url: format!("{}/thin-a", srv.base()),
+                use_browser: UseBrowserMode::Never,
+                scope: Some(Arc::new(crate::scope::ScopePolicy {
+                    domains: vec!["127.0.0.1".into()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("fetch returns the thin local page");
+    assert_eq!(srv.count(), 1, "out-of-scope jina endpoint must not be contacted");
+    assert!(
+        out1.warnings
+            .iter()
+            .any(|w| w.contains("remote reader failed")
+                && w.contains("remote reader endpoint")
+                && w.contains("out of project scope")),
+        "{:?}",
+        out1.warnings
+    );
+
+    // With the reader host in scope the fallback succeeds and returns the reader content.
+    let tmp2 = TempDir::new("engine-jina-scope-allowed");
+    let mut sctx2 = mock_site_ctx("http://127.0.0.1:1");
+    sctx2.jina_base = format!("http://localhost:{port}");
+    sctx2.allow_remote_for_local_test = true;
+    let engine2 = FetchEngine::with_components(mock_client(), PageCache::new(tmp2.path().join("cache"), 600), sctx2);
+    let out2 = engine2
+        .fetch(
+            &cfg,
+            FetchOptions {
+                url: format!("{}/thin-b", srv.base()),
+                use_browser: UseBrowserMode::Never,
+                scope: Some(Arc::new(crate::scope::ScopePolicy {
+                    domains: vec!["127.0.0.1".into(), "localhost".into()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("fetch with in-scope reader");
+    assert!(out2.text.contains("Full reader content"), "{}", out2.text);
+    let requests = srv.snapshot();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.header("host").is_some_and(|h| h.starts_with("localhost"))),
+        "reader request is sent when in scope: {requests:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.header("host").is_some_and(|h| h.starts_with("localhost")))
+            .count(),
+        1,
+        "exactly one reader request: {requests:?}"
+    );
 }

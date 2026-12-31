@@ -141,6 +141,53 @@ fn parse_filter(query: &HashMap<String, String>) -> Result<UsageFilter, String> 
     })
 }
 
+fn validate_usage_scope(
+    state: &WebState,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(), Response> {
+    let project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let session_id = session_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pid) = project_id
+        && state.projects.get(pid).is_none()
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{pid}`"),
+        ));
+    }
+    if let Some(sid) = session_id
+        && session::validate_session_id(sid).is_err()
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid `session_id` `{sid}`"),
+        ));
+    }
+    if let (Some(pid), Some(sid)) = (project_id, session_id) {
+        match state
+            .projects
+            .project_for_session(&state.session_dir, sid)
+            .as_deref()
+        {
+            Some(owner) if owner == pid => {}
+            Some(owner) => {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{owner}`, not `{pid}`"),
+                ));
+            }
+            None => {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` does not belong to project `{pid}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Derived existence / current-title info for one session id.
 #[derive(Debug, Default)]
 struct ResolvedSession {
@@ -315,6 +362,13 @@ async fn usage_overview(
         Ok(filter) => filter,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
+    if let Err(response) = validate_usage_scope(
+        &state,
+        filter.project_id.as_deref(),
+        filter.session_id.as_deref(),
+    ) {
+        return response;
+    }
     let mut overview = state.usage.overview(&filter);
     // `UsageStore::overview` caps by_session/by_agent at TOP_GROUP_LIMIT and keeps the first
     // non-empty project_id per session. Recompute the true group totals and the newest
@@ -418,6 +472,13 @@ async fn usage_records(
         Ok(filter) => filter,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
+    if let Err(response) = validate_usage_scope(
+        &state,
+        filter.project_id.as_deref(),
+        filter.session_id.as_deref(),
+    ) {
+        return response;
+    }
     let offset = match parse_query_usize(&query, "offset") {
         Ok(value) => value.unwrap_or(0),
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
@@ -497,6 +558,13 @@ async fn export_usage_csv(
         Ok(filter) => filter,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
+    if let Err(response) = validate_usage_scope(
+        &state,
+        filter.project_id.as_deref(),
+        filter.session_id.as_deref(),
+    ) {
+        return response;
+    }
     let all = state.usage.query_all(&filter);
     let names = CurrentNames::resolve(
         &state,
@@ -546,6 +614,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         }
@@ -686,7 +755,24 @@ mod tests {
         std::fs::write(&path, content).unwrap();
     }
 
+    /// Seed `projects.json` with the fixture's project ids (`p1` default, `p2`) so scoped
+    /// filters validate against real projects.
+    fn write_test_projects(dir: &TempDir) {
+        let session_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let projects = json!({
+            "version": 1,
+            "projects": [
+                {"id": "p1", "name": "Alpha", "description": "", "color": null, "cwd": cwd, "is_default": true, "created_at_ms": 1, "updated_at_ms": 1},
+                {"id": "p2", "name": "Beta", "description": "", "color": null, "cwd": cwd, "is_default": false, "created_at_ms": 1, "updated_at_ms": 1}
+            ]
+        });
+        std::fs::write(session_dir.join("projects.json"), projects.to_string()).unwrap();
+    }
+
     fn state_with_records(dir: &TempDir, records: &[UsageRecord]) -> Arc<WebState> {
+        write_test_projects(dir);
         seed_records(&dir.path().join("sessions"), records);
         make_state(dir)
     }
@@ -1588,5 +1674,42 @@ mod tests {
             agent_totals.windows(2).all(|pair| pair[0] >= pair[1]),
             "agent rows sorted by tokens desc"
         );
+    }
+
+    #[tokio::test]
+    async fn usage_endpoints_reject_invalid_and_conflicting_scope_identifiers() {
+        let dir = TempDir::new("usage-scope-validation");
+        let state = state_with_records(&dir, &fixture(base_ts()));
+        let mut meta = session_meta::SessionMeta::fresh(
+            "s2",
+            "Session Two",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        meta.project_id = Some("p2".into());
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        let app = crate::web::router(state);
+
+        for (uri, expected) in [
+            ("/api/usage/overview?project_id=../evil", StatusCode::BAD_REQUEST),
+            ("/api/usage/overview?project_id=no-such-project", StatusCode::BAD_REQUEST),
+            ("/api/usage/records?session_id=bad%20id", StatusCode::BAD_REQUEST),
+            ("/api/usage/export.csv?project_id=no-such-project", StatusCode::BAD_REQUEST),
+            ("/api/usage/overview?project_id=p1&session_id=s2", StatusCode::FORBIDDEN),
+            ("/api/usage/records?project_id=p1&session_id=s2", StatusCode::FORBIDDEN),
+            ("/api/usage/export.csv?project_id=p1&session_id=s2", StatusCode::FORBIDDEN),
+        ] {
+            let (status, _, body) = send(&app, get(uri)).await;
+            assert_eq!(status, expected, "{uri}: {body}");
+            assert_eq!(body_json(&body)["ok"], false, "{uri}: {body}");
+        }
+        for uri in [
+            "/api/usage/overview?project_id=p2",
+            "/api/usage/records?project_id=p2&session_id=s2",
+            "/api/usage/export.csv?project_id=p2",
+            "/api/usage/overview?session_id=s2",
+        ] {
+            let (status, _, body) = send(&app, get(uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
     }
 }

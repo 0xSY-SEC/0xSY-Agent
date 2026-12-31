@@ -414,6 +414,7 @@ mod tests {
             }
         }
 
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("taskstop").await;
         let dir = std::env::temp_dir().join(format!("oxsy-taskstop-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (mut ctx, registry) = ctx_with_registry();

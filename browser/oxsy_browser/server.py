@@ -5,7 +5,8 @@ Requests:  {"id": 1, "method": "start", "params": {...}}
 Responses: {"id": 1, "result": {...}}  or  {"id": 1, "error": {"message": "..."}}
 Notify:    {"method": "traffic"|"traffic_ws"|"screencast", "params": {...}}   (no id)
 
-Methods: ping, start, stop, state, act, takeover, screencast_start, screencast_stop, input, view.
+Methods: ping, start, stop, state, act, takeover, screencast_start, screencast_stop, input, view,
+set_policy, bindings, cancel (request_id-scoped cancellation of an in-flight act/state).
 
 stdout carries ONLY protocol lines: ``main()`` duplicates fd 1 for the protocol
 writer and points fd 1 / sys.stdout at stderr so stray prints from libraries
@@ -41,12 +42,15 @@ from .chrome import (
     ChromiumNotFoundError,
     ChromeInstance,
     find_chromium,
+    is_within_profile_root,
     launch_chromium,
+    mark_user_data_dir,
     prepare_user_data_dir,
     terminate_process,
 )
 from .control import CdpControl, ControlError
 from .engine import BrowserEngine, EngineError
+from .netguard import SocksPolicyProxy
 from .security import DomainPolicy, redact_obj, redact_text, sanitize_traffic_payload, secret_values
 from .tabscope import TabScopeError
 from .traffic import InterceptionError, TrafficCapture
@@ -340,6 +344,7 @@ class Sidecar:
         self._write_line = write_line
         self._engine: BrowserEngine | None = None
         self._traffic: TrafficCapture | None = None
+        self._netguard: SocksPolicyProxy | None = None
         self._control: CdpControl | None = None
         self._policy: DomainPolicy | None = None
         self._secrets: dict[str, str] = {}
@@ -357,6 +362,10 @@ class Sidecar:
         # takeover/screencast/bindings/ping) bypass this lock so a long action (e.g. wait) never
         # blocks the human control channel.
         self._browser_lock = asyncio.Lock()
+        # The currently executing serialized browser operation (`act` / `state`), used by the
+        # `cancel` RPC to stop one specific in-flight request without affecting other tabs or
+        # killing Chrome: {"token", "task", "request_id", "owner", "tab_handle", "method"}.
+        self._active_op: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ plumbing
 
@@ -377,7 +386,7 @@ class Sidecar:
     def _rpc_budget(self, method: str, params: dict) -> float | None:
         return _rpc_budget_for(method, params)
 
-    async def handle(self, method: str, params: dict) -> dict:
+    async def handle(self, method: str, params: dict, request_id: Any = None) -> dict:
         try:
             try:
                 budget = self._rpc_budget(method, params)
@@ -387,7 +396,27 @@ class Sidecar:
             async def _run() -> dict:
                 if method in self._SERIALIZED_METHODS:
                     async with self._browser_lock:
-                        return await self._dispatch(method, params)
+                        # Only long page operations (`act` / `state`) are cancellable by a
+                        # request-scoped `cancel`; `start`/`stop`/`set_policy` keep their own
+                        # lifecycle cleanup and are not interrupted mid-way.
+                        track = method in ("act", "state")
+                        token = object()
+                        if track:
+                            owner = params.get("owner") if isinstance(params, dict) else None
+                            tab_handle = params.get("tab_handle") if isinstance(params, dict) else None
+                            self._active_op = {
+                                "token": token,
+                                "task": asyncio.current_task(),
+                                "request_id": request_id,
+                                "owner": owner if isinstance(owner, str) else None,
+                                "tab_handle": tab_handle if isinstance(tab_handle, str) else None,
+                                "method": method,
+                            }
+                        try:
+                            return await self._dispatch(method, params)
+                        finally:
+                            if track and self._active_op is not None and self._active_op.get("token") is token:
+                                self._active_op = None
                 return await self._dispatch(method, params)
 
             if budget is None or budget <= 0:
@@ -439,15 +468,57 @@ class Sidecar:
         raise RpcError(f"unknown method: {method}")
 
     async def _cancel(self, params: dict) -> dict:
-        """Best-effort StopLoading on the active target (used by the Rust manager when a
-        control RPC times out); never kills Chrome."""
+        """Stop one in-flight request (request_id-scoped) or best-effort StopLoading on the
+        active target (legacy control-RPC timeout path); never kills Chrome.
+
+        With ``request_id`` only the matching running ``act``/``state`` task is cancelled
+        (the cancelled coroutine unwinds its waits, releases ``_browser_lock`` and lets the
+        next operation run); other operations and other tabs are untouched. StopLoading is
+        additionally sent to that owner's tab when known.
+        """
         control = self._control
         engine = self._engine
         target_id: str | None = None
+        cancelled = False
+        request_id = None
+        owner: str | None = None
+        tab_handle: str | None = None
         if isinstance(params, dict):
+            raw_rid = params.get("request_id")
+            if isinstance(raw_rid, int) and not isinstance(raw_rid, bool):
+                request_id = raw_rid
+            raw_owner = params.get("owner")
+            if isinstance(raw_owner, str) and raw_owner.strip():
+                owner = raw_owner.strip()
+            raw_tab_handle = params.get("tab_handle")
+            if isinstance(raw_tab_handle, str) and raw_tab_handle.strip():
+                tab_handle = raw_tab_handle.strip()
             raw_tid = params.get("tab_id")
             if isinstance(raw_tid, str) and raw_tid.strip():
                 target_id = raw_tid.strip()
+        if request_id is not None:
+            active = self._active_op
+            if (
+                active is not None
+                and active.get("request_id") == request_id
+                and active.get("method") in ("act", "state")
+            ):
+                task = active.get("task")
+                if task is not None and not task.done() and task is not asyncio.current_task():
+                    task.cancel()
+                    cancelled = True
+        if target_id is None and owner is not None and engine is not None and getattr(engine, "started", False):
+            scope = getattr(engine, "scope", None)
+            finder = getattr(scope, "find_binding", None)
+            if callable(finder):
+                try:
+                    binding = await asyncio.wait_for(finder(owner, tab_handle), timeout=0.5)
+                    if binding is not None:
+                        candidate = getattr(binding, "target_id", None)
+                        if isinstance(candidate, str) and candidate:
+                            target_id = candidate
+                except Exception as exc:
+                    logger.debug("cancel owner target lookup failed: %s", exc)
         if target_id is None and control is not None:
             try:
                 target_id = control.screencast_target
@@ -470,7 +541,12 @@ class Sidecar:
                 )
             except Exception as exc:
                 logger.debug("cancel Page.stopLoading failed: %s", exc)
-        return {"ok": True, "target_id": target_id}
+        return {
+            "ok": True,
+            "target_id": target_id,
+            "cancelled": cancelled,
+            "request_id": request_id,
+        }
 
     def _take_blocked_navigation(self, engine: BrowserEngine, target_id: str | None) -> dict | None:
         if not target_id:
@@ -625,6 +701,7 @@ class Sidecar:
         headless = bool(headless)
         cdp_url_param = params.get("cdp_url") or None
         user_data_dir = params.get("user_data_dir") or None
+        profiles_root = params.get("profiles_root") or None
         screenshot_dir = params.get("screenshot_dir") or DEFAULT_SCREENSHOT_DIR
         capture_traffic = params.get("capture_traffic", True)
         if capture_traffic is None:
@@ -641,6 +718,12 @@ class Sidecar:
         upload_root = params.get("upload_root") or params.get("cwd") or os.getcwd()
         max_tabs = _coerce_int(params.get("max_tabs"), "max_tabs", default=16, lo=1, hi=1000)
         policy = _policy_from_params(params)
+        if policy.active and not capture_traffic:
+            raise RpcError(
+                "request interception is required by the active URL/scope policy but "
+                "`capture_traffic` is false; enable traffic capture (CDP Fetch interception) "
+                "or disable the policy"
+            )
         secrets = self._collect_secrets(params.get("sensitive_data"))
         # Available immediately so traffic notifications emitted during startup are redacted.
         self._secrets = secrets
@@ -657,6 +740,7 @@ class Sidecar:
         pid: int | None = None
         browser_ws_url: str | None = None
         stored_udd: str | None = None
+        netguard: SocksPolicyProxy | None = None
 
         if cdp_url_param:
             external = True
@@ -684,9 +768,21 @@ class Sidecar:
                 except Exception as exc:
                     raise RpcError(f"cannot create user_data_dir {udd_path}: {exc}") from exc
                 udd = str(udd_path)
-                # Kill orphan Chrome processes for this profile and drop stale Singleton* locks.
+                # Only empty/new profiles inside the sidecar's own `profiles_root` are marked
+                # here as sidecar-managed; legacy non-empty profiles created under that root
+                # are backfilled by `prepare_user_data_dir`. Anything outside the root (e.g.
+                # the user's real Chrome profile, or a symlink under the root pointing out)
+                # is never marked.
+                if not (udd_path / ".oxsy-sidecar-profile").exists():
+                    try:
+                        is_empty = not any(udd_path.iterdir())
+                    except Exception:
+                        is_empty = False
+                    if is_empty and is_within_profile_root(udd, profiles_root):
+                        mark_user_data_dir(udd)
+                # Kill orphan Chrome processes for sidecar-managed profiles and drop stale locks.
                 try:
-                    await asyncio.to_thread(prepare_user_data_dir, udd)
+                    await asyncio.to_thread(prepare_user_data_dir, udd, profiles_root)
                 except Exception as exc:
                     logger.warning("prepare_user_data_dir(%s) failed: %s", udd, exc)
                 stored_udd = udd
@@ -695,6 +791,12 @@ class Sidecar:
                 temp_udd = udd
                 stored_udd = udd
             try:
+                # Every self-launched Chromium connection goes through the local SOCKS5 policy
+                # proxy so WebSocket handshakes (which CDP Fetch cannot pause) are checked before
+                # the upstream socket is opened.
+                netguard = SocksPolicyProxy(policy)
+                await netguard.start()
+                proxy_url = f"socks5://127.0.0.1:{netguard.port}"
                 # launch_chromium polls synchronously with time.sleep/urllib (up to ~100s);
                 # run it in a worker thread so ping/view/input RPCs never block on the event loop.
                 instance: ChromeInstance = await asyncio.to_thread(
@@ -703,8 +805,15 @@ class Sidecar:
                     udd,
                     headless=headless,
                     window_size=(width, height),
+                    proxy_url=proxy_url,
                 )
             except Exception as exc:
+                if netguard is not None:
+                    try:
+                        await netguard.stop()
+                    except Exception:
+                        pass
+                    netguard = None
                 if temp_udd:
                     _remove_profile_dir(temp_udd)
                 raise RpcError(str(exc)) from exc
@@ -720,6 +829,11 @@ class Sidecar:
         except Exception as exc:
             if chrome_proc is not None:
                 terminate_process(chrome_proc)
+            if netguard is not None:
+                try:
+                    await netguard.stop()
+                except Exception:
+                    pass
             if temp_udd:
                 _remove_profile_dir(temp_udd)
             raise RpcError(f"cannot create download dir {download_dir}: {exc}") from exc
@@ -729,6 +843,12 @@ class Sidecar:
         traffic: TrafficCapture | None = None
         upload_registry = UploadRegistry()
         try:
+            if policy.active and not browser_ws_url:
+                raise RpcError(
+                    "request interception is required by the active URL/scope policy but the "
+                    "browser websocket URL is unavailable; refusing to start without "
+                    "request-level policy enforcement"
+                )
             if browser_ws_url:
                 control = CdpControl(browser_ws_url, notify=self.notify)
                 await control.start()
@@ -770,7 +890,11 @@ class Sidecar:
                         secrets=secrets,
                         policy=policy,
                         on_blocked=_on_blocked_request,
+                        ws_proxy_active=netguard is not None,
                     )
+                    if netguard is not None:
+                        netguard.set_blocked_callback(traffic.record_proxy_block)
+                        netguard.set_target_lookup(traffic.lookup_target_url)
                     await traffic.start()
                     await traffic.wait_ready(timeout=10.0)
                     if policy.active and browser_ws_url:
@@ -807,6 +931,12 @@ class Sidecar:
                     pass
             if chrome_proc is not None:
                 terminate_process(chrome_proc)
+            if netguard is not None:
+                try:
+                    await netguard.stop()
+                except Exception:
+                    pass
+                netguard = None
             if temp_udd:
                 _remove_profile_dir(temp_udd)
             self._secrets = {}
@@ -815,6 +945,7 @@ class Sidecar:
 
         self._engine = engine
         self._traffic = traffic
+        self._netguard = netguard
         self._control = control
         self._policy = policy
         self._secrets = secrets
@@ -855,11 +986,19 @@ class Sidecar:
             raise RpcError("browser not started (call start first)")
         policy = _policy_from_params(params)
         self._policy = policy
+        if self._netguard is not None:
+            self._netguard.set_policy(policy)
         setter = getattr(self._engine, "set_policy", None)
         if callable(setter):
             setter(policy)
         traffic = self._traffic
-        if traffic is not None:
+        if traffic is None:
+            if policy.active:
+                raise RpcError(
+                    "failed to enforce the browser policy: request interception is unavailable "
+                    "(traffic capture is not active); refusing to run with an unenforced policy"
+                )
+        else:
             try:
                 await traffic.set_policy(policy)
             except InterceptionError as exc:
@@ -899,6 +1038,12 @@ class Sidecar:
                 terminate_process(proc)
             except Exception as exc:
                 logger.warning("Chromium terminate failed: %s", exc)
+        netguard, self._netguard = self._netguard, None
+        if netguard is not None:
+            try:
+                await netguard.stop()
+            except Exception as exc:
+                logger.warning("SOCKS policy proxy stop failed: %s", exc)
         temp_udd, self._temp_user_data_dir = self._temp_user_data_dir, None
         if temp_udd:
             _remove_profile_dir(temp_udd)
@@ -915,6 +1060,12 @@ class Sidecar:
 
     def force_cleanup_sync(self) -> None:
         """Last-resort synchronous cleanup (atexit / unhandled exit): kill a self-launched Chrome."""
+        netguard, self._netguard = self._netguard, None
+        if netguard is not None:
+            try:
+                netguard.close_sync()
+            except Exception:
+                pass
         proc, self._chrome_proc = self._chrome_proc, None
         if proc is not None:
             try:
@@ -2145,6 +2296,19 @@ class Sidecar:
         return new_target_id
 
 
+def encode_protocol_message(obj: dict) -> str | None:
+    """Serialize one JSON-RPC protocol line for stdout.
+
+    Returns ``None`` (and logs) when the object cannot be JSON-serialized; callers must not
+    treat that as a closed pipe.
+    """
+    try:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    except Exception as exc:
+        logger.warning("protocol message could not be serialized: %s", exc)
+        return None
+
+
 async def _serve(out) -> None:
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
@@ -2153,8 +2317,13 @@ async def _serve(out) -> None:
     def write_line(obj: dict) -> None:
         if closed["flag"]:
             return
+        payload = encode_protocol_message(obj)
+        if payload is None:
+            # A serialization failure must never be mistaken for a closed stdout (which would
+            # tear down the whole sidecar).
+            return
         try:
-            out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+            out.write(payload)
             out.flush()
         except Exception as exc:
             logger.info("protocol stdout closed: %s", exc)
@@ -2249,12 +2418,19 @@ async def _serve(out) -> None:
             write_line({"id": req_id, "error": {"message": "missing 'method'"}})
             return
         try:
-            result = await sidecar.handle(method, params)
+            result = await sidecar.handle(method, params, request_id=req_id)
             write_line({"id": req_id, "result": result})
         except RpcError as exc:
             write_line({"id": req_id, "error": {"message": str(exc)}})
         except asyncio.CancelledError:
-            raise
+            # Request-scoped cancel (or teardown) cancelled this RPC task: answer the original
+            # request with a normal RPC error so clients awaiting it can distinguish a
+            # cancelled operation from a dead sidecar. Chrome stays alive.
+            try:
+                write_line({"id": req_id, "error": {"message": "operation cancelled"}})
+            except Exception:
+                pass
+            return
         except Exception as exc:
             logger.exception("unhandled error while handling %s", method)
             message = sidecar.redact_text_value(f"{type(exc).__name__}: {exc}")

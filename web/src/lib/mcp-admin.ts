@@ -1,7 +1,7 @@
 // Types and same-origin fetch helpers for MCP server administration (`/api/mcp/servers`).
 
 import { ApiError } from "./api";
-import { isRecord } from "./utils";
+import { errorMessage, isRecord } from "./utils";
 
 export type McpServerStatus = "connected" | "connecting" | "failed" | "disabled" | "disconnected";
 
@@ -203,14 +203,21 @@ export async function toggleMcpServer(name: string, enabled: boolean, signal?: A
 // Server config CRUD (POST / PATCH / DELETE / GET config)
 // ---------------------------------------------------------------------------
 
+/** Redacted representation of one env/header entry returned by `GET /api/mcp/servers/{name}`. */
+export interface McpSecretStatus {
+  name: string;
+  is_set: boolean;
+}
+
 export interface McpServerConfigPayload {
   name: string;
   transport?: string;
   command?: string;
   args?: string[];
-  env?: Record<string, string>;
+  cwd?: string;
+  env?: Record<string, string> | null;
   url?: string;
-  headers?: Record<string, string>;
+  headers?: Record<string, string> | null;
   disabled?: boolean;
 }
 
@@ -218,9 +225,11 @@ export type McpServerConfigPatch = Partial<{
   transport: string | null;
   command: string | null;
   args: string[] | null;
-  env: Record<string, string> | null;
+  cwd: string | null;
+  /** Key mapped to: new value (set), "" (keep existing), null (delete); whole field null clears all. */
+  env: Record<string, string | null> | null;
   url: string | null;
-  headers: Record<string, string> | null;
+  headers: Record<string, string | null> | null;
   disabled: boolean | null;
 }>;
 
@@ -229,9 +238,11 @@ export interface McpServerStoredConfig {
   transport: string;
   command: string;
   args: string[];
-  env: Record<string, string>;
+  /** Redacted status list (`name`, `is_set`) — secret values are never returned by the backend. */
+  env: McpSecretStatus[];
   url: string;
-  headers: Record<string, string>;
+  headers: McpSecretStatus[];
+  cwd: string;
   disabled: boolean;
 }
 
@@ -241,16 +252,149 @@ export interface McpServerConfigDetail {
   server: McpServerInfo | null;
 }
 
-function stringRecord(raw: unknown): Record<string, string> {
-  if (!isRecord(raw)) return {};
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === "string") out[key] = value;
-  }
-  return out;
+/** Editable row for env/header entries; existing rows only know whether a value is set. */
+export interface McpSecretRow {
+  key: string;
+  value: string;
+  /** True for entries loaded from the server (value hidden; empty submit keeps the existing value). */
+  existing?: boolean;
+  /** True when the backend reports the existing entry has a non-empty value. */
+  isSet?: boolean;
 }
 
-function normalizeStoredConfig(raw: unknown, fallbackName: string): McpServerStoredConfig {
+/**
+ * Normalize the backend's redacted `env`/`headers` list (`[{name, is_set}]`, name-sorted).
+ * Also tolerates legacy object maps by keeping only the key + whether a value exists — raw
+ * secret strings are never retained.
+ */
+export function normalizeMcpSecretStatuses(raw: unknown): McpSecretStatus[] {
+  const byName = new Map<string, boolean>();
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!isRecord(entry)) continue;
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      if (!name) continue;
+      byName.set(name, entry.is_set === true);
+    }
+  } else if (isRecord(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      const name = key.trim();
+      if (!name) continue;
+      byName.set(name, typeof value === "string" && value.length > 0);
+    }
+  }
+  return Array.from(byName.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, is_set]) => ({ name, is_set }));
+}
+
+/** Convert redacted status entries into editable rows (values hidden; `isSet` drives the placeholder). */
+export function secretRowsFromStatuses(statuses: McpSecretStatus[]): McpSecretRow[] {
+  return statuses.map((status) => ({
+    key: status.name,
+    value: "",
+    existing: true,
+    isSet: status.is_set,
+  }));
+}
+
+/**
+ * Find a blank-key row with a value (invalid input). Empty rows are ignored.
+ */
+export function mcpSecretRowsError(rows: McpSecretRow[]): string | null {
+  for (const row of rows) {
+    if (!row.key.trim() && row.value.trim() !== "") return "存在未填写键名的行";
+  }
+  return null;
+}
+
+/**
+ * Build the `env` / `headers` object for a CREATE request: only non-empty keys with non-empty
+ * values are sent (empty rows are ignored). Returns `undefined` when nothing should be sent.
+ */
+export function buildMcpSecretCreate(rows: McpSecretRow[]): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (!key || row.value === "") continue;
+    out[key] = row.value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Build the PATCH body for `env` / `headers` from the redacted original statuses and current rows:
+ * - untouched existing entries submit `""` (keep the stored secret);
+ * - edited/new entries submit their new value;
+ * - removed existing entries submit `null`;
+ * - deleting every entry sends `null` for the whole field (clear all);
+ * - when nothing changed, returns `undefined` (omit the field so it is not modified).
+ */
+export function buildMcpSecretPatch(
+  original: McpSecretStatus[],
+  rows: McpSecretRow[],
+): Record<string, string | null> | null | undefined {
+  const originalNames = new Set(original.map((entry) => entry.name));
+  const currentByKey = new Map<string, McpSecretRow>();
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (!key) continue;
+    currentByKey.set(key, row);
+  }
+  const deletions: string[] = [];
+  const keptBlank: Array<[string, string]> = [];
+  const additions: Array<[string, string]> = [];
+  let changed = false;
+
+  for (const status of original) {
+    const row = currentByKey.get(status.name);
+    if (!row) {
+      deletions.push(status.name);
+      changed = true;
+      continue;
+    }
+    if (row.value !== "") {
+      additions.push([status.name, row.value]);
+      changed = true;
+    } else {
+      keptBlank.push([status.name, ""]);
+    }
+  }
+  for (const [key, row] of currentByKey) {
+    if (originalNames.has(key)) continue;
+    if (row.value !== "") {
+      additions.push([key, row.value]);
+      changed = true;
+    }
+  }
+
+  if (!changed) return undefined;
+  if (currentByKey.size === 0) return null;
+  const patch: Record<string, string | null> = {};
+  for (const name of deletions) patch[name] = null;
+  for (const [name, value] of keptBlank) patch[name] = value;
+  for (const [name, value] of additions) patch[name] = value;
+  return patch;
+}
+
+/** True when a backend 403 means the platform has no web access token configured for MCP admin. */
+export function isMcpAccessTokenRequiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403;
+}
+
+/**
+ * Human-readable MCP mutation error. Backend 403 reasons already explain the missing access
+ * token; if a shorter 403 body is returned, append the configuration guidance explicitly.
+ */
+export function formatMcpError(error: unknown): string {
+  const message = errorMessage(error);
+  if (isMcpAccessTokenRequiredError(error) && !/访问令牌|OXSY_WEB_TOKEN|web-token/i.test(message)) {
+    return `${message}（平台尚未配置访问令牌；请先按服务端部署说明配置访问令牌后重试）`;
+  }
+  return message;
+}
+
+export function normalizeMcpStoredConfig(raw: unknown, fallbackName: string): McpServerStoredConfig {
   const data = isRecord(raw) ? raw : {};
   const args = Array.isArray(data.args) ? data.args.filter((v): v is string => typeof v === "string") : [];
   const rawTransport = typeof data.transport === "string" ? data.transport.trim() : "";
@@ -259,9 +403,10 @@ function normalizeStoredConfig(raw: unknown, fallbackName: string): McpServerSto
     transport: rawTransport || (typeof data.command === "string" && data.command ? "stdio" : "streamable-http"),
     command: typeof data.command === "string" ? data.command : "",
     args,
-    env: stringRecord(data.env),
+    env: normalizeMcpSecretStatuses(data.env),
     url: typeof data.url === "string" ? data.url : "",
-    headers: stringRecord(data.headers),
+    headers: normalizeMcpSecretStatuses(data.headers),
+    cwd: typeof data.cwd === "string" ? data.cwd.trim() : "",
     disabled: Boolean(data.disabled),
   };
 }
@@ -288,7 +433,7 @@ export async function getMcpServerConfig(name: string, signal?: AbortSignal): Pr
   const data = await readJson(res);
   if (!isRecord(data)) throw new ApiError(res.status, "后端未返回服务器配置");
   return {
-    config: normalizeStoredConfig(data.config, name),
+    config: normalizeMcpStoredConfig(data.config, name),
     scope: typeof data.scope === "string" ? data.scope : "user",
     server: normalizeMcpServer(data.server, name),
   };

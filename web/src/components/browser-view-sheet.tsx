@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { ApiError } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
 import {
   type BrowserControlMode,
@@ -43,6 +44,8 @@ export interface BrowserViewSheetProps {
   onOpenChange: (open: boolean) => void;
   /** Active chat session id passed to takeover / input / view stream endpoints. */
   sessionId: string | null;
+  /** Owning project id of the active session (required alongside session_id by the backend). */
+  projectId?: string | null;
   /** Optional explicit browser_session handle. */
   browserSession?: string | null;
 }
@@ -190,7 +193,13 @@ function BrowserFrameViewport({
   );
 }
 
-function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession = null }: BrowserViewSheetProps) {
+function BrowserViewSheetInner({
+  open,
+  onOpenChange,
+  sessionId,
+  projectId = null,
+  browserSession = null,
+}: BrowserViewSheetProps) {
   const [mode, setMode] = React.useState<BrowserControlMode>("agent");
   const [watching, setWatching] = React.useState(true);
   const [connState, setConnState] = React.useState<StreamConnState>("connecting");
@@ -226,6 +235,16 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
   const urlDirtyRef = React.useRef(false);
   const displayUrlRef = React.useRef("");
   const navBusyRef = React.useRef<BrowserViewActionParams["action"] | null>(null);
+  const sessionIdRef = React.useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const browserSessionRef = React.useRef(browserSession);
+  browserSessionRef.current = browserSession;
+  const projectIdRef = React.useRef(projectId);
+  projectIdRef.current = projectId;
+  /** Response sequence for status refreshes (stale responses are dropped). */
+  const statusSeqRef = React.useRef(0);
+  /** Bumped on open/session change; async action responses captured for an older epoch are dropped. */
+  const viewEpochRef = React.useRef(0);
 
   // Latest screencast frame + rAF paint scheduler: frames arriving between paints overwrite the
   // ref (stale frames are dropped, never queued), so at most one <img> update runs per animation frame.
@@ -280,19 +299,37 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
 
   const refreshStatus = React.useCallback(
     async (signal?: AbortSignal) => {
+      const seq = ++statusSeqRef.current;
+      const targetSession = sessionId;
+      const targetBrowserSession = browserSession;
       try {
-        const next = await getBrowserStatus(signal, { session: sessionId, browser_session: browserSession });
-        if (signal?.aborted) return null;
+        const next = await getBrowserStatus(signal, { session: targetSession, browser_session: targetBrowserSession });
+        if (
+          signal?.aborted ||
+          seq !== statusSeqRef.current ||
+          sessionIdRef.current !== targetSession ||
+          browserSessionRef.current !== targetBrowserSession
+        ) {
+          return null;
+        }
         setStatus(next);
         setStatusFailed(false);
         const matched =
-          (sessionId ? next.instances.find((i) => i.session_id === sessionId) : undefined) ??
-          (browserSession ? next.instances.find((i) => i.browser_session === browserSession) : undefined) ??
+          (targetSession ? next.instances.find((i) => i.session_id === targetSession) : undefined) ??
+          (targetBrowserSession ? next.instances.find((i) => i.browser_session === targetBrowserSession) : undefined) ??
           next.instances[0];
         setLiveRunning(matched ? matched.running : next.running);
         return next;
       } catch (error) {
-        if (isAbortError(error) || signal?.aborted) return null;
+        if (
+          isAbortError(error) ||
+          signal?.aborted ||
+          seq !== statusSeqRef.current ||
+          sessionIdRef.current !== targetSession ||
+          browserSessionRef.current !== targetBrowserSession
+        ) {
+          return null;
+        }
         setStatusFailed(true);
         return null;
       }
@@ -302,17 +339,23 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
 
   // Reset per-session/per-open state and load browser status once.
   React.useEffect(() => {
+    viewEpochRef.current += 1;
+    statusSeqRef.current += 1;
     setPageInfo(null);
     setLiveRunning(null);
     setUrlInput("");
     setUrlFocused(false);
     urlInputFocusedRef.current = false;
     urlDirtyRef.current = false;
+    // Never keep showing the previous session's tab/stage status while the new fetch runs (or if
+    // it fails); `watching` is also re-armed for the newly selected session.
+    setStatus(null);
+    setStatusFailed(false);
+    setWatching(true);
+    setPendingAction(null);
     if (!open) {
       clearFrame();
-      setStatus(null);
       applyMode("agent");
-      setWatching(true);
       return;
     }
     clearFrame();
@@ -320,7 +363,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
     const controller = new AbortController();
     void refreshStatus(controller.signal);
     void postBrowserViewAction(
-      { session_id: sessionId, browser_session: browserSession, action: "state" },
+      { session_id: sessionId, project_id: projectId, browser_session: browserSession, action: "state" },
       controller.signal,
     )
       .then((info) => {
@@ -331,8 +374,12 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
       .catch(() => {
         // Optional initial state probe; SSE page messages and status remain authoritative.
       });
-    return () => controller.abort();
-  }, [open, sessionId, browserSession, applyMode, refreshStatus, clearFrame]);
+    return () => {
+      controller.abort();
+      statusSeqRef.current += 1;
+      viewEpochRef.current += 1;
+    };
+  }, [open, sessionId, projectId, browserSession, applyMode, refreshStatus, clearFrame]);
 
   // Screencast stream lifecycle (fetch SSE + manual reconnect with backoff).
   React.useEffect(() => {
@@ -405,18 +452,27 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
   }, []);
 
   const handleInputError = React.useCallback(
-    async (error: unknown) => {
+    async (error: unknown, requestedProjectId: string | null) => {
       if (error instanceof ApiError && error.status === 409) {
         // Mode changed on the backend — sync local control mode and stop forwarding.
+        const epoch = viewEpochRef.current;
         let nextMode: BrowserControlMode = "agent";
         try {
-          const s = await getBrowserStatus();
+          const s = await getBrowserStatus(undefined, {
+            session: sessionIdRef.current,
+            browser_session: browserSessionRef.current,
+          });
+          if (viewEpochRef.current !== epoch) return;
           setStatus(s);
-          const inst = sessionId ? s.instances.find((i) => i.session_id === sessionId) : s.instances[0];
+          const inst = sessionIdRef.current
+            ? s.instances.find((i) => i.session_id === sessionIdRef.current)
+            : s.instances[0];
           if (inst?.control_mode === "human") nextMode = "human";
         } catch {
+          if (viewEpochRef.current !== epoch) return;
           // Fall back to agent mode below.
         }
+        if (viewEpochRef.current !== epoch) return;
         applyMode(nextMode);
         toast.warning("控制模式已变更", {
           id: "browser-view-mode-409",
@@ -427,22 +483,34 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
       const now = Date.now();
       if (now - lastErrorToastRef.current > 4000) {
         lastErrorToastRef.current = now;
+        // 403 from a superseded project scope (user switched project): drop silently.
+        if (
+          isStaleScopeError(
+            error,
+            { projectId: requestedProjectId, sessionId: sessionIdRef.current },
+            { projectId: projectIdRef.current, sessionId: sessionIdRef.current },
+          )
+        ) {
+          return;
+        }
         toast.error("画面输入发送失败", { description: errorMessage(error) });
       }
     },
-    [sessionId, applyMode],
+    [applyMode],
   );
 
   const sendInput = React.useCallback(
     (event: BrowserInputEvent) => {
       if (modeRef.current !== "human") return;
+      const requestedProjectId = projectId;
       void postBrowserViewInput({
         session_id: sessionId,
+        project_id: projectId,
         browser_session: browserSession,
         event,
-      }).catch(handleInputError);
+      }).catch((error) => handleInputError(error, requestedProjectId));
     },
-    [sessionId, browserSession, handleInputError],
+    [sessionId, projectId, browserSession, handleInputError],
   );
 
   const showPasteNotice = React.useCallback((message: string) => {
@@ -476,16 +544,18 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
 
       // Send chunks sequentially so order is preserved over concurrent HTTP connections.
       const run = async () => {
+        const requestedProjectId = projectId;
         for (const chunk of chunks) {
           if (modeRef.current !== "human") return;
           try {
             await postBrowserViewInput({
               session_id: sessionId,
+              project_id: projectId,
               browser_session: browserSession,
               event: { kind: "text", text: chunk },
             });
           } catch (error) {
-            await handleInputError(error);
+            await handleInputError(error, requestedProjectId);
             return;
           }
         }
@@ -499,7 +569,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
         duration: 1500,
       });
     },
-    [sessionId, browserSession, handleInputError, showPasteNotice],
+    [sessionId, projectId, browserSession, handleInputError, showPasteNotice],
   );
 
   const coordsFromClient = React.useCallback((clientX: number, clientY: number): { x: number; y: number } | null => {
@@ -556,12 +626,16 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
     async (nextMode: BrowserControlMode) => {
       if (pendingAction) return;
       setPendingAction(nextMode);
+      const epoch = viewEpochRef.current;
+      const requestedProjectId = projectId;
       try {
         const res = await postBrowserTakeover({
           session_id: sessionId,
+          project_id: projectId,
           browser_session: browserSession,
           mode: nextMode,
         });
+        if (viewEpochRef.current !== epoch) return;
         applyMode(res.control_mode === "human" ? "human" : res.control_mode === "agent" ? "agent" : nextMode);
         if (nextMode === "human") {
           setLiveRunning(true);
@@ -574,12 +648,22 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
         }
         void refreshStatus();
       } catch (error) {
+        if (viewEpochRef.current !== epoch) return;
+        if (
+          isStaleScopeError(
+            error,
+            { projectId: requestedProjectId, sessionId },
+            { projectId: projectIdRef.current, sessionId: sessionIdRef.current },
+          )
+        ) {
+          return;
+        }
         toast.error(nextMode === "human" ? "接管失败" : "交还控制失败", { description: errorMessage(error) });
       } finally {
         setPendingAction(null);
       }
     },
-    [pendingAction, sessionId, browserSession, applyMode, watching, refreshStatus],
+    [pendingAction, sessionId, projectId, browserSession, applyMode, watching, refreshStatus],
   );
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -713,6 +797,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
       if (action !== "state" && pendingAction !== null) return null;
       navBusyRef.current = action;
       setNavBusy(action);
+      const epoch = viewEpochRef.current;
 
       const errorTitle = action === "navigate" ? "打开网址失败" : "浏览器操作失败";
       try {
@@ -720,26 +805,32 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
           try {
             const res = await postBrowserTakeover({
               session_id: sessionId,
+              project_id: projectId,
               browser_session: browserSession,
               mode: "human",
             });
+            if (viewEpochRef.current !== epoch) return null;
             if (res.ok === false) throw new Error("接管浏览器未成功");
             applyMode(res.control_mode === "agent" ? "agent" : "human");
             if (res.control_mode !== "agent") setLiveRunning(true);
             if (!watching) setWatching(true);
             else setStreamEpoch((n) => n + 1);
           } catch (error) {
-            toast.error("接管浏览器失败", { description: errorMessage(error) });
+            if (viewEpochRef.current === epoch) {
+              toast.error("接管浏览器失败", { description: errorMessage(error) });
+            }
             return null;
           }
         }
 
         const result = await postBrowserViewAction({
           session_id: sessionId,
+          project_id: projectId,
           browser_session: browserSession,
           action,
           ...extra,
         });
+        if (viewEpochRef.current !== epoch) return null;
 
         if (!result.ok) {
           toast.error(errorTitle, { description: result.warning || "操作未完成，请稍后重试" });
@@ -753,6 +844,16 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
         }
         return result;
       } catch (error) {
+        if (viewEpochRef.current !== epoch) return null;
+        if (
+          isStaleScopeError(
+            error,
+            { projectId, sessionId },
+            { projectId: projectIdRef.current, sessionId: sessionIdRef.current },
+          )
+        ) {
+          return null;
+        }
         if (error instanceof ApiError && error.status === 409) {
           void refreshStatus();
         }
@@ -761,10 +862,10 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
       } finally {
         navBusyRef.current = null;
         setNavBusy(null);
-        void refreshStatus();
+        if (viewEpochRef.current === epoch) void refreshStatus();
       }
     },
-    [sessionId, browserSession, pendingAction, applyMode, watching, refreshStatus],
+    [sessionId, projectId, browserSession, pendingAction, applyMode, watching, refreshStatus],
   );
 
   const handleNavigateSubmit = React.useCallback(async () => {

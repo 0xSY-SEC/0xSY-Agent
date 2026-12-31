@@ -4,6 +4,7 @@ import { ClipboardList, Loader2, RefreshCw, Search, X } from "lucide-react";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   BLACKBOARD_KIND_LABELS,
   BLACKBOARD_KINDS,
@@ -48,7 +49,14 @@ function matchesQuery(entry: BlackboardEntry, query: string): boolean {
  * Read-only viewer for the session's shared blackboard. Agents (main + every subagent) post
  * findings to the same board; the panel polls GET /api/sessions/{id}/blackboard while visible.
  */
-export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
+export function BlackboardPanel({
+  sessionId,
+  projectId = null,
+}: {
+  sessionId: string | null;
+  /** Owning project of the session (optional backend ownership check). */
+  projectId?: string | null;
+}) {
   const [board, setBoard] = React.useState<BlackboardSnapshot>(EMPTY_BLACKBOARD);
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -58,20 +66,32 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
+  const projectIdRef = React.useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
 
-  const load = React.useCallback(async (session: string, manual = false) => {
+  const load = React.useCallback(async (session: string, requestedProjectId: string | null, manual = false) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++reqSeqRef.current;
     if (manual) setRefreshing(true);
     try {
-      const next = await fetchSessionBlackboard(session, controller.signal);
+      const next = await fetchSessionBlackboard(session, controller.signal, requestedProjectId);
       if (controller.signal.aborted || seq !== reqSeqRef.current) return;
       setBoard(next);
       setError(null);
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err) || seq !== reqSeqRef.current) return;
+      // 403 after a project/session scope switch belongs to the superseded request: drop silently.
+      if (
+        isStaleScopeError(
+          err,
+          { projectId: requestedProjectId, sessionId: session },
+          { projectId: projectIdRef.current, sessionId: session },
+        )
+      ) {
+        return;
+      }
       setError(errorMessage(err));
     } finally {
       if (seq === reqSeqRef.current) {
@@ -95,15 +115,15 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
       return;
     }
     setLoading(true);
-    void load(sessionId);
+    void load(sessionId, projectId);
     const timer = window.setInterval(() => {
-      void load(sessionId);
+      void load(sessionId, projectId);
     }, POLL_INTERVAL_MS);
     return () => {
       window.clearInterval(timer);
       abortRef.current?.abort();
     };
-  }, [sessionId, load]);
+  }, [sessionId, projectId, load]);
 
   const entries = board.entries;
 
@@ -149,7 +169,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
             aria-label="刷新黑板"
             disabled={!sessionId || refreshing}
             onClick={() => {
-              if (sessionId) void load(sessionId, true);
+              if (sessionId) void load(sessionId, projectId, true);
             }}
           >
             <RefreshCw className={cn("size-icon", refreshing && "animate-spin")} />
@@ -222,7 +242,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
               size="xs"
               variant="outline"
               data-testid="blackboard-retry-btn"
-              onClick={() => sessionId && void load(sessionId, true)}
+              onClick={() => sessionId && void load(sessionId, projectId, true)}
             >
               <RefreshCw className="size-icon" />
               重试

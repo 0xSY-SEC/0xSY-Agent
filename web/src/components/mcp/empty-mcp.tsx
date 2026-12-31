@@ -39,7 +39,7 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
     setCopied(true);
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    toast.success("已复制示例配置", { description: "粘贴到 settings.json 的 mcp_servers 中即可" });
+    toast.success("已复制示例配置", { description: "请在页面中点击「新增 MCP 服务器」完成配置" });
   };
 
   return (
@@ -87,11 +87,7 @@ export function McpEmptyState({
           </EmptyMedia>
           <EmptyTitle>尚未配置 MCP 服务器</EmptyTitle>
           <EmptyDescription>
-            点击「新增 MCP 服务器」即可添加 stdio 或 Streamable HTTP 服务，保存后立即连接并写入{" "}
-            <code className="font-mono">settings.json</code>（无需重启）。也可手动编辑{" "}
-            <code className="font-mono">~/.0xsy/settings.json</code> 或项目{" "}
-            <code className="font-mono">.0xsy/settings.json</code> 的 <code className="font-mono">mcp_servers</code>{" "}
-            后重启服务加载。
+            点击「新增 MCP 服务器」即可添加 stdio 或 Streamable HTTP 服务，保存后立即连接（无需重启）。
           </EmptyDescription>
         </EmptyHeader>
 
@@ -112,9 +108,7 @@ export function McpEmptyState({
           </div>
 
           <p className="text-center text-xs text-muted-foreground">
-            HTTP Token 建议用{" "}
-            <code className="rounded-xs bg-muted px-1 py-1 font-mono text-[11px]">{`\${ENV_NAME}`}</code>{" "}
-            环境变量引用，避免把真实密钥明文写入配置文件。
+            HTTP Token 请直接在页面中填写；已保存的值不会在页面回显。
           </p>
 
           <div className="flex flex-wrap justify-center gap-2 pt-1">

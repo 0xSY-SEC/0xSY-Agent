@@ -744,6 +744,7 @@ async fn call_memory_model(
     let system = SystemPrompt::from_text(system_text.to_string());
     let messages = vec![MessageParam::user(prompt)];
     let mut collected = String::new();
+    let started = std::time::Instant::now();
     let call = async {
         let mut on_text = |delta: &str| {
             collected.push_str(delta);
@@ -765,16 +766,70 @@ async fn call_memory_model(
     };
     let response: Result<Result<crate::providers::LlmTurnResponse, LlmError>, _> =
         tokio::time::timeout(MODEL_TIMEOUT, call).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let log_context = match usage {
+        Some(meta) => crate::logs::LogContext {
+            project_id: meta.project_id.clone(),
+            session_id: meta.session_id.clone(),
+            task_id: meta.task_id.clone(),
+        },
+        None => crate::logs::LogContext::default(),
+    };
+    let requested_model = usage
+        .map(|meta| meta.requested_model.clone())
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
     match response {
         Ok(Ok(response)) => {
+            let model = if response.effective_model.trim().is_empty() {
+                requested_model.as_str()
+            } else {
+                response.effective_model.as_str()
+            };
+            let turn_usage = &response.message.usage;
+            crate::logs::log_llm_request(
+                &log_context,
+                model,
+                turn_usage.input_tokens,
+                turn_usage.output_tokens,
+                turn_usage.cache_read_input_tokens.unwrap_or(0),
+                turn_usage.cache_creation_input_tokens.unwrap_or(0),
+                duration_ms,
+                None,
+            );
             if collected.trim().is_empty() {
                 Ok(response.message.text())
             } else {
                 Ok(collected)
             }
         }
-        Ok(Err(err)) => Err(err.message),
-        Err(_) => Err("memory automation model request timed out".to_string()),
+        Ok(Err(err)) => {
+            crate::logs::log_llm_request(
+                &log_context,
+                &requested_model,
+                0,
+                0,
+                0,
+                0,
+                duration_ms,
+                Some(&err.message),
+            );
+            Err(err.message)
+        }
+        Err(_) => {
+            let error = "memory automation model request timed out";
+            crate::logs::log_llm_request(
+                &log_context,
+                &requested_model,
+                0,
+                0,
+                0,
+                0,
+                duration_ms,
+                Some(error),
+            );
+            Err(error.to_string())
+        }
     }
 }
 

@@ -9,6 +9,7 @@
 
 use crate::permissions::normalize_permission_subject_path;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::file_read::{is_tilde_path, resolve_confined_path};
 use crate::tools::util::{display_path, input_schema_for, resolve_path};
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -89,7 +90,11 @@ impl Tool for WriteTool {
     ) -> Option<crate::tools::risk::RiskHit> {
         let raw = input.get("file_path").and_then(serde_json::Value::as_str)?.trim();
         let path = resolve_path(&ctx.cwd, raw);
-        let meta = std::fs::metadata(&path).ok()?;
+        if is_tilde_path(raw) {
+            return None;
+        }
+        let real_path = resolve_confined_path(&ctx.cwd, &path).ok()?;
+        let meta = std::fs::metadata(&real_path).ok()?;
         if meta.is_dir() {
             return None;
         }
@@ -110,8 +115,24 @@ impl Tool for WriteTool {
         }
         let path = resolve_path(&ctx.cwd, raw_path);
         let shown_path = display_path(&path, &ctx.cwd);
+        let real_path = match if is_tilde_path(raw_path) {
+            Err(format!(
+                "path is outside the project directory (路径超出了项目目录): `{raw_path}` refers to the home directory"
+            ))
+        } else {
+            resolve_confined_path(&ctx.cwd, &path)
+        } {
+            Ok(real) => real,
+            Err(msg) => {
+                return Ok(write_error(
+                    &shown_path,
+                    "outside project directory",
+                    format!("write: access denied for `{raw_path}`: {msg}"),
+                ));
+            }
+        };
 
-        let existed = match std::fs::metadata(&path) {
+        let existed = match std::fs::metadata(&real_path) {
             Ok(meta) if meta.is_dir() => {
                 return Ok(write_error(
                     &shown_path,
@@ -130,7 +151,7 @@ impl Tool for WriteTool {
             }
         };
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = real_path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     return Ok(write_error(
@@ -144,7 +165,7 @@ impl Tool for WriteTool {
 
         let bytes = parsed.content.len();
         let lines = parsed.content.lines().count();
-        if let Err(e) = std::fs::write(&path, parsed.content.as_bytes()) {
+        if let Err(e) = std::fs::write(&real_path, parsed.content.as_bytes()) {
             return Ok(write_error(
                 &shown_path,
                 "write failed",
@@ -238,6 +259,103 @@ mod tests {
         assert!(!tool.is_read_only(&input));
         assert!(!tool.is_concurrency_safe(&input));
         assert_eq!(tool.name(), "write");
+    }
+
+    fn relative_sibling_path(project: &TempDir, target: &std::path::Path) -> String {
+        let base = project.path().parent().expect("temp dir has a parent");
+        let rel = target.strip_prefix(base).expect("target under same temp root");
+        format!("../{}", rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[tokio::test]
+    async fn rejects_writes_outside_project_directory_and_allows_in_project_symlinks() {
+        let dir = TempDir::new("write-confine");
+        let outside = TempDir::new("write-outside");
+        let ctx = dir.ctx();
+        let tool = WriteTool::new();
+        let outside_target = outside.path().join("evil.txt");
+
+        // Absolute path outside.
+        let result = tool
+            .call(json!({"file_path": outside_target.to_string_lossy(), "content": "pwn"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert!(result.content.contains("路径超出了项目目录"), "{}", result.content);
+        assert!(!outside_target.exists(), "outside file must not be created");
+
+        // Relative `..` escaping.
+        let rel = relative_sibling_path(&dir, &outside_target);
+        let result = tool
+            .call(json!({"file_path": rel, "content": "pwn"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        assert!(!outside_target.exists(), "outside file must not be created");
+
+        // `..` staying inside and `.0xsy` are allowed.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let result = tool
+            .call(json!({"file_path": "sub/../inside.txt", "content": "ok"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("inside.txt")).unwrap(), "ok");
+
+        let result = tool
+            .call(json!({"file_path": ".0xsy/state.json", "content": "{}"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join(".0xsy/state.json")).unwrap(), "{}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink file inside pointing outside (existing and dangling).
+            std::fs::write(outside.path().join("existing.txt"), "old").unwrap();
+            symlink(outside.path().join("existing.txt"), dir.path().join("link-out-existing")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-out-existing", "content": "pwn"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert_eq!(std::fs::read_to_string(outside.path().join("existing.txt")).unwrap(), "old");
+
+            symlink(&outside_target, dir.path().join("link-out-dangling")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-out-dangling", "content": "pwn"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert!(!outside_target.exists(), "dangling outside symlink must not be followed");
+
+            // Symlink directory inside pointing outside.
+            symlink(outside.path(), dir.path().join("link-dir")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-dir/new.txt", "content": "pwn"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "content: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+            assert!(!outside.path().join("new.txt").exists());
+
+            // Symlink inside pointing to an inside target is allowed.
+            symlink(dir.path().join("linked-target.txt"), dir.path().join("link-in")).unwrap();
+            let result = tool
+                .call(json!({"file_path": "link-in", "content": "inside-target"}), &ctx)
+                .await
+                .unwrap();
+            assert!(!result.is_error, "content: {}", result.content);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("linked-target.txt")).unwrap(),
+                "inside-target"
+            );
+        }
     }
 
     #[test]

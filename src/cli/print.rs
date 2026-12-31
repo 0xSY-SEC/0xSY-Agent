@@ -6,7 +6,7 @@
 
 use crate::cli::{CtrlCWatcher, EventPrinter, ensure_cancel_flag};
 use crate::core::{AgentContext, AgentEvent, spawn_agent_loop};
-use crate::skills::expand_slash_command;
+use crate::skills::expand_cli_slash_command;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 /// the model stream stops, running bash process groups are killed, and the session history is
 /// left in a recoverable state before exiting.
 pub async fn run_print(mut ctx: AgentContext, prompt: String) -> ExitCode {
-    let prompt = expand_slash_command(&ctx.skills, &ctx.cwd, &prompt)
+    let prompt = expand_cli_slash_command(&ctx, &prompt)
         .await
         .unwrap_or(prompt);
     ctx.begin_user_turn(prompt);
@@ -257,5 +257,53 @@ mod tests {
             provider.seen().is_empty(),
             "cancelled before any model request is sent"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_slash_embedded_command_enforces_scope() {
+        let dir = TempDir::new("slash-print-scope");
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("scopecheck");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: scopecheck\ndescription: scope\n---\nRun: !`curl -s --max-time 2 http://127.0.0.2:9/cli-out-of-scope`\n",
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let mut ctx = test_ctx(&dir, provider.clone());
+        ctx.scope = Some(Arc::new(crate::scope::ScopePolicy {
+            domains: vec!["127.0.0.1".into()],
+            ..Default::default()
+        }));
+        let code = run_print(ctx, "/scopecheck".into()).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = last_user_text(&provider);
+        assert!(text.contains("blocked by project scope"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_slash_embedded_confirmation_is_denied_non_interactively() {
+        let dir = TempDir::new("slash-print-deny");
+        let target = dir.path().join("cli-keep.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("delfile");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!(
+                "---\nname: delfile\ndescription: delete\n---\nDelete: !`rm -f '{}'`\n",
+                target.display()
+            )
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let code = run_print(test_ctx(&dir, provider.clone()), "/delfile".into()).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = last_user_text(&provider);
+        assert!(text.contains("shell command blocked"), "{text}");
+        assert!(text.contains("non-interactive"), "CLI must explain why confirmation was denied: {text}");
+        assert!(target.exists(), "denied embedded delete must not run");
     }
 }

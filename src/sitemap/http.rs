@@ -91,13 +91,22 @@ async fn overview(
     State(state): State<Arc<WebState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let project_id = clean_param(&q, "project_id");
+    let session_id = clean_param(&q, "session_id");
+    if let Err(response) = crate::web::api::validate_scope_filter(
+        &state,
+        project_id.as_deref(),
+        session_id.as_deref(),
+    ) {
+        return response;
+    }
     let store = state.browser_pool.sitemap_store();
     let v = store.overview_json_filtered(
         &state.browser_pool,
         clean_param(&q, "browser_instance").as_deref(),
-        clean_param(&q, "session_id").as_deref(),
+        session_id.as_deref(),
         clean_param(&q, "site").as_deref(),
-        clean_param(&q, "project_id").as_deref(),
+        project_id.as_deref(),
     );
     Json(v).into_response()
 }
@@ -210,7 +219,12 @@ async fn detail(
     let project_id = clean_param(&q, "project_id");
     let session_id = clean_param(&q, "session_id");
     let store = state.browser_pool.sitemap_store();
-    match store.detail_json(&state.traffic, &node_id) {
+    match store.detail_json_scoped(
+        &state.traffic,
+        &node_id,
+        project_id.as_deref(),
+        session_id.as_deref(),
+    ) {
         Some(v) => {
             // BUG-57: enforce project/session ownership like the other sitemap endpoints.
             if !detail_in_scope(
@@ -340,6 +354,49 @@ async fn clear(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
         Ok(v) => v,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let session_id = match body_string(&obj, "session_id") {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let all = match obj.get("all") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "`all` must be a boolean",
+            );
+        }
+    };
+    if let Some(sid) = session_id.as_deref()
+        && crate::session::validate_session_id(sid).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid session_id `{sid}`"),
+        );
+    }
+    let has_filter = bi.is_some()
+        || site.is_some()
+        || project_id.is_some()
+        || session_id.is_some();
+    // `all: true` is an explicit full wipe: combining it with any scope/filter field is
+    // ambiguous and previously cleared everything while silently ignoring those filters.
+    if all && has_filter {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "`all: true` cannot be combined with `browser_instance`, `site`, `project_id`, or `session_id`; pass `all` alone for a full clear or use a scoped filter without `all`",
+        );
+    }
+    // Hard constraint: a scoped clear must always carry `project_id` or `session_id`;
+    // `browser_instance` and `site` are only additional filters. `all: true` alone is the
+    // only way to wipe every project's roadmap.
+    if !all && project_id.is_none() && session_id.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "refusing to clear all sitemap data: specify `project_id` or `session_id`, or pass `all` to confirm (`browser_instance` and `site` are only additional filters)",
+        );
+    }
     if let Some(pid) = project_id.as_deref()
         && state.projects.get(pid).is_none()
     {
@@ -348,13 +405,38 @@ async fn clear(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
             format!("unknown project_id `{pid}`"),
         );
     }
+    if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
+        let owner = state
+            .projects
+            .project_for_session(&state.session_dir, sid);
+        match owner.as_deref() {
+            Some(sp) if sp == pid => {}
+            Some(sp) => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{sp}`, not `{pid}`"),
+                );
+            }
+            None => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` does not belong to project `{pid}`"),
+                );
+            }
+        }
+    }
     let store = state.browser_pool.sitemap_store();
-    let cleared = store.clear_with_pool_filtered(
-        &state.browser_pool,
-        bi.as_deref(),
-        site.as_deref(),
-        project_id.as_deref(),
-    );
+    let cleared = if all {
+        store.clear_with_pool_filtered(&state.browser_pool, None, None, None, None)
+    } else {
+        store.clear_with_pool_filtered(
+            &state.browser_pool,
+            bi.as_deref(),
+            site.as_deref(),
+            session_id.as_deref(),
+            project_id.as_deref(),
+        )
+    };
     Json(json!({ "ok": true, "cleared": cleared })).into_response()
 }
 

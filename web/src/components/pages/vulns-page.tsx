@@ -42,6 +42,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { formatDateTime, formatRelativeTime } from "@/lib/format";
 import { methodBadgeClass } from "@/lib/traffic";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -231,6 +232,8 @@ export function VulnsPage() {
   const [verdictSaving, setVerdictSaving] = React.useState<VulnVerdict | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
+  /** Scope (filters excluding pagination offset) of the currently displayed list. */
+  const listScopeKeyRef = React.useRef<string | null>(null);
 
   const selectedIdRef = React.useRef<number | null>(null);
   selectedIdRef.current = selectedId;
@@ -355,6 +358,10 @@ export function VulnsPage() {
     const seq = ++fetchSeqRef.current;
     if (manual) setRefreshing(true);
     else setListLoading(true);
+    const requestedScope = {
+      projectId: vulnProjectParam(f.project, f.activeProjectId),
+      sessionId: f.session !== "all" ? f.session : null,
+    };
     try {
       const data = await fetchVulns({
         verdict: f.verdict !== "all" ? f.verdict : undefined,
@@ -397,6 +404,16 @@ export function VulnsPage() {
       }
     } catch (error) {
       if (seq !== fetchSeqRef.current || controller.signal.aborted || isAbortError(error)) return;
+      // A 403 for a superseded project/session scope (user switched project): drop silently.
+      const current = filtersRef.current;
+      if (
+        isStaleScopeError(error, requestedScope, {
+          projectId: vulnProjectParam(current.project, current.activeProjectId),
+          sessionId: current.session !== "all" ? current.session : null,
+        })
+      ) {
+        return;
+      }
       setLoadError(errorMessage(error));
       if (manual) toast.error("刷新漏洞库失败", { description: errorMessage(error) });
     } finally {
@@ -434,6 +451,31 @@ export function VulnsPage() {
   // Fetch snapshot whenever a server-side filter or the page offset changes.
   React.useEffect(() => {
     if (!urlInitialized) return;
+    const scopeKey = [
+      verdictFilter,
+      categoryFilter,
+      sessionFilter,
+      projectFilter,
+      activeProjectId ?? "",
+      debouncedQuery,
+    ].join("\u0000");
+    if (listScopeKeyRef.current !== null && listScopeKeyRef.current !== scopeKey) {
+      // Scope changed: drop the previous scope's rows/counts/selection immediately so they are
+      // never shown under the new project/filter while the new request is in flight (or fails).
+      itemsRef.current = [];
+      totalRef.current = 0;
+      deletedIdsRef.current.clear();
+      setItems([]);
+      setTotal(0);
+      setCounts(emptyVulnCounts());
+      setCategories({});
+      setSelectedId(null);
+      setSelectedSnapshot(null);
+      setDetailOpen(false);
+      setDeleteDialogOpen(false);
+      setLoadError(null);
+    }
+    listScopeKeyRef.current = scopeKey;
     void loadList({
       verdict: verdictFilter,
       category: categoryFilter,
@@ -488,6 +530,7 @@ export function VulnsPage() {
         setSelectedId(null);
         setSelectedSnapshot(null);
         setDetailOpen(false);
+        setDeleteDialogOpen(false);
         changePage(0);
         scheduleReload();
         return;
@@ -504,6 +547,7 @@ export function VulnsPage() {
           setSelectedId(null);
           setSelectedSnapshot(null);
           setDetailOpen(false);
+          setDeleteDialogOpen(false);
         }
         scheduleReload();
         return;
@@ -545,9 +589,12 @@ export function VulnsPage() {
       }
     };
 
-    // Server-side ownership filter for the live stream: same project scope as the list request
-    // so records of other projects (urls, params, PoCs, notes) are never pushed to this page.
-    const streamScope: VulnScopeParams = vulnProjectListQuery(projectFilter, activeProjectId);
+    // Server-side ownership filter for the live stream: same project + session scope as the
+    // list request so records of other projects/sessions are never pushed to this page.
+    const streamScope: VulnScopeParams = {};
+    const streamProject = vulnProjectParam(projectFilter, activeProjectId);
+    if (streamProject) streamScope.project_id = streamProject;
+    if (sessionFilter !== "all") streamScope.session_id = sessionFilter;
     const disposeStream = openVulnStream(
       {
         onOpen: () => {
@@ -573,7 +620,7 @@ export function VulnsPage() {
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
       disposeStream();
     };
-  }, [applyItems, applyTotal, changePage, matchesCurrentFilters, projectFilter, activeProjectId]);
+  }, [applyItems, applyTotal, changePage, matchesCurrentFilters, projectFilter, activeProjectId, sessionFilter]);
 
   React.useEffect(() => {
     return () => {

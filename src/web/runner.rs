@@ -23,10 +23,13 @@ use crate::permissions::{
     ApprovalBroker, ApprovalDecision, PermissionDecision, PermissionPrompter, PermissionRequest,
 };
 use crate::prompts::SystemPrompt;
-use crate::providers::{LlmProvider, LlmTurnRequest};
+use crate::providers::{
+    LlmError, LlmProvider, LlmRetryConfig, LlmTurnRequest, LlmTurnResponse, TextCallback,
+    ThinkingCallback,
+};
 use crate::session::{self, SessionError};
 use crate::session_meta;
-use crate::skills::expand_slash_command_with_traffic;
+use crate::skills::expand_slash_command_guarded;
 use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{
     ContentBlockParam, ImageBlockParamSource, MessageContentParam, MessageParam,
@@ -40,6 +43,160 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Hot-reloadable model settings re-read before every model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HotModelSettings {
+    max_tokens: i64,
+    retry: LlmRetryConfig,
+}
+
+impl HotModelSettings {
+    fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            max_tokens: cfg.max_tokens,
+            retry: LlmRetryConfig::from_config(cfg),
+        }
+    }
+}
+
+type HotProviderRebuilder = Arc<
+    dyn Fn(&crate::config::Config, &str) -> Result<Arc<dyn LlmProvider>, LlmError> + Send + Sync,
+>;
+
+fn default_hot_provider_rebuilder() -> HotProviderRebuilder {
+    Arc::new(|cfg, model| {
+        let mut scoped = cfg.clone();
+        scoped.model = model.to_string();
+        crate::providers::routed_provider_for_model(&scoped, model)
+    })
+}
+
+/// Provider wrapper that reads the live runtime config at the start of every model request and
+/// rebuilds the underlying config-backed client when `max_tokens`, retry knobs or
+/// `llm_fallback_models` changed. In-flight requests keep the snapshot they started with; the next
+/// request uses the new settings. Scripted/test providers are never wrapped.
+struct HotReloadProvider {
+    config: Arc<std::sync::RwLock<crate::config::Config>>,
+    model: String,
+    rebuild: HotProviderRebuilder,
+    cached: std::sync::RwLock<(HotModelSettings, Arc<dyn LlmProvider>)>,
+}
+
+impl HotReloadProvider {
+    fn provider_for_request(&self) -> Arc<dyn LlmProvider> {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let desired = HotModelSettings::from_config(&cfg);
+        {
+            let guard = self.cached.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.0 == desired {
+                return Arc::clone(&guard.1);
+            }
+        }
+        let rebuilt = match (self.rebuild)(&cfg, &self.model) {
+            Ok(provider) => provider,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    model = %self.model,
+                    "failed to rebuild provider for hot-reloaded model settings; keeping the current provider"
+                );
+                return self
+                    .cached
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .1
+                    .clone();
+            }
+        };
+        let mut guard = self.cached.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 == desired {
+            return Arc::clone(&guard.1);
+        }
+        *guard = (desired, Arc::clone(&rebuilt));
+        rebuilt
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for HotReloadProvider {
+    async fn stream_turn<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let provider = self.provider_for_request();
+        // SAFETY: `provider` (the Arc owning the referent) stays alive for the whole await;
+        // extending the borrow to the trait's tied lifetime `'a` is sound because the reference
+        // never escapes this call.
+        let provider_ref: &'a dyn LlmProvider = unsafe { std::mem::transmute(provider.as_ref()) };
+        provider_ref.stream_turn(req, on_text, on_thinking).await
+    }
+
+    async fn stream_turn_cancellable<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let provider = self.provider_for_request();
+        // SAFETY: see `stream_turn` above.
+        let provider_ref: &'a dyn LlmProvider = unsafe { std::mem::transmute(provider.as_ref()) };
+        provider_ref
+            .stream_turn_cancellable(req, on_text, on_thinking, cancel)
+            .await
+    }
+}
+
+/// Wrap a config-backed provider with [`HotReloadProvider`] using `baseline` as the config
+/// snapshot the provider was built from. Test/scripted providers and states with an injected
+/// provider factory are returned unchanged.
+fn wrap_hot_reload_provider(
+    state: &WebState,
+    model: &str,
+    baseline: &crate::config::Config,
+    provider: Arc<dyn LlmProvider>,
+) -> Arc<dyn LlmProvider> {
+    if state.llm_factory.is_some() || !provider.supports_hot_settings() {
+        return provider;
+    }
+    Arc::new(HotReloadProvider {
+        config: state.config_handle(),
+        model: model.to_string(),
+        rebuild: default_hot_provider_rebuilder(),
+        cached: std::sync::RwLock::new((HotModelSettings::from_config(baseline), provider)),
+    })
+}
+
+/// Production factory for a config snapshot: every provider it builds is wrapped so each
+/// request picks up hot-reloaded model settings. An injected `state.llm_factory` (tests) is
+/// returned unchanged.
+fn hot_llm_factory(state: &WebState, cfg: &crate::config::Config) -> crate::providers::LlmFactory {
+    if let Some(factory) = &state.llm_factory {
+        return Arc::clone(factory);
+    }
+    let base_cfg = cfg.clone();
+    let raw = crate::providers::build_llm_factory_for_config(cfg);
+    let config = state.config_handle();
+    Arc::new(move |model: &str| {
+        let provider = raw(model)?;
+        if !provider.supports_hot_settings() {
+            return Ok(provider);
+        }
+        Ok(Arc::new(HotReloadProvider {
+            config: Arc::clone(&config),
+            model: model.to_string(),
+            rebuild: default_hot_provider_rebuilder(),
+            cached: std::sync::RwLock::new((HotModelSettings::from_config(&base_cfg), provider)),
+        }))
+    })
+}
+
 /// Pick the main provider for a context built from `cfg`: reuse the shared startup provider
 /// unless a hot-reloaded `model` now differs, in which case rebuild it through the injected
 /// factory (tests) or the config-driven router (production). A provider-build failure is
@@ -52,16 +209,24 @@ fn main_llm_for_config(
     if cfg.model == state.startup_config.model
         && cfg.provider == state.startup_config.provider
     {
-        return Ok(Arc::clone(&state.llm));
+        let provider = Arc::clone(&state.llm);
+        return Ok(wrap_hot_reload_provider(
+            state,
+            &cfg.model,
+            &state.startup_config,
+            provider,
+        ));
     }
-    if let Some(factory) = &state.llm_factory {
-        return factory(&cfg.model).map_err(|err| {
+    let provider = if let Some(factory) = &state.llm_factory {
+        factory(&cfg.model).map_err(|err| {
             format!("failed to build provider for model `{}`: {err}", cfg.model)
-        });
-    }
-    crate::providers::routed_provider_for_model(cfg, &cfg.model).map_err(|err| {
-        format!("failed to build provider for model `{}`: {err}", cfg.model)
-    })
+        })?
+    } else {
+        crate::providers::routed_provider_for_model(cfg, &cfg.model).map_err(|err| {
+            format!("failed to build provider for model `{}`: {err}", cfg.model)
+        })?
+    };
+    Ok(wrap_hot_reload_provider(state, &cfg.model, cfg, provider))
 }
 
 /// Pick the provider and effective model name for the auxiliary auto-title request.
@@ -123,6 +288,10 @@ pub(crate) struct WebApprovalPrompter {
     session_id: String,
     events: Arc<super::SessionEvents>,
     cancel_flag: Arc<AtomicBool>,
+    /// Owning project id (attached to approval log records; `None` when unknown).
+    project_id: Option<String>,
+    /// Background task id of the run (attached to approval log records; `None` for the main agent).
+    task_id: Option<String>,
 }
 
 impl WebApprovalPrompter {
@@ -132,7 +301,46 @@ impl WebApprovalPrompter {
         events: Arc<super::SessionEvents>,
         cancel_flag: Arc<AtomicBool>,
     ) -> Self {
-        Self { broker, session_id, events, cancel_flag }
+        Self {
+            broker,
+            session_id,
+            events,
+            cancel_flag,
+            project_id: None,
+            task_id: None,
+        }
+    }
+
+    pub(crate) fn with_log_context(mut self, project_id: Option<String>, task_id: Option<String>) -> Self {
+        self.project_id = project_id;
+        self.task_id = task_id;
+        self
+    }
+
+    fn log_decision(&self, request: &PermissionRequest, decision: &str, reused: bool) {
+        let approved = matches!(decision, "allow" | "allow_session");
+        let actor = if matches!(decision, "allow" | "allow_session" | "deny") {
+            "user"
+        } else {
+            "system"
+        };
+        let context = crate::logs::LogContext {
+            project_id: self.project_id.clone(),
+            session_id: Some(self.session_id.clone()),
+            task_id: self.task_id.clone(),
+        };
+        crate::logs::log_approval(
+            &context,
+            actor,
+            "web",
+            &request.tool_name,
+            &request.summary,
+            &request.reason,
+            decision,
+            approved,
+            request.risk_request_id.as_deref(),
+            reused,
+        );
     }
 
     fn publish_resolved(&self, request_id: &str, tool_name: &str, decision: &str) {
@@ -148,9 +356,11 @@ impl WebApprovalPrompter {
     async fn request_decision(&self, request: PermissionRequest) -> PermissionDecision {
         let tool_name = request.tool_name.clone();
         if self.broker.session_allowed(&self.session_id, &request.session_key) {
+            self.log_decision(&request, "allow_session", true);
             return PermissionDecision::Allow;
         }
         if self.cancel_flag.load(Ordering::SeqCst) {
+            self.log_decision(&request, "cancelled", false);
             return deny_cancelled(&tool_name);
         }
         let mut handle = self.broker.register(&self.session_id, request.clone());
@@ -197,6 +407,7 @@ impl WebApprovalPrompter {
                         "timeout"
                     };
                     self.publish_resolved(&request_id, &tool_name, label);
+                    self.log_decision(&request, label, false);
                     return match label {
                         "cancelled" => deny_cancelled(&tool_name),
                         _ => deny_timed_out(&tool_name, timeout),
@@ -207,6 +418,7 @@ impl WebApprovalPrompter {
             Err(_) => {
                 if self.broker.expire(&self.session_id, &request_id) {
                     self.publish_resolved(&request_id, &tool_name, "timeout");
+                    self.log_decision(&request, "timeout", false);
                     return deny_timed_out(&tool_name, timeout);
                 }
                 // Resolved right as the timeout fired: recover the delivered decision.
@@ -223,10 +435,12 @@ impl WebApprovalPrompter {
         match resolved {
             Some(ApprovalDecision::Allow) => {
                 self.publish_resolved(&request_id, &tool_name, "allow");
+                self.log_decision(&request, "allow", false);
                 PermissionDecision::Allow
             }
             Some(ApprovalDecision::AllowSession) => {
                 self.publish_resolved(&request_id, &tool_name, "allow_session");
+                self.log_decision(&request, "allow_session", false);
                 PermissionDecision::Allow
             }
             Some(ApprovalDecision::Deny) => {
@@ -236,6 +450,7 @@ impl WebApprovalPrompter {
                     "deny"
                 };
                 self.publish_resolved(&request_id, &tool_name, label);
+                self.log_decision(&request, label, false);
                 if label == "cancelled" {
                     deny_cancelled(&tool_name)
                 } else {
@@ -244,6 +459,7 @@ impl WebApprovalPrompter {
             }
             None => {
                 self.publish_resolved(&request_id, &tool_name, "timeout");
+                self.log_decision(&request, "timeout", false);
                 deny_timed_out(&tool_name, timeout)
             }
         }
@@ -271,8 +487,10 @@ impl PermissionPrompter for WebApprovalPrompter {
     /// `decide_request` fell back to `decide(tool_name)` and never matched (BUG-34).
     fn decide_request(&self, request: PermissionRequest) -> PermissionDecision {
         if self.broker.session_allowed(&self.session_id, &request.session_key) {
+            self.log_decision(&request, "allow_session", true);
             PermissionDecision::Allow
         } else if self.cancel_flag.load(Ordering::SeqCst) {
+            self.log_decision(&request, "cancelled", false);
             deny_cancelled(&request.tool_name)
         } else {
             PermissionDecision::Deny(format!(
@@ -298,10 +516,19 @@ impl PermissionPrompter for WebApprovalPrompter {
 /// legacy (non-isolated) projects already have the same section from `from_config`.
 fn ensure_project_memory_section(ctx: &mut AgentContext) {
     let Some(project_id) = ctx.tool_ctx.project_id.as_deref() else { return };
-    if ctx.system_prompt.render().contains("# Long-term memory") {
+    let rendered = ctx.system_prompt.render();
+    // Check the project section itself, not the generic "# Long-term memory" heading: the
+    // user-memory section added by `from_config` already carries that heading, so checking it
+    // would skip the project's own index whenever the user has any user-level memory.
+    if rendered.contains(crate::memory::PROJECT_MEMORY_SECTION_HEADING) {
         return;
     }
-    if let Some(section) = crate::memory::index_prompt_section_for(&ctx.cwd, Some(project_id)) {
+    let section = if rendered.contains("# Long-term memory") {
+        crate::memory::project_index_prompt_section(&ctx.cwd, Some(project_id))
+    } else {
+        crate::memory::index_prompt_section_for(&ctx.cwd, Some(project_id))
+    };
+    if let Some(section) = section {
         ctx.system_prompt.push_dynamic(section);
     }
 }
@@ -360,14 +587,21 @@ pub(crate) fn effective_session_scope(
 /// * `allow_ip_direct` set while the project forbids it;
 /// * an empty `ports` (meaning "any port") while the project restricts ports, or a port the
 ///   project does not allow;
-/// * a domain or CIDR rule the project does not list.
-///
-/// `exclude_domains` only ever removes access, so any session exclusion is accepted.
+/// * a domain or CIDR rule the project does not list;
+/// * a host the project excludes that the session no longer excludes (exclusions are checked
+///   before domains, so the session must carry every project exclusion rule).
 fn scope_is_narrower(session: &crate::scope::ScopePolicy, project: &crate::scope::ScopePolicy) -> bool {
     if !session.is_enforced() {
         return false;
     }
     if session.allow_ip_direct && !project.allow_ip_direct {
+        return false;
+    }
+    if project
+        .exclude_domains
+        .iter()
+        .any(|rule| !session.exclude_domains.contains(rule))
+    {
         return false;
     }
     if !project.ports.is_empty() {
@@ -416,10 +650,9 @@ pub(crate) fn build_context(
         apply_instructions(&state.mcp, &mut ctx.system_prompt);
         ensure_project_memory_section(&mut ctx);
     }
-    // Tests / custom deployments can inject a provider factory (model switch overrides).
-    if state.llm_factory.is_some() {
-        ctx.llm_factory = state.llm_factory.clone();
-    }
+    // Tests / custom deployments can inject a provider factory (model switch overrides);
+    // production uses a hot-reload wrapper so every model request re-reads the current config.
+    ctx.llm_factory = Some(hot_llm_factory(state, &cfg));
     ctx = ctx.with_session_id(session_id);
     ctx.session_dir = state.session_dir.clone();
     match session::load_session(&state.session_dir, session_id) {
@@ -455,6 +688,37 @@ pub(crate) fn build_context(
     Ok(ctx)
 }
 
+/// Build the permission/hook/prompter/scope environment for a user-entered slash command that
+/// expands *before* the run context exists (including commands already queued/interrupting).
+/// Mirrors the authorization fields of [`build_context`] so embedded shell commands follow
+/// the same rules as a model-invoked `skill` tool call.
+pub(crate) fn slash_command_guard(
+    state: &Arc<WebState>,
+    session_id: &str,
+    slot: &Arc<SessionSlot>,
+) -> (
+    Option<crate::traffic::proxy::ShellTraffic>,
+    Option<crate::skills::expansion::EmbeddedShellPolicy>,
+) {
+    let meta = session_meta::load(&state.session_dir, session_id);
+    let effective_cwd = state.effective_session_cwd(meta.as_ref());
+    let mut cfg = state.config_snapshot();
+    cfg.engagement_mode = meta
+        .as_ref()
+        .map(|meta| meta.engagement_mode)
+        .unwrap_or(crate::engagement::EngagementMode::RedTeam);
+    cfg.cwd = effective_cwd.clone();
+    let mut ctx =
+        AgentContext::from_config(&cfg, Arc::clone(&state.llm), Arc::clone(&state.tools));
+    ctx.cwd = effective_cwd;
+    ctx.tool_ctx.cwd = ctx.cwd.clone();
+    configure_ctx(state.as_ref(), session_id, slot, &mut ctx);
+    let env = ctx.execution_env();
+    let traffic = crate::tools::bash::shell_traffic_from_ctx(&env.tool_ctx);
+    let policy = crate::skills::expansion::EmbeddedShellPolicy::from_tool_ctx(&env.tool_ctx);
+    (traffic, policy)
+}
+
 /// Wire the slot-owned channels, task registry and flags into `ctx` before every run.
 pub(crate) fn configure_ctx(
     state: &WebState,
@@ -475,6 +739,14 @@ pub(crate) fn configure_ctx(
     ctx.tool_ctx.project_id = state.session_project_id(meta.as_ref());
     let scope_project_id = ctx.tool_ctx.project_id.clone();
     apply_session_scope(state, meta.as_ref(), scope_project_id.as_deref(), ctx);
+    // Bind the WebState's shared browser/traffic/vuln/sitemap pool to this session and
+    // project so derived subagent contexts (which use a filtered ToolRegistry and a
+    // different tool_output_dir) resolve the same shared pool by identifier.
+    crate::browser::bind_pool_to_scope(
+        &state.browser_pool,
+        Some(session_id),
+        ctx.tool_ctx.project_id.as_deref(),
+    );
     ensure_project_memory_section(ctx);
     ctx.project_name = ctx
         .tool_ctx
@@ -494,12 +766,18 @@ pub(crate) fn configure_ctx(
     // Interactive approvals: the checker only calls the prompter for `Ask` decisions, which
     // never happen in bypassPermissions mode. In every other mode the Web prompter publishes
     // `permission_request` on the session SSE stream and waits for the permission endpoint.
-    ctx.prompter = Arc::new(WebApprovalPrompter::new(
-        Arc::clone(&state.approvals),
-        session_id.to_string(),
-        Arc::clone(&slot.events),
-        Arc::clone(&slot.cancel),
-    ));
+    ctx.prompter = Arc::new(
+        WebApprovalPrompter::new(
+            Arc::clone(&state.approvals),
+            session_id.to_string(),
+            Arc::clone(&slot.events),
+            Arc::clone(&slot.cancel),
+        )
+        .with_log_context(
+            ctx.tool_ctx.project_id.clone(),
+            ctx.task_id.clone(),
+        ),
+    );
     ctx.tasks = Arc::clone(&slot.tasks);
     ctx.tool_ctx.tasks = Some(Arc::clone(&slot.tasks));
     ctx.inbox = Some(Arc::clone(&slot.inbox));
@@ -531,11 +809,7 @@ pub(crate) fn apply_config_diff_to_ctx(
     if provider_cfg_changed {
         // Rebuild the provider factory so a later model switch uses the current provider
         // settings (model, max_tokens, retry knobs, fallback chain, provider family).
-        if let Some(factory) = &state.llm_factory {
-            ctx.llm_factory = Some(Arc::clone(factory));
-        } else {
-            ctx.llm_factory = Some(crate::providers::build_llm_factory_for_config(new));
-        }
+        ctx.llm_factory = Some(hot_llm_factory(state, new));
     }
     if old.model != new.model {
         // Only follow the new global default when the session has not persisted a model
@@ -562,10 +836,14 @@ pub(crate) fn apply_config_diff_to_ctx(
     if old.max_turns != new.max_turns {
         ctx.max_turns = new.max_turns;
     }
-    if old.permission_mode != new.permission_mode || old.permissions != new.permissions {
-        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::new(
+    if old.permission_mode != new.permission_mode
+        || old.permissions != new.permissions
+        || old.risk_gate != new.risk_gate
+    {
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::with_risk_gate(
             new.permission_mode,
             &new.permissions,
+            Some(new.risk_gate.clone()),
         ));
     }
     if old.auto_compact != new.auto_compact
@@ -1480,13 +1758,19 @@ async fn run_supervisor(
                         ) {
                             persist_session_model_override(&state, &session_id, Some(&model));
                         }
+                        let env = ctx.execution_env();
                         let shell_traffic =
-                            crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
-                        let expanded = expand_slash_command_with_traffic(
+                            crate::tools::bash::shell_traffic_from_ctx(&env.tool_ctx);
+                        let embedded_policy =
+                            crate::skills::expansion::EmbeddedShellPolicy::from_tool_ctx(
+                                &env.tool_ctx,
+                            );
+                        let expanded = expand_slash_command_guarded(
                             &ctx.skills,
                             &ctx.cwd,
                             &message.content,
                             shell_traffic.as_ref(),
+                            embedded_policy.as_ref(),
                         )
                         .await
                         .unwrap_or(message.content);
@@ -2048,6 +2332,7 @@ mod tests {
             cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
             ports: ports.to_vec(),
             allow_ip_direct,
+            ..Default::default()
         }
     }
 
@@ -2097,6 +2382,26 @@ mod tests {
             effective_session_scope(Some(&port_restricted), Some(&any_port_project)),
             Some(port_restricted.clone())
         );
+
+        // Project exclusions must survive: a session scope that drops them is not narrower.
+        let project_excluding = crate::scope::ScopePolicy {
+            exclude_domains: vec!["secret.example.com".to_string()],
+            ..project.clone()
+        };
+        let session_without_exclude = scope(&["*.example.com"], &["10.0.0.0/8"], &[80, 443], false);
+        assert_eq!(
+            effective_session_scope(Some(&session_without_exclude), Some(&project_excluding)),
+            Some(project_excluding.clone()),
+            "dropping the project's exclude_domains would re-open excluded hosts"
+        );
+        let session_with_exclude = crate::scope::ScopePolicy {
+            exclude_domains: vec!["secret.example.com".to_string()],
+            ..session_without_exclude
+        };
+        assert_eq!(
+            effective_session_scope(Some(&session_with_exclude.clone()), Some(&project_excluding)),
+            Some(session_with_exclude)
+        );
     }
 
     fn test_config(dir: &TempDir) -> Config {
@@ -2105,6 +2410,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             wait_background_on_end: false,
             ..Config::default()
         }
@@ -2410,6 +2716,74 @@ mod tests {
         assert_eq!(rendered.matches("Model: ").count(), 1, "{rendered}");
     }
 
+    #[tokio::test]
+    async fn build_context_keeps_both_user_and_project_memory_sections_in_the_system_prompt() {
+        let dir = TempDir::new("runner-memory-both");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("runner-memory-both").await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let mut cfg = test_config(&dir);
+        cfg.cwd = project_dir.clone();
+        let state = make_state(&dir, cfg, provider, None);
+        let project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Memory Project".into(),
+                description: None,
+                color: None,
+                cwd: Some(project_dir.to_string_lossy().into_owned()),
+                scope: None,
+            })
+            .expect("create project");
+
+        // One user-level memory and one project-level memory (the web session's project id
+        // is only known after from_config, which is where the old bug dropped the project
+        // section once the user section already carried the "# Long-term memory" heading).
+        let user_dir = crate::memory::user_memory_dir();
+        crate::memory::save_memory(&user_dir, "user-pref", "User Preference", "personal", "user", "USER-MEMORY-BODY")
+            .unwrap();
+        let project_mem_dir =
+            crate::memory::project_memory_dir_for(&project_dir, Some(&project.id));
+        crate::memory::save_memory(
+            &project_mem_dir,
+            "proj-fact",
+            "Project Fact",
+            "project",
+            "project",
+            "PROJECT-MEMORY-BODY",
+        )
+        .unwrap();
+        crate::memory::mirror_project_memory_to_legacy(&project_dir, &project.id, &project_mem_dir);
+
+        let session_id = "sess-memory-both";
+        let sessions = state.session_dir.clone();
+        let meta = session_meta::SessionMeta::fresh(
+            session_id,
+            "memory sections",
+            project_dir.to_string_lossy().into_owned(),
+        )
+        .with_project_id(Some(project.id.clone()));
+        session_meta::save(&sessions, &meta).unwrap();
+        let slot = state.slot(session_id);
+        let ctx = build_context(&state, session_id, &slot).expect("build context");
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("## User memory"), "{rendered}");
+        assert!(rendered.contains("user-pref.md"), "{rendered}");
+        assert!(rendered.contains("## Project memory"), "{rendered}");
+        assert!(rendered.contains("proj-fact.md"), "{rendered}");
+
+        // Re-running the ensure step (slot reuse) must not duplicate the project section.
+        let mut ctx = ctx;
+        ensure_project_memory_section(&mut ctx);
+        assert_eq!(
+            ctx.system_prompt.render().matches("## Project memory").count(),
+            1,
+            "{}",
+            ctx.system_prompt.render()
+        );
+    }
+
     #[test]
     fn build_context_fails_loudly_when_hot_model_provider_cannot_be_built() {
         let dir = TempDir::new("runner-build-hot-fail");
@@ -2577,6 +2951,7 @@ mod tests {
             reason: format!("`{tool_name}` requires permission"),
             summary: format!("{{\"command\":\"{key}\"}}"),
             session_key: key.to_string(),
+            risk_request_id: None,
         }
     }
 
@@ -2704,6 +3079,55 @@ mod tests {
                 && event["decision"] == "deny"),
             "{log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_approval_reused_session_allow_is_logged_with_reused_flag() {
+        let guard =
+            crate::logs::test_support::GlobalLogGuard::new("web-approval-reuse").await;
+        let broker = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+        let slot = SessionSlot::new();
+        let key = "risk:bash:high:delete:xyz";
+        broker.allow_session_key("s-reuse", key);
+        let prompter = Arc::new(
+            WebApprovalPrompter::new(
+                Arc::clone(&broker),
+                "s-reuse".to_string(),
+                Arc::clone(&slot.events),
+                Arc::clone(&slot.cancel),
+            )
+            .with_log_context(Some("proj-reuse".to_string()), Some("task-reuse".to_string())),
+        );
+        let request = PermissionRequest {
+            tool_name: "bash".to_string(),
+            reason: "危险操作（高风险）：递归删除".to_string(),
+            summary: "{\"command\":\"rm -rf /tmp/x\"}".to_string(),
+            session_key: key.to_string(),
+            risk_request_id: Some("risk-reuse-1".to_string()),
+        };
+        let decision = prompter.clone().decide_async(request).await;
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert!(
+            slot.events.replay_since(0).is_empty(),
+            "a reused session allow must not publish a new permission prompt"
+        );
+        let records = guard.store().recent();
+        let approval = records
+            .iter()
+            .rev()
+            .find(|record| {
+                record.event == "approval"
+                    && record.detail["request_id"] == "risk-reuse-1"
+            })
+            .expect("reused session allow must write an approval record");
+        assert_eq!(approval.detail["decision"], "allow_session");
+        assert_eq!(approval.detail["reused"], true);
+        assert_eq!(approval.detail["risk"], true);
+        assert_eq!(approval.detail["actor"], "user");
+        assert_eq!(approval.detail["channel"], "web");
+        assert_eq!(approval.project_id.as_deref(), Some("proj-reuse"));
+        assert_eq!(approval.session_id.as_deref(), Some("s-reuse"));
+        assert_eq!(approval.task_id.as_deref(), Some("task-reuse"));
     }
 
     #[tokio::test]
@@ -3169,5 +3593,123 @@ mod tests {
                 .any(|event| event["event"]["text"] == "late"),
             "shutdown sink must not publish late events"
         );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_provider_reads_current_model_settings_on_next_request() {
+        use crate::prompts::SystemPrompt;
+
+        struct ProbeProvider {
+            max_tokens: i64,
+            max_retries: usize,
+            extra_models: Vec<String>,
+            inner: ScriptedProvider,
+            seen: Arc<Mutex<Vec<(i64, usize, Vec<String>)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ProbeProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                req: LlmTurnRequest<'a>,
+                on_text: TextCallback<'a>,
+                on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                self.seen.lock().unwrap().push((
+                    self.max_tokens,
+                    self.max_retries,
+                    self.extra_models.clone(),
+                ));
+                self.inner.stream_turn(req, on_text, on_thinking).await
+            }
+        }
+
+        let cfg = Arc::new(std::sync::RwLock::new(Config {
+            model: "test-model".into(),
+            max_tokens: 100,
+            llm_max_retries: 0,
+            llm_retry_base_ms: 10,
+            llm_retry_max_ms: 100,
+            ..Config::default()
+        }));
+        let seen: Arc<Mutex<Vec<(i64, usize, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let initial = Arc::new(ProbeProvider {
+            max_tokens: 100,
+            max_retries: 0,
+            extra_models: Vec::new(),
+            inner: ScriptedProvider::new(vec![end_turn_reply("initial")]),
+            seen: Arc::clone(&seen),
+        });
+        let rebuild_cfg = Arc::clone(&cfg);
+        let rebuild_seen = Arc::clone(&seen);
+        let rebuild: HotProviderRebuilder = Arc::new(move |_cfg, _model| {
+            let current = rebuild_cfg
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            Ok(Arc::new(ProbeProvider {
+                max_tokens: current.max_tokens,
+                max_retries: current.llm_max_retries,
+                extra_models: current.llm_fallback_models.clone(),
+                inner: ScriptedProvider::new(
+                    (0..5).map(|_| end_turn_reply("rebuilt")).collect(),
+                ),
+                seen: Arc::clone(&rebuild_seen),
+            }) as Arc<dyn LlmProvider>)
+        });
+        let provider: Arc<dyn LlmProvider> = Arc::new(HotReloadProvider {
+            config: Arc::clone(&cfg),
+            model: "test-model".into(),
+            rebuild,
+            cached: std::sync::RwLock::new((
+                HotModelSettings::from_config(&cfg.read().unwrap()),
+                initial,
+            )),
+        });
+        let call = |provider: Arc<dyn LlmProvider>| async move {
+            let system = SystemPrompt::new();
+            let messages: Vec<anthropic::types::messages::MessageParam> = Vec::new();
+            let mut on_text = |_delta: &str| {};
+            let mut on_thinking = |_delta: &str| {};
+            let req = LlmTurnRequest {
+                system: &system,
+                messages: &messages,
+                tools: Vec::new(),
+                reasoning_effort: None,
+                on_retry: None,
+                usage: None,
+            };
+            provider.stream_turn(req, &mut on_text, &mut on_thinking).await
+        };
+
+        // First request uses the initial provider/settings snapshot.
+        call(Arc::clone(&provider)).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().last().cloned(),
+            Some((100, 0, Vec::new()))
+        );
+
+        // Change runtime settings without restarting: the NEXT request sees the new values.
+        {
+            let mut current = cfg.write().unwrap();
+            current.max_tokens = 4321;
+            current.llm_max_retries = 3;
+            current.llm_retry_base_ms = 250;
+            current.llm_retry_max_ms = 5000;
+            current.llm_fallback_models = vec!["backup-x".to_string()];
+        }
+        call(Arc::clone(&provider)).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().last().cloned(),
+            Some((4321, 3, vec!["backup-x".to_string()]))
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "one rebuild for the changed settings");
+
+        // Subsequent requests reuse the rebuilt provider while settings stay unchanged.
+        call(Arc::clone(&provider)).await.unwrap();
+        call(Arc::clone(&provider)).await.unwrap();
+        let seen_guard = seen.lock().unwrap();
+        assert_eq!(seen_guard.len(), 4);
+        assert!(seen_guard[2..].iter().all(|entry| *entry == (4321, 3, vec!["backup-x".to_string()])));
     }
 }

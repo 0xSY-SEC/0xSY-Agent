@@ -269,6 +269,9 @@ class TabScope:
         self._blocked_navigations: dict[str, dict[str, Any]] = {}
         # Optional callback set by the sidecar: waits until traffic capture enabled Network on a new tab.
         self.network_ready: Any = None
+        # Serializes binding lookup/create so concurrent RPCs for the same (or different) owners
+        # cannot create duplicate tabs, overwrite a binding with a loser, or exceed max_tabs.
+        self._binding_lock = asyncio.Lock()
 
     def record_blocked_navigation(self, target_id: str, url: str, reason: str) -> None:
         if target_id:
@@ -447,6 +450,16 @@ class TabScope:
             raise TabScopeError("'tab_handle' must be a string")
         tab_handle = tab_handle or None
         key = self.binding_key(owner, tab_handle)
+        async with self._binding_lock:
+            return await self._ensure_binding_locked(owner, tab_handle, key, create_url)
+
+    async def _ensure_binding_locked(
+        self,
+        owner: str,
+        tab_handle: str | None,
+        key: str,
+        create_url: str | None,
+    ) -> tuple[Binding, bool]:
         infos = await self._page_target_infos()
         binding = self._bindings.get(key)
         if binding is not None:
@@ -506,9 +519,12 @@ class TabScope:
 
     async def _doc_info(self, target_id: str) -> dict:
         cdp = await self._cdp(target_id)
+        # Return an object literal via returnByValue instead of `JSON.stringify(...)`: the page
+        # can overwrite the writable `JSON.stringify` global to forge the URL/timeOrigin used by
+        # the post-navigation policy check.
         expression = (
-            "JSON.stringify({url: location.href, title: document.title, "
-            "ready: document.readyState, timeOrigin: performance.timeOrigin})"
+            "(() => ({url: location.href, title: document.title, "
+            "ready: document.readyState, timeOrigin: performance.timeOrigin}))()"
         )
         try:
             res = await asyncio.wait_for(
@@ -520,17 +536,22 @@ class TabScope:
         except Exception as exc:
             raise TabScopeError(f"cannot read tab document: {exc}") from exc
         value = (res.get("result") or {}).get("value")
-        if res.get("exceptionDetails") or not isinstance(value, str):
+        if res.get("exceptionDetails"):
             raise TabScopeError("cannot read tab document")
-        try:
-            data = json.loads(value)
-        except Exception as exc:
-            raise TabScopeError("cannot read tab document") from exc
+        # Older callers/mocks may still return the serialized JSON string; accept both shapes,
+        # but reject anything that is not a mapping (fail closed, never AttributeError).
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except Exception as exc:
+                raise TabScopeError("cannot read tab document") from exc
+        if not isinstance(value, dict):
+            raise TabScopeError("cannot read tab document")
         return {
-            "url": data.get("url") if isinstance(data.get("url"), str) else "",
-            "title": data.get("title") if isinstance(data.get("title"), str) else "",
-            "ready": data.get("ready") if isinstance(data.get("ready"), str) else "",
-            "timeOrigin": data.get("timeOrigin"),
+            "url": value.get("url") if isinstance(value.get("url"), str) else "",
+            "title": value.get("title") if isinstance(value.get("title"), str) else "",
+            "ready": value.get("ready") if isinstance(value.get("ready"), str) else "",
+            "timeOrigin": value.get("timeOrigin"),
         }
 
     async def _eval_cdp(self, cdp: Any, expression: str, await_promise: bool = True, timeout: float = 30.0) -> Any:
@@ -659,7 +680,11 @@ class TabScope:
         cleaned = (url or "").strip()
         if not cleaned or cleaned.lower() == "about:blank":
             return
-        scheme = urlparse(cleaned).scheme.lower()
+        try:
+            scheme = urlparse(cleaned).scheme.lower()
+        except ValueError as exc:
+            await self._abort_target_to_blank(target_id)
+            raise TabScopeError(f"Navigation blocked by URL policy: invalid URL ({exc})") from exc
         if scheme in ("chrome-error", "chrome", "devtools", "chrome-extension"):
             return
         try:
@@ -1902,8 +1927,14 @@ class TabScope:
                 before_url = None
             try:
                 await asyncio.wait_for(control.page_navigate(tid, target_url), timeout=15.0)
+            except asyncio.TimeoutError as exc:
+                raise TabScopeError("download trigger navigation timed out after 15s") from exc
             except Exception as exc:
-                logger.debug("owner download trigger navigate returned: %s", exc)
+                # Only a download-aborted navigation is tolerated; other failures surface now.
+                text = str(exc)
+                if "ERR_ABORTED" not in text.upper() and "aborted" not in text.lower():
+                    raise TabScopeError(f"download trigger navigation failed: {text}") from exc
+                logger.debug("owner download trigger navigate aborted (likely a download): %s", text)
             await self._enforce_target_policy_now(tid)
         else:
             if isinstance(index, bool) or not isinstance(index, (int, float)) or (

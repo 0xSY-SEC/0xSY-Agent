@@ -365,6 +365,7 @@ impl FetchEngine {
                 }
                 sctx.traffic = recorder.clone();
                 sctx.policy = Some(policy.clone());
+                sctx.scope = project_scope.clone();
                 sctx.cache_scope = Some(scope.clone());
                 if let Some(res) = sites::try_site_parser(&sctx, &url).await {
                     match res {
@@ -437,7 +438,14 @@ impl FetchEngine {
                     warnings.push("skipped remote reader fallback for local/private URL".to_string());
                 } else {
                     match self
-                        .try_jina(&opts.url, &jina_cache_key, &jina_headers, recorder.as_ref(), &policy)
+                        .try_jina(
+                            &opts.url,
+                            &jina_cache_key,
+                            &jina_headers,
+                            recorder.as_ref(),
+                            &policy,
+                            project_scope.as_deref(),
+                        )
                         .await
                     {
                         Ok(page) => {
@@ -871,7 +879,18 @@ Notes:
         headers: &[(String, String)],
         traffic: Option<&http::FetchTrafficRecorder>,
         policy: &BrowserPolicyConfig,
+        scope: Option<&crate::scope::ScopePolicy>,
     ) -> Result<CachedPage, String> {
+        // The remote-reader endpoint itself is an outbound request: when a project scope is
+        // enforced, skip the fallback entirely unless the reader host is inside the scope.
+        let jina_base = self.site_ctx.jina_base.trim();
+        if let Some(scope) = scope.filter(|policy| policy.is_enforced())
+            && let Err(err) = scope.check_url(jina_base)
+        {
+            return Err(format!(
+                "remote reader endpoint `{jina_base}` is out of project scope: {err}"
+            ));
+        }
         let req_url = if self.site_ctx.jina_base.contains("{url}") {
             self.site_ctx.jina_base.replace("{url}", target_url)
         } else {
@@ -879,8 +898,17 @@ Notes:
         };
         let headers = headers.to_vec();
 
-        // Hard 15s cap around the entire request + streaming body read.
-        let fut = http::download_recorded_with_policy(&self.client, &req_url, &headers, traffic, Some("XHR"), policy);
+        // Hard 15s cap around the entire request + streaming body read. The reader endpoint
+        // and every redirect hop are subject to the project/session scope as well.
+        let fut = http::download_recorded_with_policy_and_scope(
+            &self.client,
+            &req_url,
+            &headers,
+            traffic,
+            Some("XHR"),
+            policy,
+            scope,
+        );
         let dl = match tokio::time::timeout(Duration::from_secs(15), fut).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => return Err(e),

@@ -71,6 +71,10 @@ pub struct TaskOutputInput {
 struct ParsedTaskOutput {
     task_id: String,
     block: bool,
+    /// Whether the caller explicitly supplied `block` in the tool input (vs. relying on the
+    /// `block=true` default). Auto-continue sessions treat the default as a non-blocking
+    /// status peek, but still reject an explicit `block=true`.
+    block_explicit: bool,
     timeout_ms: u64,
     offset: u64,
     limit_bytes: u64,
@@ -83,9 +87,9 @@ fn parse_input(input: &Value) -> Result<ParsedTaskOutput, String> {
         Some(_) => return Err("task_output: `task_id` must be a string".to_string()),
         None => return Err("task_output: `task_id` is required".to_string()),
     };
-    let block = match input.get("block") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(value)) => *value,
+    let (block, block_explicit) = match input.get("block") {
+        None | Some(Value::Null) => (true, false),
+        Some(Value::Bool(value)) => (*value, true),
         Some(_) => return Err("task_output: `block` must be a boolean".to_string()),
     };
     let timeout_ms = match input.get("timeout_ms") {
@@ -109,7 +113,7 @@ fn parse_input(input: &Value) -> Result<ParsedTaskOutput, String> {
             .ok_or_else(|| "task_output: `limit_bytes` must be a non-negative integer".to_string())?
             .clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES),
     };
-    Ok(ParsedTaskOutput { task_id, block, timeout_ms, offset, limit_bytes })
+    Ok(ParsedTaskOutput { task_id, block, block_explicit, timeout_ms, offset, limit_bytes })
 }
 
 fn registry<'a>(ctx: &'a ToolContext) -> Result<&'a TaskRegistry, ToolError> {
@@ -402,13 +406,32 @@ impl Tool for TaskOutputTool {
             ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
         })?;
 
+        // Auto-continue sessions (web: wait_background_on_end=false) must never let the
+        // main model block its run on a long task_output wait. Completion arrives as a
+        // <task-notification> that auto-continues the idle session:
+        // * omitted `block` (default) becomes a non-blocking status peek with a hint;
+        // * an explicit `block=true` from the caller is still rejected with the reason.
+        let auto_continue_session =
+            ctx.parent_agent.as_ref().is_some_and(|parent| !parent.wait_background_on_end);
+        let auto_continue_pending_wait =
+            auto_continue_session && parsed.block && !initial.status.is_terminal();
+        if auto_continue_pending_wait && parsed.block_explicit {
+            return Ok(ToolResult::error(
+                "task_output: blocking waits on background agents are disabled in this auto-continue session even though block=true was explicitly requested; omit block (treated as a non-blocking status peek in this session) or use block=false, then end your turn and wait for the <task-notification>.",
+            ));
+        }
+        let auto_continue_default_peek =
+            auto_continue_pending_wait && !parsed.block_explicit;
+        const AUTO_CONTINUE_PEEK_HINT: &str = "提示：当前为 auto-continue 会话，task_output 默认不等待后台任务，已直接返回当前状态。任务完成后会通过 <task-notification> 自动通知本轮继续；如需立即查看可用 block=false，显式要求等待（block=true）在此会话会被拒绝并说明原因。";
+        let effective_block = if auto_continue_default_peek { false } else { parsed.block };
+
         if initial.kind == TaskKind::Bash {
             let slice = read_bash_log(
                 registry,
                 &initial,
                 parsed.offset,
                 parsed.limit_bytes,
-                parsed.block,
+                effective_block,
                 parsed.timeout_ms,
                 ctx.cancel_flag(),
             )
@@ -418,7 +441,7 @@ impl Tool for TaskOutputTool {
             } else {
                 slice.text.clone()
             };
-            let content = format!(
+            let mut content = format!(
                 "[bash task {} status={} next_offset={} eof={}]\n{}",
                 initial.id,
                 slice.status.as_str(),
@@ -426,6 +449,10 @@ impl Tool for TaskOutputTool {
                 slice.is_eof(),
                 body
             );
+            if auto_continue_default_peek {
+                content.push_str("\n\n");
+                content.push_str(AUTO_CONTINUE_PEEK_HINT);
+            }
             let summary = format!(
                 "task {} → {} (next_offset={})",
                 initial.id,
@@ -435,19 +462,18 @@ impl Tool for TaskOutputTool {
             return Ok(ToolResult::ok(content).with_summary(summary));
         }
 
-        // Auto-continue sessions (web: wait_background_on_end=false) must never let the
-        // main model block its run on a long task_output wait. The completion arrives as
-        // a <task-notification> that auto-continues the idle session; only non-blocking
-        // status peeks are allowed here (a hard guard matching the prompt guidance).
-        let auto_continue_session =
-            ctx.parent_agent.as_ref().is_some_and(|parent| !parent.wait_background_on_end);
-        if parsed.block && auto_continue_session && !initial.status.is_terminal() {
-            return Ok(ToolResult::error(
-                "task_output: blocking waits on background agents are disabled in this auto-continue session; call task_output with block=false for a status check, or end your turn and wait for the <task-notification>.",
-            ));
+        if auto_continue_default_peek {
+            let mut content = format_task_output(&initial);
+            content.push_str("\n\n");
+            content.push_str(AUTO_CONTINUE_PEEK_HINT);
+            return Ok(ToolResult::ok(content).with_summary(format!(
+                "task {} → {} (default non-blocking status peek)",
+                initial.id,
+                initial.status.as_str()
+            )));
         }
 
-        let state = if parsed.block {
+        let state = if effective_block {
             if initial.status.is_terminal() {
                 initial.clone()
             } else {
@@ -694,6 +720,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_continue_default_peek_and_explicit_block_error() {
+        use crate::agents::runtime::ParentAgentState;
+        let tool = TaskOutputTool::new();
+        let (mut ctx, registry) = ctx_with_registry();
+        registry.register(running_task("a7", "background agent"));
+        let temp = crate::agents::testing::TempDir::new("task-output-auto-continue");
+        let provider: Arc<dyn crate::providers::LlmProvider> =
+            Arc::new(crate::agents::testing::ScriptedProvider::new(Vec::new()));
+        let mut parent = crate::agents::testing::parent_context(
+            provider,
+            crate::tools::registry::ToolRegistry::new(),
+            temp.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(temp.path(), None),
+        );
+        parent.wait_background_on_end = false;
+        ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+
+        // Default (block omitted): non-blocking status peek with a hint, not an error.
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            tool.call(
+                serde_json::json!({"task_id": "a7", "timeout_ms": 60_000}),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("default task_output in auto-continue must not wait")
+        .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Status: running"), "{}", result.content);
+        assert!(result.content.contains("默认不等待"), "{}", result.content);
+        assert!(result.content.contains("auto-continue"), "{}", result.content);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Explicit block=true: still an error with the reason.
+        let result = tool
+            .call(
+                serde_json::json!({"task_id": "a7", "block": true, "timeout_ms": 60_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("blocking waits on background agents are disabled"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("explicitly requested"), "{}", result.content);
+
+        // Explicit block=false stays a normal non-blocking peek (no auto-continue hint).
+        let result = tool
+            .call(serde_json::json!({"task_id": "a7", "block": false}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Status: running"), "{}", result.content);
+        assert!(!result.content.contains("默认不等待"), "{}", result.content);
+
+        // Terminal tasks return their result normally.
+        registry.complete("a7", "finished");
+        let result = tool.call(serde_json::json!({"task_id": "a7"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Status: completed"), "{}", result.content);
+    }
+
+    #[tokio::test]
     async fn blocking_wait_is_interrupted_by_the_cancel_flag() {
         use crate::agents::runtime::ParentAgentState;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -761,15 +855,15 @@ mod tests {
         task_ids: Vec<String>,
         ctx: ToolContext,
         registry: Arc<TaskRegistry>,
-        /// Hold the shared `OXSY_HOME` env-test lock for the context lifetime: background bash
-        /// logs live under `bash_tasks_dir()` (OXSY_HOME-derived), so concurrent env-mutating
-        /// tests could otherwise remove the directory before the monitor reads the log.
-        _env_lock: tokio::sync::MutexGuard<'static, ()>,
+        /// Isolates `$OXSY_HOME` (`bash_tasks_dir()`) for the context lifetime: background
+        /// bash logs/manifests live under it, so tests never touch the real user directory.
+        /// Declared last so `Drop` (which reads `bash_tasks_dir()`) runs before it is removed.
+        _home: crate::config::test_support::IsolatedOxsyHome,
     }
 
     impl BashTestCtx {
         async fn new() -> Self {
-            let env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+            let home = crate::config::test_support::IsolatedOxsyHome::new("taskout").await;
             let dir = std::env::temp_dir().join(format!("oxsy-taskout-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let registry = Arc::new(TaskRegistry::new());
@@ -789,7 +883,7 @@ mod tests {
                 tools: None,
                 traffic: None,
             };
-            Self { dir, task_ids: Vec::new(), ctx, registry, _env_lock: env_lock }
+            Self { dir, task_ids: Vec::new(), ctx, registry, _home: home }
         }
 
         async fn launch(&mut self, command: &str) -> String {

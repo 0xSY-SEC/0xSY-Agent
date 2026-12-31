@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// User-visible disclosure required for `web_search`: it talks to public internet search
+/// providers directly and is intentionally outside the project authorization scope gate.
+pub const WEB_SEARCH_SCOPE_NOTE: &str =
+    "该工具会访问公网搜索服务，不受项目授权范围限制。";
+
 #[derive(Debug, Default)]
 pub struct WebSearchTool;
 
@@ -57,7 +62,7 @@ pub(crate) fn format_search_output(
         res.providers_used.join(", ")
     };
     let header = format!(
-        "Search: \"{}\" via {} ({}ms, mode={}), {} results",
+        "{WEB_SEARCH_SCOPE_NOTE}\n\nSearch: \"{}\" via {} ({}ms, mode={}), {} results",
         raw_query.replace('\n', " "),
         via,
         res.elapsed_ms,
@@ -136,7 +141,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web across multiple engines with automatic failover and deduplication. Supports `site:` / `-site:` operators in `query` or `domains`/`exclude_domains` params, and `recency` (day/week/month/year). Returns numbered titles, URLs, dates and snippets. Use `web_fetch` to read full page content of selected URLs. For X/Twitter content search pass `domains:[\"x.com\"]` (routed to sources that support X). For real-time X timelines or login-required site search, use the `browser` tool and inspect JSON APIs via `traffic_query`/`traffic_get`."
+        "Search the web across multiple engines with automatic failover and deduplication. Supports `site:` / `-site:` operators in `query` or `domains`/`exclude_domains` params, and `recency` (day/week/month/year). Returns numbered titles, URLs, dates and snippets. Use `web_fetch` to read full page content of selected URLs. For X/Twitter content search pass `domains:[\"x.com\"]` (routed to sources that support X). For real-time X timelines or login-required site search, use the `browser` tool and inspect JSON APIs via `traffic_query`/`traffic_get`. 该工具会访问公网搜索服务，不受项目授权范围限制。"
     }
 
     fn input_schema(&self) -> Value {
@@ -356,6 +361,12 @@ mod tests {
     fn schema_permissions_and_validate_input() {
         let t = WebSearchTool::new();
         assert_eq!(t.name(), "web_search");
+        assert!(
+            t.description()
+                .contains("该工具会访问公网搜索服务，不受项目授权范围限制。"),
+            "{}",
+            t.description()
+        );
         assert!(t.is_read_only(&json!({})));
         assert!(t.is_concurrency_safe(&json!({})));
         assert!(!t.should_defer());
@@ -408,7 +419,12 @@ mod tests {
         let res = sample_response(25);
         let out = format_search_output("test query", 30, &res, 1_800, &dir);
         assert!(out.chars().count() <= 1_800);
-        assert!(out.starts_with("Search: \"test query\" via parallel (42ms, mode=failover), 25 results"));
+        assert!(
+            out.starts_with(
+                "该工具会访问公网搜索服务，不受项目授权范围限制。\n\nSearch: \"test query\" via parallel (42ms, mode=failover), 25 results"
+            ),
+            "{out}"
+        );
         assert!(out.contains("[1] Result 0"));
         assert!(out.contains("(date unknown)"));
         assert!(out.contains("Notes:\n- exa ignored domain filter (matched 0/5)"));

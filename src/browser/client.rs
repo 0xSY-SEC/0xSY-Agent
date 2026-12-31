@@ -288,6 +288,25 @@ impl SidecarClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, BrowserError> {
+        self.request_cancellable(method, params, timeout, None, None).await
+    }
+
+    /// Like [`Self::request`], but races the write/response against a cooperative `cancel`
+    /// flag. When the flag is set before the sidecar answers, the pending entry is removed,
+    /// a best-effort `cancel` RPC naming this request id (and optional owner) is sent so the
+    /// sidecar stops the in-flight operation without killing Chrome or affecting other tabs,
+    /// and [`BrowserError::Cancelled`] is returned promptly.
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<Arc<AtomicBool>>,
+        owner: Option<&str>,
+    ) -> Result<Value, BrowserError> {
+        if crate::browser::cancel_requested(cancel.as_ref()) {
+            return Err(BrowserError::Cancelled);
+        }
         if !self.is_alive() {
             return Err(BrowserError::Transport(format!(
                 "browser sidecar is not running{}",
@@ -311,7 +330,7 @@ impl SidecarClient {
         let line_bytes = line.into_bytes();
 
         let write_timeout = timeout.min(Duration::from_secs(15)).max(Duration::from_millis(1));
-        let write_result = tokio::time::timeout(write_timeout, async {
+        let write_future = tokio::time::timeout(write_timeout, async {
             let mut guard = self.stdin.lock().await;
             match guard.as_mut() {
                 Some(stdin) => {
@@ -320,8 +339,22 @@ impl SidecarClient {
                 }
                 None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin closed")),
             }
-        })
-        .await;
+        });
+        tokio::pin!(write_future);
+        let write_result = match cancel.as_ref() {
+            Some(flag) => {
+                tokio::select! {
+                    biased;
+                    _ = crate::providers::llm::wait_for_cancel(Arc::clone(flag)) => {
+                        self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                        self.send_cancel_best_effort(id, owner).await;
+                        return Err(BrowserError::Cancelled);
+                    }
+                    result = &mut write_future => result,
+                }
+            }
+            None => write_future.await,
+        };
 
         match write_result {
             Ok(Ok(())) => {}
@@ -341,7 +374,23 @@ impl SidecarClient {
             }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        let response_future = tokio::time::timeout(timeout, rx);
+        tokio::pin!(response_future);
+        let response = match cancel.as_ref() {
+            Some(flag) => {
+                tokio::select! {
+                    biased;
+                    _ = crate::providers::llm::wait_for_cancel(Arc::clone(flag)) => {
+                        self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                        self.send_cancel_best_effort(id, owner).await;
+                        return Err(BrowserError::Cancelled);
+                    }
+                    result = &mut response_future => result,
+                }
+            }
+            None => response_future.await,
+        };
+        let result = match response {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
@@ -364,7 +413,41 @@ impl SidecarClient {
                     .await;
                 Err(err)
             }
+        };
+        if crate::browser::cancel_requested(cancel.as_ref())
+            && matches!(&result, Err(BrowserError::Rpc(message)) if message.to_ascii_lowercase().contains("cancel"))
+        {
+            return Err(BrowserError::Cancelled);
         }
+        result
+    }
+
+    /// Send a best-effort `cancel` RPC targeting one in-flight request id (with the owning
+    /// agent when known). The response is intentionally not awaited (the new id has no
+    /// pending waiter); failures are ignored so cancellation always returns promptly.
+    async fn send_cancel_best_effort(&self, request_id: u64, owner: Option<&str>) {
+        if !self.is_alive() {
+            return;
+        }
+        let cancel_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut params = json!({ "request_id": request_id });
+        if let Some(owner) = owner.map(str::trim).filter(|value| !value.is_empty()) {
+            params["owner"] = json!(owner);
+        }
+        let message = json!({"id": cancel_id, "method": "cancel", "params": params});
+        let Ok(mut line) = serde_json::to_string(&message) else {
+            return;
+        };
+        line.push('\n');
+        let line_bytes = line.into_bytes();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut guard = self.stdin.lock().await;
+            if let Some(stdin) = guard.as_mut() {
+                let _ = stdin.write_all(&line_bytes).await;
+                let _ = stdin.flush().await;
+            }
+        })
+        .await;
     }
 
     /// Graceful-first teardown: close stdin (EOF triggers sidecar cleanup), send SIGTERM on

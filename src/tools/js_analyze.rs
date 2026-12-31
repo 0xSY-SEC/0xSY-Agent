@@ -16,9 +16,10 @@
 //! The model-facing result is a compact JSON summary (<= 8 KiB target) that never contains
 //! raw secret values.
 
+use crate::assets::{AssetDraft, AssetKind, AssetSource, AssetSourceRecord, now_unix_ms};
 use crate::blackboard::{self, Blackboard, BlackboardKind, BlackboardPost};
 use crate::browser::policy::{BrowserPolicyConfig, canonicalize_url};
-use crate::browser::{BrowserPool, resolve_pool_for_tool};
+use crate::browser::{BrowserPool, resolve_pool_for_tool_scoped};
 use crate::core::events::AgentEvent;
 use crate::fetch::http::{CHROME_UA, decode_text, redact_url};
 use crate::jsintel::eval::{category_tag, extract_chunk_urls};
@@ -65,6 +66,9 @@ const ACTIONS: &[&str] = &[
     "fingerprints",
     "chunks",
     "favicon_hash",
+    // Batch entry-page mode: fetch each entry page, then its referenced JS bundles, analyze
+    // them, and write results to both the sitemap and the asset data layer.
+    "batch",
 ];
 
 const MAX_SCRIPTS_DEFAULT: usize = 40;
@@ -131,6 +135,9 @@ impl JsAnalyzeTool {
 struct AnalyzeInput {
     action: String,
     url: Option<String>,
+    /// Additional entry pages for `action="batch"` (each page's referenced JS is fetched and
+    /// analyzed; max 10 pages).
+    urls: Vec<String>,
     script_url: Option<String>,
     use_captured_js: bool,
     include_unassigned: bool,
@@ -211,6 +218,30 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
     };
     let url = opt_string(obj, "url")?;
     let script_url = opt_string(obj, "script_url")?;
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(value) = obj.get("urls").filter(|v| !v.is_null()) {
+        let Some(arr) = value.as_array() else {
+            return Err("`urls` must be an array of http(s) URLs".to_string());
+        };
+        if arr.len() > 10 {
+            return Err("`urls` accepts at most 10 entry pages".to_string());
+        }
+        for item in arr {
+            let raw = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`urls` must be an array of http(s) URLs".to_string())?;
+            let parsed = Url::parse(raw)
+                .map_err(|e| format!("`urls` entry is not a valid URL: {e}"))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err("`urls` entries must be http(s) URLs".to_string());
+            }
+            if !urls.iter().any(|u| u == raw) {
+                urls.push(raw.to_string());
+            }
+        }
+    }
     for (key, value) in [("url", &url), ("script_url", &script_url)] {
         if let Some(raw) = value {
             let parsed = Url::parse(raw)
@@ -220,7 +251,12 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
             }
         }
     }
-    let use_captured_js = opt_bool(obj, "use_captured_js", true)?;
+    // Batch mode starts from explicit entry pages; captured-JS inclusion defaults off unless the
+    // caller explicitly asks for it.
+    let use_captured_js = match obj.get("use_captured_js").filter(|v| !v.is_null()) {
+        Some(_) => opt_bool(obj, "use_captured_js", true)?,
+        None => action != "batch",
+    };
     let include_unassigned = opt_bool(obj, "include_unassigned", false)?;
     let fetch_missing_chunks = opt_bool(obj, "fetch_missing_chunks", true)?;
     let persist = opt_bool(obj, "persist", true)?;
@@ -276,15 +312,19 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
     if action == "favicon_hash" && url.is_none() && script_url.is_none() {
         return Err("`favicon_hash` requires `url` (or `script_url`)".to_string());
     }
+    if action == "batch" && url.is_none() && urls.is_empty() {
+        return Err("`batch` requires `url` or `urls` (one or more entry pages)".to_string());
+    }
     if action != "favicon_hash"
         && !use_captured_js
         && url.is_none()
+        && urls.is_empty()
         && script_url.is_none()
         && dir.is_none()
         && traffic_ids.is_empty()
     {
         return Err(
-            "no JS source specified: pass `url`, `script_url`, `dir`, `traffic_id(s)` or keep `use_captured_js` enabled"
+            "no JS source specified: pass `url`, `urls`, `script_url`, `dir`, `traffic_id(s)` or keep `use_captured_js` enabled"
                 .to_string(),
         );
     }
@@ -292,6 +332,7 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
     Ok(AnalyzeInput {
         action,
         url,
+        urls,
         script_url,
         use_captured_js,
         include_unassigned,
@@ -325,12 +366,17 @@ impl Tool for JsAnalyzeTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["analyze", "extract_endpoints", "secrets", "fingerprints", "chunks", "favicon_hash"],
-                    "description": "analyze=全量分析(默认)；favicon_hash=计算目标 favicon 的 FOFA mmh3 hash"
+                    "enum": ["analyze", "extract_endpoints", "secrets", "fingerprints", "chunks", "favicon_hash", "batch"],
+                    "description": "analyze=全量分析(默认)；batch=给定入口页面批量抓取页面引用的 JS 并分析（结果同时写入路径图与资产库）；favicon_hash=计算目标 favicon 的 FOFA mmh3 hash"
                 },
-                "url": { "type": "string", "description": "目标页面 URL（下载 HTML 提取 script src 与 chunk 映射）" },
+                "url": { "type": "string", "description": "目标页面 URL（下载 HTML 提取 script src 与 chunk 映射；batch 模式必填 url 或 urls）" },
+                "urls": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "batch 模式的多个入口页面 URL（最多 10 个；与 url 可同时使用）"
+                },
                 "script_url": { "type": "string", "description": "直接分析的单个 JS URL（可选，与 url 可同时使用）" },
-                "use_captured_js": { "type": "boolean", "description": "是否包含当前会话/项目已抓取的 JS（默认 true）" },
+                "use_captured_js": { "type": "boolean", "description": "是否包含当前会话/项目已抓取的 JS（默认 true；batch 模式默认 false）" },
                 "include_unassigned": { "type": "boolean", "description": "是否包含当前会话中未归属（project_id=null，如手动接管标签页）的抓包 JS/流量条目（默认 false）" },
                 "traffic_id": { "type": "integer", "minimum": 0, "description": "指定单个流量条目 id（JS 响应体）" },
                 "traffic_ids": {
@@ -372,12 +418,18 @@ impl Tool for JsAnalyzeTool {
             Ok(args) => args,
             Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
         };
-        let pool = resolve_pool_for_tool(
+        let pool = match resolve_pool_for_tool_scoped(
             self.pool.as_ref(),
             ctx.tools.as_ref(),
             &ctx.cwd,
             &ctx.tool_output_dir,
-        );
+            ctx.session_id.as_deref(),
+            ctx.project_id.as_deref(),
+            ctx.traffic.is_some(),
+        ) {
+            Ok(pool) => pool,
+            Err(err) => return Ok(ToolResult::error(format!("js_analyze: {err}"))),
+        };
         let policy = pool.policy_config();
         let inter_scope = load_project_scope(ctx);
 
@@ -601,27 +653,58 @@ impl Tool for JsAnalyzeTool {
             }
         }
 
-        // 5. Remote page HTML.
-        if !cancelled
-            && let Some(page_url) = args.url.as_deref()
-        {
-            match collect_remote_page(
-                page_url,
-                &args,
-                &policy,
-                scope_ref,
-                &mut collector,
-                cancel_flag.clone(),
-            )
-            .await
-            {
-                Ok(_origin) => {
-                    if is_cancelled(cancel_flag.as_deref()) {
-                        cancelled = true;
-                    }
+        // 5. Remote page HTML (single `url`, plus any `urls` entry pages for batch mode).
+        let mut pages_fetched = 0usize;
+        if !cancelled {
+            let mut page_urls: Vec<String> = Vec::new();
+            if let Some(u) = args.url.as_deref() {
+                page_urls.push(u.to_string());
+            }
+            for u in &args.urls {
+                if !page_urls.iter().any(|existing| existing == u) {
+                    page_urls.push(u.clone());
                 }
-                Err(msg) if msg == CANCELLED_FETCH => cancelled = true,
-                Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
+            }
+            for page_url in page_urls {
+                if is_cancelled(cancel_flag.as_deref()) {
+                    cancelled = true;
+                    break;
+                }
+                match collect_remote_page(
+                    &page_url,
+                    &args,
+                    &policy,
+                    scope_ref,
+                    &mut collector,
+                    cancel_flag.clone(),
+                )
+                .await
+                {
+                    Ok(_origin) => {
+                        pages_fetched += 1;
+                        if is_cancelled(cancel_flag.as_deref()) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    Err(msg) if msg == CANCELLED_FETCH => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(msg) if args.action == "batch"
+                        && !msg.contains("out of scope")
+                        && !msg.contains("blocked by policy") =>
+                    {
+                        // Batch mode keeps going with the remaining entry pages on ordinary
+                        // HTTP/network failures; scope/policy rejections always fail the call.
+                        collector.notes.push(format!(
+                            "entry page failed: {}",
+                            redact_url(&page_url)
+                        ));
+                        collector.notes.push(msg);
+                    }
+                    Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
+                }
             }
         }
 
@@ -768,6 +851,118 @@ impl Tool for JsAnalyzeTool {
             }
         }
 
+        // 9b. Persist extracted endpoints / domains / IPs to the asset data layer.
+        let mut assets_written = 0usize;
+        if args.persist && !cancelled {
+            let asset_store = pool.assets_store();
+            let mut written_ids: HashSet<u64> = HashSet::new();
+            let now = now_unix_ms();
+            for (script, report) in &per_script {
+                let origin_host = host_of(&script.origin).trim().to_ascii_lowercase();
+                for ep in report.endpoints.iter().filter(|e| !e.asset) {
+                    let value = if ep.resolved_url.starts_with("http://")
+                        || ep.resolved_url.starts_with("https://")
+                    {
+                        ep.resolved_url.clone()
+                    } else if !script.origin.trim().is_empty() && ep.path.starts_with('/') {
+                        format!("{}{}", script.origin.trim_end_matches('/'), ep.path)
+                    } else if !ep.path.trim().is_empty() {
+                        ep.path.clone()
+                    } else {
+                        continue;
+                    };
+                    let mut attrs = Map::new();
+                    attrs.insert("path".to_string(), json!(ep.path));
+                    if let Some(method) = ep.method.as_deref().filter(|m| !m.trim().is_empty()) {
+                        attrs.insert("method".to_string(), json!(method));
+                    }
+                    if !ep.category_tag.trim().is_empty() {
+                        attrs.insert("category_tag".to_string(), json!(ep.category_tag));
+                    }
+                    if !ep.confidence.trim().is_empty() {
+                        attrs.insert("confidence".to_string(), json!(ep.confidence));
+                    }
+                    attrs.insert("script_url".to_string(), json!(script.url));
+                    if !ep.param_hints.is_empty() {
+                        attrs.insert("param_hints".to_string(), json!(ep.param_hints));
+                    }
+                    let draft = AssetDraft::new(
+                        AssetKind::Endpoint,
+                        value,
+                        AssetSourceRecord {
+                            source: AssetSource::JsAnalysis,
+                            detail: Some(script.url.clone()),
+                            queried_at: now,
+                            summary: format!("js_analyze endpoint {}", ep.path),
+                        },
+                    )
+                    .with_owner(project_id.clone(), session_id.clone())
+                    .with_attributes(attrs);
+                    if let Some(node) = asset_store.upsert(draft) {
+                        written_ids.insert(node.id);
+                    }
+                }
+                for d in &report.domains {
+                    let host = d.host.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if host.is_empty() {
+                        continue;
+                    }
+                    let kind = if !origin_host.is_empty() && host == origin_host {
+                        AssetKind::Domain
+                    } else {
+                        AssetKind::Subdomain
+                    };
+                    let mut attrs = Map::new();
+                    attrs.insert("in_scope".to_string(), json!(d.in_scope));
+                    if !d.source.trim().is_empty() {
+                        attrs.insert("source".to_string(), json!(d.source));
+                    }
+                    let draft = AssetDraft::new(
+                        kind,
+                        host,
+                        AssetSourceRecord {
+                            source: AssetSource::JsAnalysis,
+                            detail: Some(script.url.clone()),
+                            queried_at: now,
+                            summary: format!("js_analyze domain {}", d.host),
+                        },
+                    )
+                    .with_owner(project_id.clone(), session_id.clone())
+                    .with_attributes(attrs);
+                    if let Some(node) = asset_store.upsert(draft) {
+                        written_ids.insert(node.id);
+                    }
+                }
+            }
+            for ip in &merged.ips {
+                if ip.ip.trim().is_empty() {
+                    continue;
+                }
+                let mut attrs = Map::new();
+                attrs.insert("in_scope".to_string(), json!(ip.in_scope));
+                attrs.insert("private".to_string(), json!(ip.private));
+                if !ip.script_url.trim().is_empty() {
+                    attrs.insert("script_url".to_string(), json!(ip.script_url));
+                }
+                let draft = AssetDraft::new(
+                    AssetKind::Ip,
+                    ip.ip.clone(),
+                    AssetSourceRecord {
+                        source: AssetSource::JsAnalysis,
+                        detail: (!ip.script_url.trim().is_empty()).then(|| ip.script_url.clone()),
+                        queried_at: now,
+                        summary: "js_analyze ip literal".to_string(),
+                    },
+                )
+                .with_owner(project_id.clone(), session_id.clone())
+                .with_attributes(attrs);
+                if let Some(node) = asset_store.upsert(draft) {
+                    written_ids.insert(node.id);
+                }
+            }
+            assets_written = written_ids.len();
+        }
+
         // 10. Persist intel to the blackboard + topology.
         let mut traffic_by_url: HashMap<String, u64> = HashMap::new();
         for (script, _) in &per_script {
@@ -908,6 +1103,8 @@ impl Tool for JsAnalyzeTool {
             "subdomains_in_scope": subdomains_in_scope,
             "subdomains_out_of_scope_count": out_of_scope_hosts.len(),
             "sitemap_endpoints_added": sitemap_endpoints_added,
+            "assets_written": assets_written,
+            "pages_fetched": pages_fetched,
             "blackboard_saved": blackboard_saved,
             "topology_updated": topology_updated,
             "topology_nodes_added": topology_nodes_added,
@@ -2909,12 +3106,17 @@ mod tests {
 
     fn pool_for(dir: &Path, traffic: Arc<TrafficStore>) -> Arc<BrowserPool> {
         let _ = std::fs::create_dir_all(dir);
-        Arc::new(BrowserPool::new(
+        let pool = Arc::new(BrowserPool::new(
             BrowserManagerConfig::default(),
             traffic,
             dir.join("profiles"),
             dir.join("screenshots"),
-        ))
+        ));
+        // Tests install an in-memory asset store so js_analyze asset writes stay isolated.
+        let _ = pool.install_assets_store(Arc::new(crate::assets::AssetStore::new(
+            crate::assets::AssetStoreConfig::default(),
+        )));
+        pool
     }
 
     fn parent_ctx(dir: &Path, session: &str, depth: u32, caller: &str) -> ToolContext {
@@ -2952,12 +3154,14 @@ mod tests {
                 "secrets",
                 "fingerprints",
                 "chunks",
-                "favicon_hash"
+                "favicon_hash",
+                "batch"
             ])
         );
         for key in [
             "action",
             "url",
+            "urls",
             "script_url",
             "use_captured_js",
             "include_unassigned",
@@ -3463,6 +3667,9 @@ fetch("/system/user/list");"#
             dir.path().join("profiles"),
             dir.path().join("screenshots"),
         ));
+        let _ = pool.install_assets_store(Arc::new(crate::assets::AssetStore::new(
+            crate::assets::AssetStoreConfig::default(),
+        )));
         let tool = JsAnalyzeTool::with_pool(Arc::clone(&pool));
         let ctx = parent_ctx(dir.path(), "sess-remote", 0, "main");
         let res = tool
@@ -4103,5 +4310,126 @@ function login() {{ return fetch("/api/auth/login"); }}
             "js_analyze domain lost: {:?}",
             stored.nodes
         );
+    }
+
+    #[tokio::test]
+    async fn batch_action_fetches_page_scripts_and_writes_sitemap_and_assets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let (status, ctype, body): (&str, &str, &str) = match path.as_str() {
+                        "/entry" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><script src="/bundle.js"></script>"#,
+                        ),
+                        "/bundle.js" => (
+                            "200 OK",
+                            "application/javascript",
+                            r#"const apiBase = "https://api.batch.test/v1"; fetch("/from-batch"); const ext = "https://other.test/x";"#,
+                        ),
+                        _ => ("404 Not Found", "text/plain", "not found"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let dir = TempDir::new("js-analyze-batch");
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let pool = Arc::new(BrowserPool::new(
+            BrowserManagerConfig { policy, ..Default::default() },
+            traffic,
+            dir.path().join("profiles"),
+            dir.path().join("screenshots"),
+        ));
+        let asset_store = Arc::new(crate::assets::AssetStore::new(crate::assets::AssetStoreConfig::default()));
+        let _ = pool.install_assets_store(Arc::clone(&asset_store));
+        let tool = JsAnalyzeTool::with_pool(Arc::clone(&pool));
+        let ctx = parent_ctx(dir.path(), "sess-batch", 0, "main");
+        let res = tool
+            .call(
+                json!({"action": "batch", "url": format!("{base}/entry"), "fetch_missing_chunks": false}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["action"], "batch");
+        assert_eq!(value["scripts_analyzed"], 1, "{}", res.content);
+        assert_eq!(value["pages_fetched"], 1, "{}", res.content);
+        assert!(value["sitemap_endpoints_added"].as_u64().unwrap() >= 1, "{}", res.content);
+        assert!(value["assets_written"].as_u64().unwrap() >= 2, "{}", res.content);
+
+        let store = pool.sitemap_store();
+        let summaries = store.site_summaries_filtered(None, Some("sess-batch"), None, None);
+        let summary = summaries.iter().find(|s| s.origin == base).expect("batch site in sitemap");
+        let eps = store.site_endpoints_snapshot(&summary.site_key);
+        assert!(
+            eps.iter().any(|e| e.path == "/from-batch"),
+            "missing /from-batch in {:?}",
+            eps.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+        );
+        let (assets, _) = asset_store.list(&crate::assets::AssetFilter {
+            session_id: Some("sess-batch".into()),
+            limit: 100,
+            ..Default::default()
+        });
+        assert!(
+            assets.iter().any(|a| a.kind == crate::assets::AssetKind::Endpoint && a.value.contains("/from-batch")),
+            "{assets:?}"
+        );
+        let sub = assets
+            .iter()
+            .find(|a| a.kind == crate::assets::AssetKind::Subdomain && a.value == "api.batch.test")
+            .expect("subdomain asset from batch JS");
+        assert_eq!(sub.sources[0].source, crate::assets::AssetSource::JsAnalysis);
+        let endpoint_count = assets.iter().filter(|a| a.kind == crate::assets::AssetKind::Endpoint).count();
+
+        // Out-of-scope batch entry page is rejected before any fetch and writes no assets.
+        let scoped_ctx = crate::tools::contract::tool_ctx_with_test_scope(
+            ctx.clone(),
+            crate::scope::ScopePolicy {
+                domains: vec!["allowed.test".into()],
+                ..Default::default()
+            },
+        );
+        let res = tool
+            .call(
+                json!({"action": "batch", "url": format!("{base}/entry"), "fetch_missing_chunks": false}),
+                &scoped_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert!(res.content.contains("out of scope"), "{}", res.content);
+        let (assets_after, _) = asset_store.list(&crate::assets::AssetFilter {
+            session_id: Some("sess-batch".into()),
+            kind: Some(crate::assets::AssetKind::Endpoint),
+            limit: 100,
+            ..Default::default()
+        });
+        assert_eq!(assets_after.len(), endpoint_count, "rejected batch must not write assets");
     }
 }

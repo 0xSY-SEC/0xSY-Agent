@@ -44,6 +44,9 @@ pub struct BrowserManagerConfig {
     pub extra_env: Vec<(String, String)>,
     /// Chrome user data directory (`start` `user_data_dir`; `None` -> sidecar temp profile).
     pub user_data_dir: Option<PathBuf>,
+    /// Sidecar-managed profiles root (`start` `profiles_root`): only directories inside this
+    /// root may receive the `.oxsy-sidecar-profile` marker for legacy-profile cleanup.
+    pub profiles_root: Option<PathBuf>,
     /// Pool instance key used to tag traffic (`instance_key` on TrafficSummary).
     pub instance_key: Option<String>,
     /// Session id used to tag traffic (`session_id` on TrafficSummary).
@@ -81,6 +84,7 @@ impl Default for BrowserManagerConfig {
             launch_argv: None,
             extra_env: Vec::new(),
             user_data_dir: None,
+            profiles_root: None,
             instance_key: None,
             session_id: None,
             project_id: None,
@@ -111,6 +115,7 @@ impl BrowserManagerConfig {
             launch_argv: None,
             extra_env: Vec::new(),
             user_data_dir: None,
+            profiles_root: None,
             instance_key: None,
             session_id: None,
             project_id: None,
@@ -174,6 +179,8 @@ struct Inner {
     cdp_url: Option<String>,
     /// Scope policy last confirmed on the running sidecar (`None` = no scope enforced).
     scope_sent: Option<crate::scope::ScopePolicy>,
+    /// URL/SSRF policy last confirmed on the running sidecar (`block_private`, allow/block lists).
+    policy_sent: Option<crate::browser::policy::BrowserPolicyConfig>,
 }
 
 /// Stateful browser session manager (per `oxsy web` process, or a process-wide default in CLI).
@@ -185,6 +192,8 @@ pub struct BrowserManager {
     project_id: Arc<StdMutex<Option<String>>>,
     /// Live project/session scope forwarded to the sidecar (BUG-26).
     scope: Arc<StdMutex<Option<crate::scope::ScopePolicy>>>,
+    /// Live URL/SSRF policy (updated by `PUT /api/config`; pushed to the sidecar on next request).
+    policy: Arc<StdMutex<crate::browser::policy::BrowserPolicyConfig>>,
     status: Arc<StdMutex<CachedStatus>>,
     inner: AsyncMutex<Inner>,
     screencast_tx: tokio::sync::broadcast::Sender<Value>,
@@ -217,11 +226,13 @@ impl BrowserManager {
     pub fn with_traffic_store(config: BrowserManagerConfig, traffic: Arc<TrafficStore>) -> Self {
         let project_id = Arc::new(StdMutex::new(config.project_id.clone()));
         let scope = Arc::new(StdMutex::new(config.scope.clone()));
+        let policy = Arc::new(StdMutex::new(config.policy.clone()));
         Self {
             config,
             traffic,
             project_id,
             scope,
+            policy,
             status: Arc::new(StdMutex::new(CachedStatus {
                 running: false,
                 url: None,
@@ -235,6 +246,7 @@ impl BrowserManager {
                 started: false,
                 cdp_url: None,
                 scope_sent: None,
+                policy_sent: None,
             }),
             screencast_tx: tokio::sync::broadcast::channel(128).0,
             control_tx: tokio::sync::watch::channel("agent".to_string()).0,
@@ -284,6 +296,16 @@ impl BrowserManager {
         self.scope.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Current URL/SSRF policy (pre-checks and sidecar enforcement).
+    pub fn policy_config(&self) -> crate::browser::policy::BrowserPolicyConfig {
+        self.policy.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Replace the live URL/SSRF policy; the next sidecar request pushes it via `set_policy`.
+    pub fn set_policy_config(&self, policy: crate::browser::policy::BrowserPolicyConfig) {
+        *self.policy.lock().unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
     pub fn screenshot_dir(&self) -> &Path {
         &self.config.screenshot_dir
     }
@@ -321,6 +343,7 @@ impl BrowserManager {
         inner.started = false;
         inner.cdp_url = None;
         inner.scope_sent = None;
+        inner.policy_sent = None;
         {
             let mut s = self.status.lock().unwrap_or_else(|p| p.into_inner());
             s.running = false;
@@ -536,6 +559,24 @@ impl BrowserManager {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, BrowserError> {
+        self.request_cancellable(method, params, timeout, None).await
+    }
+
+    /// Like [`Self::request`], but observes a cooperative cancel flag across the whole call:
+    /// while waiting for the browser instance/sidecar to become ready and while waiting for
+    /// the sidecar to finish. Cancelling during startup drops the freshly spawned client
+    /// (terminating its process group); cancelling an in-flight RPC sends the sidecar a
+    /// request-id-scoped `cancel` without killing the browser or affecting other tabs.
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Value, BrowserError> {
+        if crate::browser::cancel_requested(cancel.as_ref()) {
+            return Err(BrowserError::Cancelled);
+        }
         if method == "act" && self.control_mode() == "human" {
             let action = params.get("action").and_then(Value::as_str).unwrap_or("");
             if action != "get_state" {
@@ -550,32 +591,54 @@ impl BrowserManager {
         // skips instances with in-flight work and `last_used_ms` is refreshed on completion.
         let _in_flight = self.begin_in_flight()?;
         self.touch_last_used();
-        let client = {
+        let prepare = async {
             let mut inner = self.inner.lock().await;
             self.ensure_started(&mut inner).await?;
             let desired_scope = self.scope();
-            if inner.started && inner.scope_sent != desired_scope {
-                // Scope changed while the sidecar is running: push the full policy tuple via
-                // `set_policy` (fail closed — never run a request under a stale policy).
+            let desired_policy = self.policy_config();
+            let policy_changed = inner.policy_sent.as_ref() != Some(&desired_policy);
+            if inner.started && (inner.scope_sent != desired_scope || policy_changed) {
+                // Scope or URL/SSRF policy changed while the sidecar is running: push the full
+                // policy tuple via `set_policy` (fail closed — never run a request under a
+                // stale policy).
                 let client = inner.client.clone().expect("ensure_started populated client");
-                let params = policy_update_params(&self.config.policy, desired_scope.as_ref());
+                let params = policy_update_params(&desired_policy, desired_scope.as_ref());
                 client
                     .request("set_policy", params, Duration::from_secs(10))
                     .await?;
                 inner.scope_sent = desired_scope;
+                inner.policy_sent = Some(desired_policy);
             }
-            inner.client.clone().expect("ensure_started populated client")
+            Ok::<Arc<SidecarClient>, BrowserError>(
+                inner.client.clone().expect("ensure_started populated client"),
+            )
+        };
+        let client = match crate::browser::wait_or_cancel(prepare, cancel.as_ref()).await {
+            Some(Ok(client)) => client,
+            Some(Err(err)) => return Err(err),
+            None => return Err(BrowserError::Cancelled),
         };
         let req_owner = params.get("owner").and_then(Value::as_str).map(str::to_string);
-        match client.request(method, params.clone(), timeout).await {
-            Ok(res) => match check_act_ok(res) {
-                Ok(value) => {
-                    self.after_success(&client, method, &value, req_owner.as_deref()).await;
-                    Ok(value)
+        match client
+            .request_cancellable(method, params.clone(), timeout, cancel.clone(), req_owner.as_deref())
+            .await
+        {
+            Ok(res) => {
+                if crate::browser::cancel_requested(cancel.as_ref()) {
+                    return Err(BrowserError::Cancelled);
                 }
-                Err(err) => Err(err),
-            },
+                match check_act_ok(res) {
+                    Ok(value) => {
+                        self.after_success(&client, method, &value, req_owner.as_deref()).await;
+                        Ok(value)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             Err(first_err) => {
+                if matches!(first_err, BrowserError::Cancelled) {
+                    return Err(first_err);
+                }
                 if !matches!(first_err, BrowserError::Transport(_)) {
                     if matches!(first_err, BrowserError::Timeout { .. }) {
                         if is_soft_timeout_method(method) {
@@ -597,6 +660,7 @@ impl BrowserManager {
                             inner.started = false;
                             inner.cdp_url = None;
                             inner.scope_sent = None;
+        inner.policy_sent = None;
                         }
                     }
                     return Err(first_err);
@@ -613,6 +677,7 @@ impl BrowserManager {
                         inner.started = false;
                         inner.cdp_url = None;
                         inner.scope_sent = None;
+        inner.policy_sent = None;
                         match self.ensure_started(&mut inner).await {
                             Ok(()) => Ok(inner.client.clone().expect("restarted client")),
                             Err(restart_err) => {
@@ -635,16 +700,27 @@ impl BrowserManager {
                     Ok(c) => c,
                     Err(e) => return Err(e),
                 };
-                match restarted_client.request(method, params, timeout).await {
-                    Ok(res) => match check_act_ok(res) {
-                        Ok(value) => {
-                            self.after_success(&restarted_client, method, &value, req_owner.as_deref())
-                                .await;
-                            Ok(value)
+                match restarted_client
+                    .request_cancellable(method, params, timeout, cancel.clone(), req_owner.as_deref())
+                    .await
+                {
+                    Ok(res) => {
+                        if crate::browser::cancel_requested(cancel.as_ref()) {
+                            return Err(BrowserError::Cancelled);
                         }
-                        Err(err) => Err(err),
-                    },
+                        match check_act_ok(res) {
+                            Ok(value) => {
+                                self.after_success(&restarted_client, method, &value, req_owner.as_deref())
+                                    .await;
+                                Ok(value)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
                     Err(second_err) => {
+                        if matches!(second_err, BrowserError::Cancelled) {
+                            return Err(second_err);
+                        }
                         let mut inner = self.inner.lock().await;
                         if inner
                             .client
@@ -656,6 +732,7 @@ impl BrowserManager {
                             inner.started = false;
                             inner.cdp_url = None;
                             inner.scope_sent = None;
+        inner.policy_sent = None;
                         }
                         let msg = format!(
                             "browser sidecar crashed and was restarted, but `{method}` still failed: {second_err}"
@@ -685,6 +762,25 @@ impl BrowserManager {
                 refresh_bindings_via_client(client, &self.tabs_snapshot, owner).await;
             }
         }
+    }
+
+    fn log_start_failure(&self, message: &str) {
+        let context = crate::logs::LogContext {
+            project_id: self.project_id(),
+            session_id: self.config.session_id.clone(),
+            task_id: None,
+        };
+        let summary: String = message.chars().take(300).collect();
+        crate::logs::log_system(
+            crate::logs::LogLevel::Error,
+            "browser_start_failed",
+            format!("浏览器启动失败：{summary}"),
+            &context,
+            json!({
+                "error": message,
+                "browser_dir": self.config.resolved_browser_dir().display().to_string(),
+            }),
+        );
     }
 
     fn mark_not_running(&self, error: Option<String>) {
@@ -740,6 +836,7 @@ impl BrowserManager {
         inner.started = false;
         inner.cdp_url = None;
         inner.scope_sent = None;
+        inner.policy_sent = None;
 
         let browser_dir = self.config.resolved_browser_dir();
         if self.config.launch_argv.is_none() {
@@ -753,6 +850,7 @@ impl BrowserManager {
                     browser_dir.display()
                 );
                 self.mark_not_running(Some(msg.clone()));
+                self.log_start_failure(&msg);
                 return Err(BrowserError::Unavailable(msg));
             }
         }
@@ -832,6 +930,7 @@ impl BrowserManager {
         let client = SidecarClient::spawn(&launch, on_notification, on_exit).map_err(|err| {
             let msg = format!("Failed to launch browser sidecar: {err}");
             self.mark_not_running(Some(msg.clone()));
+            self.log_start_failure(&msg);
             BrowserError::Transport(msg)
         })?;
 
@@ -853,6 +952,7 @@ impl BrowserManager {
                     browser_dir.display()
                 );
                 self.mark_not_running(Some(msg.clone()));
+                self.log_start_failure(&msg);
                 return Err(BrowserError::Transport(msg));
             }
         }
@@ -864,6 +964,7 @@ impl BrowserManager {
             );
             client.kill(&msg);
             self.mark_not_running(Some(msg.clone()));
+            self.log_start_failure(&msg);
             BrowserError::Transport(msg)
         })?;
         if let Some(udd) = &self.config.user_data_dir {
@@ -871,6 +972,7 @@ impl BrowserManager {
                 let msg = format!("Failed to create browser user_data_dir {}: {err}", udd.display());
                 client.terminate(&msg, Duration::from_secs(3)).await;
                 self.mark_not_running(Some(msg.clone()));
+                self.log_start_failure(&msg);
                 return Err(BrowserError::Transport(msg));
             }
         }
@@ -879,6 +981,11 @@ impl BrowserManager {
         let user_data_dir = self
             .config
             .user_data_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let profiles_root = self
+            .config
+            .profiles_root
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
         // Merge settings sensitive_data with OXSY_SECRET_<NAME> env (env wins). Never log values.
@@ -893,6 +1000,7 @@ impl BrowserManager {
         let upload_root = std::fs::canonicalize(&self.config.cwd)
             .unwrap_or_else(|_| self.config.cwd.clone());
         let scope = self.scope();
+        let policy = self.policy_config();
         let scope_value = match &scope {
             Some(policy) => serde_json::to_value(policy).unwrap_or(Value::Null),
             None => Value::Null,
@@ -901,15 +1009,16 @@ impl BrowserManager {
             "headless": self.config.headless,
             "cdp_url": self.config.cdp_url,
             "user_data_dir": user_data_dir,
+            "profiles_root": profiles_root,
             "screenshot_dir": screenshot_dir,
             "upload_root": upload_root,
             "capture_traffic": true,
             "script_max_body_bytes": self.config.traffic.script_max_body_bytes,
             "window_size": [1280, 800],
-            "allow_domains": self.config.policy.allow_domains,
-            "block_domains": self.config.policy.block_domains,
-            "block_private": self.config.policy.block_private,
-            "allow_metadata": self.config.policy.allow_metadata,
+            "allow_domains": &policy.allow_domains,
+            "block_domains": &policy.block_domains,
+            "block_private": policy.block_private,
+            "allow_metadata": policy.allow_metadata,
             "scope": scope_value,
             "sensitive_data": secrets,
             "max_tabs": max_tabs,
@@ -928,6 +1037,7 @@ impl BrowserManager {
                 inner.cdp_url = cdp_url.clone();
                 inner.started = true;
                 inner.scope_sent = scope;
+                inner.policy_sent = Some(policy);
                 inner.client = Some(client);
                 self.set_control_mode("agent");
                 {
@@ -954,6 +1064,7 @@ impl BrowserManager {
                     browser_dir.display()
                 );
                 self.mark_not_running(Some(msg.clone()));
+                self.log_start_failure(&msg);
                 Err(BrowserError::Transport(msg))
             }
         }

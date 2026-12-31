@@ -34,6 +34,7 @@ pub(crate) fn parse_cli_answer(raw: &str) -> CliAnswer {
 struct CliPrompterInner {
     interactive: bool,
     session_allows: Mutex<HashSet<String>>,
+    log_context: Mutex<crate::logs::LogContext>,
 }
 
 /// TTY / non-TTY permission prompter for `oxsy` headless and REPL modes.
@@ -49,8 +50,47 @@ impl CliPrompter {
             inner: Arc::new(CliPrompterInner {
                 interactive,
                 session_allows: Mutex::new(HashSet::new()),
+                log_context: Mutex::new(crate::logs::LogContext::default()),
             }),
         }
+    }
+
+    /// Attach the session/project/task context recorded on approval logs.
+    pub fn with_log_context(self, context: crate::logs::LogContext) -> Self {
+        *self
+            .inner
+            .log_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = context;
+        self
+    }
+
+    fn log_decision(
+        &self,
+        request: &PermissionRequest,
+        decision: &str,
+        approved: bool,
+        actor: &str,
+        reused: bool,
+    ) {
+        let context = self
+            .inner
+            .log_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        crate::logs::log_approval(
+            &context,
+            actor,
+            "cli",
+            &request.tool_name,
+            &request.summary,
+            &request.reason,
+            decision,
+            approved,
+            request.risk_request_id.as_deref(),
+            reused,
+        );
     }
 
     /// Build from the current process stdin TTY state.
@@ -88,9 +128,11 @@ impl CliPrompter {
         writer: &mut W,
     ) -> PermissionDecision {
         if self.is_session_allowed(&request.session_key) {
+            self.log_decision(request, "allow_session", true, "user", true);
             return PermissionDecision::Allow;
         }
         if !self.inner.interactive {
+            self.log_decision(request, "deny", false, "system", false);
             return PermissionDecision::Deny(format!(
                 "permission required for {}; denied (non-interactive)",
                 request.tool_name
@@ -101,6 +143,7 @@ impl CliPrompter {
             request.tool_name, request.reason, request.summary
         );
         if writer.write_all(prompt.as_bytes()).is_err() || writer.flush().is_err() {
+            self.log_decision(request, "deny", false, "system", false);
             return PermissionDecision::Deny(format!(
                 "permission required for {}; denied (prompt output failed)",
                 request.tool_name
@@ -108,20 +151,30 @@ impl CliPrompter {
         }
         let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => PermissionDecision::Deny(format!(
-                "permission required for {}; denied (no answer)",
-                request.tool_name
-            )),
+            Ok(0) | Err(_) => {
+                self.log_decision(request, "deny", false, "system", false);
+                PermissionDecision::Deny(format!(
+                    "permission required for {}; denied (no answer)",
+                    request.tool_name
+                ))
+            }
             Ok(_) => match parse_cli_answer(&line) {
-                CliAnswer::Allow => PermissionDecision::Allow,
-                CliAnswer::AllowSession => {
-                    self.allow_session_key(&request.session_key);
+                CliAnswer::Allow => {
+                    self.log_decision(request, "allow", true, "user", false);
                     PermissionDecision::Allow
                 }
-                CliAnswer::Deny => PermissionDecision::Deny(format!(
-                    "permission required for {}; denied by user",
-                    request.tool_name
-                )),
+                CliAnswer::AllowSession => {
+                    self.allow_session_key(&request.session_key);
+                    self.log_decision(request, "allow_session", true, "user", false);
+                    PermissionDecision::Allow
+                }
+                CliAnswer::Deny => {
+                    self.log_decision(request, "deny", false, "user", false);
+                    PermissionDecision::Deny(format!(
+                        "permission required for {}; denied by user",
+                        request.tool_name
+                    ))
+                }
             },
         }
     }
@@ -135,6 +188,7 @@ impl PermissionPrompter for CliPrompter {
                 reason,
                 summary: String::new(),
                 session_key: tool_name.to_string(),
+                risk_request_id: None,
             }),
             other => other,
         }
@@ -142,9 +196,11 @@ impl PermissionPrompter for CliPrompter {
 
     fn decide_request(&self, request: PermissionRequest) -> PermissionDecision {
         if self.is_session_allowed(&request.session_key) {
+            self.log_decision(&request, "allow_session", true, "user", true);
             return PermissionDecision::Allow;
         }
         if !self.inner.interactive {
+            self.log_decision(&request, "deny", false, "system", false);
             return PermissionDecision::Deny(format!(
                 "permission required for {}; denied (non-interactive)",
                 request.tool_name
@@ -169,6 +225,7 @@ mod tests {
             reason: "`bash` requires permission".to_string(),
             summary: "{\"command\":\"echo hi\"}".to_string(),
             session_key: key.to_string(),
+            risk_request_id: None,
         }
     }
 
@@ -274,5 +331,89 @@ mod tests {
             prompter.decide("bash", PermissionDecision::Ask("needs review".into())),
             PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
         );
+    }
+
+    #[tokio::test]
+    async fn approval_decisions_are_logged_with_context() {
+        let guard = crate::logs::test_support::GlobalLogGuard::new("cli-approval-log").await;
+        let prompter = CliPrompter::new(true).with_log_context(crate::logs::LogContext {
+            project_id: Some("proj-log".into()),
+            session_id: Some("sess-log".into()),
+            task_id: Some("task-log".into()),
+        });
+        let mut reader = Cursor::new(b"y\n".to_vec());
+        let mut writer = Vec::new();
+        assert_eq!(
+            prompter.decide_request_with_io(&request("bash:echo hi"), &mut reader, &mut writer),
+            PermissionDecision::Allow
+        );
+        let records = guard.store().recent();
+        let record = records
+            .iter()
+            .rev()
+            .find(|r| r.event == "approval" && r.session_id.as_deref() == Some("sess-log"))
+            .expect("approval decision must be logged");
+        assert_eq!(record.category, crate::logs::LogCategory::Pentest);
+        assert_eq!(record.project_id.as_deref(), Some("proj-log"));
+        assert_eq!(record.task_id.as_deref(), Some("task-log"));
+        assert_eq!(record.detail["decision"], "allow");
+        assert_eq!(record.detail["approved"], true);
+        assert_eq!(record.detail["channel"], "cli");
+    }
+
+    #[tokio::test]
+    async fn reused_session_allow_is_logged_with_reused_flag() {
+        let guard =
+            crate::logs::test_support::GlobalLogGuard::new("cli-approval-reuse").await;
+        let prompter = CliPrompter::new(true).with_log_context(
+            crate::logs::LogContext::new()
+                .with_project("proj-cli")
+                .with_session("sess-cli"),
+        );
+        let req = PermissionRequest {
+            tool_name: "bash".to_string(),
+            reason: "危险操作（高风险）：递归删除".to_string(),
+            summary: "{\"command\":\"rm -rf /tmp/x\"}".to_string(),
+            session_key: "risk:bash:high:delete:xyz".to_string(),
+            risk_request_id: Some("risk-cli-1".to_string()),
+        };
+        let mut reader = Cursor::new(b"a\n".to_vec());
+        let mut writer = Vec::new();
+        assert_eq!(
+            prompter.decide_request_with_io(&req, &mut reader, &mut writer),
+            PermissionDecision::Allow
+        );
+        // Same key via the request-aware async entry point: allowed without prompting and
+        // logged as a reused session allow.
+        assert_eq!(prompter.decide_request(req), PermissionDecision::Allow);
+
+        let records = guard.store().recent();
+        let first = records
+            .iter()
+            .find(|record| {
+                record.event == "approval"
+                    && record.detail["request_id"] == "risk-cli-1"
+                    && record.detail["decision"] == "allow_session"
+                    && record.detail.get("reused").is_none()
+            })
+            .expect("initial allow_session approval record");
+        assert_eq!(first.detail["channel"], "cli");
+        assert_eq!(first.detail["risk"], true);
+        let reused = records
+            .iter()
+            .rev()
+            .find(|record| {
+                record.event == "approval"
+                    && record.detail["request_id"] == "risk-cli-1"
+                    && record.detail["reused"] == true
+            })
+            .expect("reused session allow must be logged");
+        assert_eq!(reused.detail["decision"], "allow_session");
+        assert_eq!(reused.detail["request_id"], "risk-cli-1");
+        assert_eq!(reused.detail["risk"], true);
+        assert_eq!(reused.detail["actor"], "user");
+        assert_eq!(reused.detail["channel"], "cli");
+        assert_eq!(reused.project_id.as_deref(), Some("proj-cli"));
+        assert_eq!(reused.session_id.as_deref(), Some("sess-cli"));
     }
 }

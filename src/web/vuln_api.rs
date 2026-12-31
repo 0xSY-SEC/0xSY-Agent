@@ -296,9 +296,17 @@ async fn list_vulns(
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    let (project_id, session_id) = match super::api::validate_scope_filter(
+        &state,
+        clean_str(&query, "project_id").as_deref(),
+        clean_str(&query, "session_id").as_deref(),
+    ) {
+        Ok(values) => values,
+        Err(response) => return response,
+    };
     let filter = VulnFilter {
-        session_id: clean_str(&query, "session_id"),
-        project_id: clean_str(&query, "project_id"),
+        session_id,
+        project_id,
         unassigned,
         traffic_id,
         category,
@@ -595,6 +603,34 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         .session_id
         .clone()
         .or_else(|| snapshot.session_id.clone());
+    // A request session explicitly supplied by the caller is recorded under another project:
+    // reject attaching it to a finding in a different project (that would leak the record to
+    // the other session's scoped queries). The traffic entry's own session/project pair stays
+    // as recorded; only the caller-supplied `session_id` is checked.
+    if let (Some(session_id), Some(project_id)) = (
+        new.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        explicit_project
+            .as_deref()
+            .or_else(|| snapshot.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty())),
+    ) {
+        let owner = crate::session_meta::load(&state.session_dir, session_id)
+            .and_then(|meta| meta.project_id)
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        if let Some(owner) = owner
+            && owner != project_id
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "session_id `{session_id}` belongs to project `{owner}`, not `{project_id}`"
+                ),
+            );
+        }
+    }
     new.project_id = explicit_project
         .or_else(|| snapshot.project_id.clone())
         .or_else(|| {
@@ -796,13 +832,17 @@ async fn clear_vulns(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
     let store = state.browser_pool.vuln_store();
-    if all {
-        let deleted = store.clear();
-        return Json(json!({ "ok": true, "deleted": deleted })).into_response();
-    }
     let project_id = clean_str(&query, "project_id");
     let session_id = clean_str(&query, "session_id");
-    if project_id.is_none() && session_id.is_none() {
+    // `all` must stand alone: combining it with a scope silently ignored the scope and wiped
+    // every project's vulnerability records.
+    if all && (project_id.is_some() || session_id.is_some()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "`all=true` cannot be combined with `project_id` or `session_id`; pass `all=true` alone for a full clear or use a scoped filter without `all`",
+        );
+    }
+    if !all && project_id.is_none() && session_id.is_none() {
         return json_error(
             StatusCode::BAD_REQUEST,
             "refusing to delete all vulnerability records: specify `project_id` or `session_id`, or pass `all=true` to confirm",
@@ -824,7 +864,31 @@ async fn clear_vulns(
             format!("invalid `session_id` `{sid}`"),
         );
     }
-    let deleted = store.remove_matching(project_id.as_deref(), session_id.as_deref());
+    if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
+        let owner = state
+            .projects
+            .project_for_session(&state.session_dir, sid);
+        match owner.as_deref() {
+            Some(sp) if sp == pid => {}
+            Some(sp) => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{sp}`, not `{pid}`"),
+                );
+            }
+            None => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` does not belong to project `{pid}`"),
+                );
+            }
+        }
+    }
+    let deleted = if all {
+        store.clear()
+    } else {
+        store.remove_matching(project_id.as_deref(), session_id.as_deref())
+    };
     Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
@@ -835,7 +899,33 @@ async fn clear_vulns(
 /// hand-written PoCs are kept. Records without traffic detail keep their existing PoC, or get
 /// a minimal HTTP request packet when empty or still a legacy minimal curl and a `url` is
 /// known. Idempotent: a second call updates nothing.
-async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
+async fn backfill_vuln_pocs(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (project_id, session_id) = match super::api::validate_scope_filter(
+        &state,
+        clean_str(&query, "project_id").as_deref(),
+        clean_str(&query, "session_id").as_deref(),
+    ) {
+        Ok(values) => values,
+        Err(response) => return response,
+    };
+    let unassigned = match parse_query_bool(&query, "unassigned") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if project_id.is_none() && session_id.is_none() && !unassigned {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "refusing to backfill vulnerability PoCs without an ownership scope: pass `project_id` and/or `session_id`",
+        );
+    }
+    let scope = VulnScope {
+        project_id: if unassigned { None } else { project_id },
+        session_id,
+        unassigned,
+    };
     register_state_secrets(&state);
     let store = state.browser_pool.vuln_store();
     let traffic = Arc::clone(&state.traffic);
@@ -843,6 +933,10 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
     let mut minimal = 0usize;
     let mut skipped = 0usize;
     let updated = store.refresh_poc(|record| {
+        // Only records inside the requested ownership scope are touched.
+        if !scope.matches(record) {
+            return None;
+        }
         let raw_poc = record.poc.as_deref().unwrap_or("");
         let existing = record
             .poc
@@ -1146,6 +1240,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         }
@@ -2573,7 +2668,7 @@ mod tests {
             .unwrap();
 
         let app = router(state.clone());
-        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc?unassigned=true", json!({}))).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let v = body_json(&body);
         assert_eq!(v["ok"], true);
@@ -2620,7 +2715,7 @@ mod tests {
         assert_eq!(skipped.poc, None);
 
         // Idempotent: a second run fills nothing.
-        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc?unassigned=true", json!({}))).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body_json(&body)["updated"], 0);
     }
@@ -2664,7 +2759,7 @@ mod tests {
             )
             .unwrap();
         let app = router(state.clone());
-        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc?unassigned=true", json!({}))).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let v = body_json(&body);
         assert_eq!(v["updated"], 1, "{v}");
@@ -3002,5 +3097,368 @@ mod tests {
         assert_eq!(ev["action"], "update");
         assert_eq!(ev["item"]["id"], live.id, "proj-b record {} must not arrive", other.id);
         drop(body);
+    }
+
+    #[tokio::test]
+    async fn create_vuln_rejects_session_owned_by_another_project() {
+        let dir = TempDir::new("vuln-api-session-project-conflict");
+        let state = make_state(&dir);
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                scope: None,
+            })
+            .unwrap();
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                scope: None,
+            })
+            .unwrap();
+        let mut meta = crate::session_meta::SessionMeta::fresh(
+            "sess-owner-b",
+            "B session",
+            state.cwd.to_string_lossy().into_owned(),
+        );
+        meta.project_id = Some(proj_b.id.clone());
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        let app = router(state.clone());
+
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": "https://target.test/api/item?id=2",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "project_id": proj_a.id,
+                    "session_id": "sess-owner-b"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("belongs to project"), "{body}");
+        assert!(state.browser_pool.vuln_store().list(&crate::vulns::VulnFilter::default()).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_vulns_scope_matrix_rejects_conflicts_and_isolates_projects() {
+        let dir = TempDir::new("vuln-clear-scope-matrix");
+        let state = make_state(&dir);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln Clear A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap();
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln Clear B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap();
+        for (sid, pid) in [("sess-a", proj_a.id.as_str()), ("sess-b", proj_b.id.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "vuln clear session",
+                state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+        let store = state.browser_pool.vuln_store();
+        let (a1, _) = store
+            .add_or_update(
+                new_vuln(20_001, "sqli", Some(proj_a.id.as_str()), Some("sess-a")),
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+        let (b1, _) = store
+            .add_or_update(
+                new_vuln(20_002, "xss", Some(proj_b.id.as_str()), Some("sess-b")),
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+        let app = router(state.clone());
+
+        // Nothing specified -> 400 and nothing deleted.
+        let (st, _, body) = send(&app, delete("/api/vulns")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(store.len(), 2);
+
+        // all=true combined with project_id -> 400 and nothing deleted.
+        let (st, _, body) = send(
+            &app,
+            delete(&format!("/api/vulns?all=true&project_id={}", proj_a.id)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("cannot be combined"), "{body}");
+        assert_eq!(store.len(), 2);
+
+        // all=true combined with session_id -> 400 and nothing deleted.
+        let (st, _, body) = send(&app, delete("/api/vulns?all=true&session_id=sess-a")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("cannot be combined"), "{body}");
+        assert_eq!(store.len(), 2);
+
+        // Conflicting project_id/session_id -> 403 and nothing deleted.
+        let (st, _, body) = send(
+            &app,
+            delete(&format!(
+                "/api/vulns?project_id={}&session_id=sess-b",
+                proj_a.id
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(store.len(), 2);
+
+        // Project-scoped clear removes only that project's records.
+        let (st, _, body) = send(
+            &app,
+            delete(&format!("/api/vulns?project_id={}", proj_a.id)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v = body_json(&body);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["deleted"], 1, "{body}");
+        assert_eq!(store.len(), 1);
+        assert!(store.get(a1.id).is_none());
+        assert!(store.get(b1.id).is_some());
+
+        // all=true alone clears everything that remains.
+        let _ = store
+            .add_or_update(
+                new_vuln(20_003, "cmd_injection", Some(proj_a.id.as_str()), Some("sess-a")),
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+        assert_eq!(store.len(), 2);
+        let (st, _, body) = send(&app, delete("/api/vulns?all=true")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["deleted"], 2, "{body}");
+        assert_eq!(store.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_vulns_rejects_invalid_and_conflicting_scope_identifiers() {
+        let dir = TempDir::new("vuln-list-scope-validation");
+        let state = make_state(&dir);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln List A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Vuln List B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        for (sid, pid) in [("sess-a", proj_a.as_str()), ("sess-b", proj_b.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "vuln list scope session",
+                state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/api/vulns?project_id=../evil".to_string(), StatusCode::BAD_REQUEST),
+            ("/api/vulns?project_id=no-such-project".to_string(), StatusCode::BAD_REQUEST),
+            ("/api/vulns?session_id=bad%20id".to_string(), StatusCode::BAD_REQUEST),
+            (
+                format!("/api/vulns?project_id={proj_a}&session_id=sess-b"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (st, _, body) = send(&app, get(&uri)).await;
+            assert_eq!(st, expected, "{uri}: {body}");
+        }
+        for uri in [
+            format!("/api/vulns?project_id={proj_a}"),
+            format!("/api/vulns?session_id=sess-b"),
+            format!("/api/vulns?project_id={proj_a}&session_id=sess-a"),
+        ] {
+            let (st, _, body) = send(&app, get(&uri)).await;
+            assert_eq!(st, StatusCode::OK, "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_poc_requires_scope_and_only_updates_that_project() {
+        let dir = TempDir::new("vuln-backfill-scope");
+        let state = make_state(&dir);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Backfill A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Backfill B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        for (sid, pid) in [("sess-a", proj_a.as_str()), ("sess-b", proj_b.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "backfill scope session",
+                state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+        let store = state.browser_pool.vuln_store();
+        let add_manual = |url: &str, category: &str, project: Option<&str>| {
+            let tid = manual_traffic_id("GET", url, category, None);
+            store
+                .add_or_update(
+                    NewVuln {
+                        traffic_id: tid,
+                        category: category.into(),
+                        verdict: "suspected".into(),
+                        url: Some(url.to_string()),
+                        method: Some("GET".into()),
+                        path: Some("/x".into()),
+                        project_id: project.map(str::to_string),
+                        author: Some("manual".into()),
+                        ..Default::default()
+                    },
+                    TrafficSnapshot::default(),
+                )
+                .unwrap();
+            tid
+        };
+        let tid_a = add_manual("https://a.test/a", "sqli", Some(proj_a.as_str()));
+        let tid_b = add_manual("https://b.test/b", "sqli", Some(proj_b.as_str()));
+        let app = router(state.clone());
+
+        // Missing scope -> 400, no record modified.
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            store.list(&VulnFilter::default()).0.iter().all(|r| r.poc.is_none()),
+            "unscoped backfill must not modify any record"
+        );
+        // Conflicting session/project -> 403, no record modified.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                &format!(
+                    "/api/vulns/backfill-poc?project_id={proj_a}&session_id=sess-b"
+                ),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            store.list(&VulnFilter::default()).0.iter().all(|r| r.poc.is_none()),
+            "rejected backfill must not modify any record"
+        );
+
+        // Project A scope updates only project A's record.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                &format!("/api/vulns/backfill-poc?project_id={proj_a}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["updated"], 1, "{body}");
+        let records = store.list(&VulnFilter::default()).0;
+        assert!(
+            records
+                .iter()
+                .find(|r| r.traffic_id == tid_a)
+                .and_then(|r| r.poc.as_deref())
+                .is_some_and(|poc| poc.contains("Host: a.test")),
+            "project A record updated"
+        );
+        assert!(
+            records
+                .iter()
+                .find(|r| r.traffic_id == tid_b)
+                .is_some_and(|r| r.poc.is_none()),
+            "project B record must remain untouched"
+        );
+
+        // Project B scope updates project B's record only.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                &format!("/api/vulns/backfill-poc?project_id={proj_b}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["updated"], 1, "{body}");
+        let records = store.list(&VulnFilter::default()).0;
+        assert!(
+            records
+                .iter()
+                .find(|r| r.traffic_id == tid_b)
+                .and_then(|r| r.poc.as_deref())
+                .is_some_and(|poc| poc.contains("Host: b.test")),
+            "project B record updated"
+        );
     }
 }

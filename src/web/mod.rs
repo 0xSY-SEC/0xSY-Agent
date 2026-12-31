@@ -54,6 +54,8 @@ pub(crate) mod browser_api;
 mod config_api;
 mod files_api;
 pub mod events;
+mod intercepts_api;
+mod logs_api;
 pub mod mcp_api;
 pub mod project_api;
 pub(crate) mod runner;
@@ -212,7 +214,7 @@ fn session_project_strict(
 pub struct WebState {
     /// Effective runtime configuration (never exposed wholesale to clients). Guarded by a
     /// `RwLock` so `PUT /api/config` can hot-update whitelisted fields for subsequent runs.
-    pub config: RwLock<Config>,
+    pub config: Arc<RwLock<Config>>,
     /// Configuration resolved once at startup (used to decide whether the shared `llm`
     /// provider still matches the runtime configuration after a hot model update).
     pub(crate) startup_config: Config,
@@ -262,6 +264,10 @@ pub struct WebState {
     /// per-session [`runner::WebApprovalPrompter`] publishes `permission_request` SSE events
     /// and waits here; `POST /api/sessions/{id}/permission` resolves them.
     pub approvals: Arc<crate::permissions::ApprovalBroker>,
+    /// Log center store (`<OXSY_HOME>/logs` in production; tests inject an isolated store).
+    pub logs: Arc<crate::logs::LogStore>,
+    /// Per-project container environment manager (Docker lifecycle, network rules, builds).
+    pub project_env: Arc<crate::project_env::ProjectEnvManager>,
 }
 
 impl WebState {
@@ -279,6 +285,9 @@ impl WebState {
             .session_dir
             .clone()
             .unwrap_or_else(session::default_session_dir);
+        let project_env = Arc::new(crate::project_env::ProjectEnvManager::new(
+            crate::project_env::ProjectEnvConfig::from_app_config(&config, &session_dir),
+        ));
         let mut traffic_store = TrafficStore::new(TrafficConfig::from_config(&config));
         if config.traffic_persist {
             traffic_store = traffic_store.with_persist_path(default_traffic_persist_path());
@@ -312,7 +321,7 @@ impl WebState {
         // `~/.0xsy/sessions/usage/usage.jsonl`.
         let usage = crate::usage::UsageStore::open(crate::usage::usage_file_path(&session_dir));
         let state = Self {
-            config: RwLock::new(config),
+            config: Arc::new(RwLock::new(config)),
             startup_config,
             cwd,
             session_dir,
@@ -333,6 +342,8 @@ impl WebState {
             approvals: Arc::new(crate::permissions::ApprovalBroker::new(
                 crate::permissions::approval_timeout_from_env(),
             )),
+            logs: crate::logs::default_store(),
+            project_env,
         };
         // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
         // (idempotent; failures never block startup).
@@ -421,6 +432,15 @@ impl WebState {
         self
     }
 
+    /// Replace the project container environment manager (tests / custom deployments).
+    pub fn with_project_env_manager(
+        mut self,
+        manager: Arc<crate::project_env::ProjectEnvManager>,
+    ) -> Self {
+        self.project_env = manager;
+        self
+    }
+
     /// Override the provider factory used when a session switches models (tests).
     pub fn with_llm_factory(mut self, factory: LlmFactory) -> Self {
         self.llm_factory = Some(factory);
@@ -457,6 +477,12 @@ impl WebState {
         self
     }
 
+    /// Replace the log center store (tests inject a temp-dir store).
+    pub fn with_logs(mut self, logs: Arc<crate::logs::LogStore>) -> Self {
+        self.logs = logs;
+        self
+    }
+
     /// Effective directory served by the subagent transcript endpoint.
     pub fn transcript_dir(&self) -> PathBuf {
         self.transcript_dir
@@ -472,8 +498,25 @@ impl WebState {
             .clone()
     }
 
+    /// Shared handle to the live runtime configuration (providers re-read it before every
+    /// model request so hot-reloaded settings apply to the next request).
+    pub(crate) fn config_handle(&self) -> Arc<RwLock<Config>> {
+        Arc::clone(&self.config)
+    }
+
     /// Replace the effective runtime configuration (used by `PUT /api/config`).
     pub fn set_config(&self, config: Config) {
+        self.project_env.update_runtime_config(
+            config.project_env_enabled,
+            config.project_env_image.clone(),
+            config.project_env_idle_minutes,
+        );
+        // Browser pool settings that apply without a restart: policy (block_private, domains),
+        // headless mode for newly started instances, and the idle sweeper timeout.
+        self.browser_pool
+            .set_policy_config(crate::browser::policy::BrowserPolicyConfig::from(&config));
+        self.browser_pool.set_headless(config.browser_headless);
+        self.browser_pool.set_idle_timeout_ms(config.browser_idle_timeout_ms);
         *self
             .config
             .write()
@@ -1109,6 +1152,38 @@ fn is_obviously_cross_site_write(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 /// Whether `path` is an `/api/*` endpoint protected by the optional web access token.
+/// MCP management mutations (add / edit / delete / reconnect / enable / disable) require an
+/// access token even when the optional global token is not configured: otherwise anyone who
+/// can reach the Web API could persist an arbitrary `command` and have the platform start it.
+fn is_mcp_admin_mutation(method: &Method, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    if path == "/api/mcp/servers" {
+        return *method == Method::POST;
+    }
+    let Some(rest) = path.strip_prefix("/api/mcp/servers/") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    match *method {
+        Method::PATCH | Method::PUT | Method::DELETE => true,
+        Method::POST => rest.ends_with("/reconnect") || rest.ends_with("/toggle"),
+        _ => false,
+    }
+}
+
+/// Rejection when an MCP admin mutation arrives and no web access token is configured.
+fn mcp_admin_token_not_configured_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "MCP 管理接口需要访问令牌，但平台尚未配置访问令牌；请先配置访问令牌（OXSY_WEB_TOKEN 或 <OXSY_HOME>/web-token）后再调用"
+        })),
+    )
+        .into_response()
+}
+
 /// Health-check probes (`/api/health*`) and non-API/static paths are exempt.
 fn path_requires_web_token(path: &str) -> bool {
     if !(path == "/api" || path.starts_with("/api/")) {
@@ -1339,6 +1414,11 @@ async fn cors_guard(
     }
 
     let auth_required = token.as_deref().filter(|expected| !expected.is_empty());
+    // MCP admin mutations must always be token-authenticated; when the platform has no token
+    // configured, fail closed with an explicit "configure a token first" message.
+    if auth_required.is_none() && is_mcp_admin_mutation(&method, req.uri().path()) {
+        return mcp_admin_token_not_configured_response();
+    }
     let query_token = query_token_candidate(&req);
     let query_token_valid = auth_required.is_some_and(|expected| {
         query_token
@@ -1444,6 +1524,66 @@ pub(crate) fn router_with_guard(
     }))
 }
 
+/// Validate the ownership query scope (`project_id` / `session_id`) on the asset list and
+/// export endpoints. Those handlers live in `crate::assets::http`, so the check is applied here
+/// as a narrow route middleware: unknown project or malformed session -> 400, a session that
+/// does not belong to the named project -> 403.
+async fn validate_asset_scope_middleware(
+    axum::extract::State(state): axum::extract::State<Arc<WebState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if req.method() == Method::GET && (path == "/api/assets" || path == "/api/assets/export") {
+        let query = req.uri().query().unwrap_or("");
+        let pairs: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let project_id = pairs
+            .get("project_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let session_id = pairs
+            .get("session_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(pid) = project_id.as_deref()
+            && state.projects.get(pid).is_none()
+        {
+            return api::json_error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown project_id `{pid}`"),
+            );
+        }
+        if let Some(sid) = session_id.as_deref()
+            && crate::session::validate_session_id(sid).is_err()
+        {
+            return api::json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid `session_id` `{sid}`"),
+            );
+        }
+        // Only reject a conflicting pair when the session records an explicit owner project
+        // (legacy sessions without metadata are filtered by raw session_id by the asset
+        // handlers and must stay readable).
+        if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
+            let owner = crate::session_meta::load(&state.session_dir, sid)
+                .and_then(|meta| meta.project_id)
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty());
+            if let Some(owner) = owner
+                && owner != pid
+            {
+                return api::json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{owner}`, not `{pid}`"),
+                );
+            }
+        }
+    }
+    next.run(req).await
+}
+
 fn build_app_router(state: Arc<WebState>) -> Router {
     let static_dir = state
         .static_dir
@@ -1451,6 +1591,11 @@ fn build_app_router(state: Arc<WebState>) -> Router {
         .filter(|dir| dir.is_dir())
         .map(Path::to_path_buf);
     let api = Router::new()
+        // Documented in `docs/参考/API参考.md` §系统. `/api/health*` is exempt from the web
+        // access token (see `path_requires_web_token`); `/ping` lives at the root so probes can
+        // hit it without the `/api` prefix.
+        .route("/api/health", axum::routing::get(|| async { "healthy" }))
+        .route("/api/health/live", axum::routing::get(|| async { "live" }))
         .merge(session_api::router())
         .merge(project_api::router())
         .merge(files_api::router())
@@ -1460,11 +1605,21 @@ fn build_app_router(state: Arc<WebState>) -> Router {
         .merge(blackboard_api::router())
         .merge(usage_api::router())
         .merge(crate::sitemap::http::router())
+        .merge(crate::assets::http::router())
+        .merge(logs_api::router())
+        .merge(intercepts_api::router())
         .merge(mcp_api::router())
         .merge(api::router())
         .route("/api", axum::routing::any(api::api_not_found))
         .route("/api/", axum::routing::any(api::api_not_found));
-    let app = Router::new().merge(api).with_state(state);
+    let api = api.layer(middleware::from_fn_with_state(
+        state.clone(),
+        validate_asset_scope_middleware,
+    ));
+    let app = Router::new()
+        .route("/ping", axum::routing::get(|| async { "ok" }))
+        .merge(api)
+        .with_state(state);
     match static_dir {
         Some(dir) => {
             // Next.js content-hashed assets under `/_next/static/*` are immutable; everything
@@ -1540,12 +1695,62 @@ pub async fn run_web(
         }
     }
     let idle_timeout_ms = config.browser_idle_timeout_ms;
+    let _ = idle_timeout_ms;
+    let log_retention_days = config.log_retention_days;
+    let cleanup_cwd = config.cwd.clone();
+    // Startup cleanup of expired log files, then every 6 hours. Retention days are re-read
+    // from the current settings on each periodic run so changes apply without a restart.
+    let startup_cleanup = crate::logs::cleanup_expired_files(
+        &crate::logs::default_logs_dir(),
+        log_retention_days,
+        crate::logs::now_unix_ms(),
+    );
+    if startup_cleanup > 0 {
+        tracing::info!(removed = startup_cleanup, days = log_retention_days, "cleaned expired log files");
+    }
     mcp.attach_tool_registry(&tools);
     crate::mcp::slash::register_active_manager(Arc::clone(&mcp));
     let mut state = WebState::new(config, llm, tools, mcp, static_dir).with_models(models);
     state.bind_host = Some(host.clone());
     let state = Arc::new(state);
-    state.browser_pool.spawn_idle_sweeper(idle_timeout_ms);
+    state.project_env.set_platform_ports(vec![port]);
+    crate::project_env::set_global_manager(Arc::clone(&state.project_env));
+    let startup_env_projects: Vec<_> = state
+        .projects
+        .list()
+        .into_iter()
+        .filter(|project| state.project_env.is_enabled(&project.id))
+        .map(|project| {
+            let cwd = if project.cwd.trim().is_empty() {
+                state.cwd.clone()
+            } else {
+                PathBuf::from(project.cwd)
+            };
+            (project.id, cwd, project.scope)
+        })
+        .collect();
+    state.project_env.spawn_startup_reconcile(startup_env_projects);
+    state.project_env.spawn_idle_sweeper();
+    state.browser_pool.spawn_idle_sweeper();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let days = crate::config::Config::load(&cleanup_cwd)
+                .map(|cfg| cfg.log_retention_days)
+                .unwrap_or(log_retention_days);
+            let removed = crate::logs::cleanup_expired_files(
+                &crate::logs::default_logs_dir(),
+                days,
+                crate::logs::now_unix_ms(),
+            );
+            if removed > 0 {
+                tracing::info!(removed, days, "cleaned expired log files");
+            }
+        }
+    });
     // Access token: when configured (or required via `--require-token` /
     // `OXSY_WEB_REQUIRE_TOKEN=1`), every `/api/*` request (except `/api/health*` and OPTIONS
     // preflight) must present it. Required mode auto-generates and persists a token when none
@@ -1607,9 +1812,34 @@ pub async fn run_web(
         .map(|addr| addr.to_string())
         .unwrap_or(addr);
     eprintln!("oxsy web: listening on http://{local}");
-    axum::serve(listener, app)
-        .await
-        .map_err(|err| format!("web server error: {err}"))
+    crate::logs::log_system_event(
+        "service_start",
+        format!("服务启动：http://{local}"),
+        serde_json::json!({
+            "host": host,
+            "port": port,
+            "addr": local,
+        }),
+    );
+    let serve_result = axum::serve(listener, app).await;
+    let error = serve_result.as_ref().err().map(|err| err.to_string());
+    crate::logs::log_system(
+        if error.is_some() {
+            crate::logs::LogLevel::Warn
+        } else {
+            crate::logs::LogLevel::Info
+        },
+        "service_stop",
+        if error.is_some() {
+            "服务异常停止"
+        } else {
+            "服务停止"
+        },
+        &crate::logs::LogContext::default(),
+        serde_json::json!({ "host": host, "port": port, "error": error }),
+    );
+    crate::logs::default_store().flush();
+    serve_result.map_err(|err| format!("web server error: {err}"))
 }
 
 /// Fallback when no static frontend directory exists: plain-text hint for pages, JSON 404
@@ -2193,6 +2423,7 @@ mod effective_model_limits_tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };

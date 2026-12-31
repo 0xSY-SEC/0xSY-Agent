@@ -26,6 +26,7 @@ fn base_config(dir: &TempDir) -> Config {
         cwd: dir.path().to_path_buf(),
         session_dir: Some(dir.path().join("sessions")),
         traffic_persist: false,
+        sitemap_persist: false,
         browser_python: Some(dir.path().join("missing-python").join("python")),
         ..Config::default()
     }
@@ -506,13 +507,75 @@ async fn traffic_session_filter_ws_and_detail_fields() {
     assert_eq!(frames[0]["opcode"], 1);
     assert_eq!(frames[0]["data"], "hello-ws");
     assert!(frames[0]["time"].is_u64());
+    assert_eq!(d["frames_truncated"], json!(false), "detail exposes frames_truncated: {d}");
 
-    // Non-WS detail has frames: [], replayed_from: null, source.
+    // Non-WS detail has frames: [], frames_truncated: false, replayed_from: null, source.
     let (_, _, d1_b) = send(&app, get(&format!("/api/traffic/{first_id}"))).await;
     let d1: Value = serde_json::from_str(&String::from_utf8_lossy(&d1_b)).unwrap();
     assert_eq!(d1["frames"], json!([]));
+    assert_eq!(d1["frames_truncated"], json!(false));
     assert_eq!(d1["replayed_from"], Value::Null);
     assert_eq!(d1["source"], "browser");
+}
+
+#[tokio::test]
+async fn traffic_detail_reports_websocket_frames_truncated_flag() {
+    use crate::traffic::MAX_WS_FRAMES_PER_ENTRY;
+
+    let dir = TempDir::new("traffic-ws-trunc-detail");
+    let state = make_pool_state(
+        &dir,
+        None,
+        BrowserPolicyConfig::default(),
+        Arc::new(TrafficStore::new(TrafficConfig::default())),
+    );
+    let app = router(state.clone());
+
+    // Exactly at the cap: 500 frames kept, not truncated.
+    for i in 0..MAX_WS_FRAMES_PER_ENTRY as u64 {
+        assert!(state.traffic.handle_ws_notification(
+            &json!({"socket_key":"sock-exact","url":"wss://ws.example.com/exact","direction":"received","opcode":1,"data":"x","timestamp_ms":1000 + i}),
+            Some("sess-x"), Some("sess-x"),
+        ));
+    }
+    // One frame over the cap: oldest dropped, truncated flag true.
+    for i in 0..=(MAX_WS_FRAMES_PER_ENTRY as u64) {
+        assert!(state.traffic.handle_ws_notification(
+            &json!({"socket_key":"sock-over","url":"wss://ws.example.com/over","direction":"received","opcode":1,"data":"y","timestamp_ms":5000 + i}),
+            Some("sess-x"), Some("sess-x"),
+        ));
+    }
+
+    let (_, _, all_b) = send(&app, get("/api/traffic?session_id=sess-x&limit=50")).await;
+    let all: Value = serde_json::from_str(&String::from_utf8_lossy(&all_b)).unwrap();
+    let entries = all["entries"].as_array().unwrap();
+    let exact_id = entries
+        .iter()
+        .find(|e| e["key"] == "ws:sock-exact")
+        .expect("exact socket entry")["id"]
+        .as_u64()
+        .unwrap();
+    let over_id = entries
+        .iter()
+        .find(|e| e["key"] == "ws:sock-over")
+        .expect("over socket entry")["id"]
+        .as_u64()
+        .unwrap();
+
+    let (st, _, exact_b) = send(&app, get(&format!("/api/traffic/{exact_id}"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let exact: Value = serde_json::from_str(&String::from_utf8_lossy(&exact_b)).unwrap();
+    assert_eq!(exact["frames"].as_array().unwrap().len(), MAX_WS_FRAMES_PER_ENTRY);
+    assert_eq!(exact["frames_truncated"], json!(false), "exactly 500 frames must not be flagged: {exact}");
+
+    let (st, _, over_b) = send(&app, get(&format!("/api/traffic/{over_id}"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let over: Value = serde_json::from_str(&String::from_utf8_lossy(&over_b)).unwrap();
+    let frames = over["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+    assert_eq!(over["frames_truncated"], json!(true), "501 frames drops the oldest and flags truncation: {over}");
+    assert_eq!(frames[0]["time"], json!(5001u64), "oldest frame (ts 5000) was dropped");
+    assert_eq!(frames[frames.len() - 1]["time"], json!(5000u64 + MAX_WS_FRAMES_PER_ENTRY as u64));
 }
 
 #[tokio::test]
@@ -759,6 +822,7 @@ async fn traffic_replay_reqwest_success_ssrf_403_and_store_side_effects() {
             Config {
                 browser_block_private: false,
                 traffic_persist: false,
+                sitemap_persist: false,
                 ..base_config(&dir)
             },
             Arc::new(ScriptedProvider::new(Vec::new())),

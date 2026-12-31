@@ -402,6 +402,14 @@ pub trait LlmProvider: Send + Sync {
         let _ = cancel;
         self.stream_turn(req, on_text, on_thinking).await
     }
+
+    /// Whether this provider was built from `Config` and its per-request model settings
+    /// (`max_tokens`, retry knobs, fallback models) can be rebuilt from the current runtime configuration
+    /// when those settings change. Scripted/test providers keep their fixed behavior and return
+    /// `false`.
+    fn supports_hot_settings(&self) -> bool {
+        false
+    }
 }
 
 /// Builds an [`LlmProvider`] bound to a different model id (used when a subagent overrides
@@ -1221,6 +1229,10 @@ impl LlmProvider for LlmClient {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, LlmError> {
         LlmClient::stream_turn_cancellable(self, req, on_text, on_thinking, cancel).await
+    }
+
+    fn supports_hot_settings(&self) -> bool {
+        true
     }
 }
 

@@ -1,5 +1,6 @@
 // Same-origin API client for `oxsy web` plus the session-level SSE event stream reader.
 
+import { appendScopeParams, scopeBody, scopeQueryString } from "./api-scope";
 import { shortModelName } from "./format";
 import {
   DEFAULT_REASONING_LEVELS,
@@ -8,7 +9,15 @@ import {
   normalizeReasoningLevels,
 } from "./models";
 import { normalizePlan } from "./plan";
-import { emptyScopePolicy, normalizeScopePolicy } from "./projects";
+import {
+  emptyScopePolicy,
+  normalizeProjectEnvLogs,
+  normalizeProjectEnvState,
+  normalizeScopePolicy,
+  type ProjectEnvActionResponse,
+  type ProjectEnvLogs,
+  type ProjectEnvState,
+} from "./projects";
 import { normalizeTopology } from "./topology";
 import type {
   AgentTask,
@@ -136,6 +145,7 @@ function normalizeProject(raw: unknown): ProjectSummary | null {
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
   if (!id || !name) return null;
   const colorRaw = typeof raw.color === "string" ? raw.color.trim() : "";
+  const env = normalizeProjectEnvState(raw.env);
   return {
     id,
     name,
@@ -149,6 +159,7 @@ function normalizeProject(raw: unknown): ProjectSummary | null {
     session_count: Math.max(0, Math.round(Number(raw.session_count) || 0)),
     vuln_count: Math.max(0, Math.round(Number(raw.vuln_count) || 0)),
     traffic_count: Math.max(0, Math.round(Number(raw.traffic_count) || 0)),
+    ...(env ? { env } : {}),
   };
 }
 
@@ -293,6 +304,7 @@ function projectCreateBody(input: ProjectInput): Record<string, unknown> {
   if (input.scope !== undefined) {
     body.scope = input.scope === null ? null : normalizeScopePolicy(input.scope);
   }
+  if (typeof input.env_enabled === "boolean") body.env_enabled = input.env_enabled;
   return body;
 }
 
@@ -390,16 +402,25 @@ export async function createProjectSession(projectId: string, mode?: EngagementM
 // Sessions
 // ---------------------------------------------------------------------------
 
-export async function listSessions(projectId?: string | null): Promise<SessionSummary[]> {
-  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
-  const res = await request(`/sessions${query}`, { headers: { Accept: "application/json" }, cache: "no-store" });
+export async function listSessions(
+  projectId?: string | null,
+  options?: { sessionId?: string | null },
+): Promise<SessionSummary[]> {
+  const params = new URLSearchParams();
+  appendScopeParams(params, { projectId, sessionId: options?.sessionId });
+  const query = params.toString();
+  const res = await request(`/sessions${query ? `?${query}` : ""}`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
   const data = await readJson<{ sessions?: unknown[] } | unknown[]>(res);
   const list = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
   return list.map(normalizeSession).filter((s) => s.id !== "");
 }
 
-export async function getSession(id: string): Promise<SessionDetail> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}`, {
+export async function getSession(id: string, scopeProjectId?: string | null): Promise<SessionDetail> {
+  const query = scopeQueryString({ projectId: scopeProjectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}${query}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
   });
@@ -492,8 +513,13 @@ export function normalizeTaskList(raw: unknown): AgentTask[] {
 /**
  * Background agent tasks of a session. Throws ApiError(404) on backends that predate the endpoint.
  */
-export async function getSessionTasks(id: string, signal?: AbortSignal): Promise<AgentTask[]> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}/tasks`, {
+export async function getSessionTasks(
+  id: string,
+  signal?: AbortSignal,
+  projectId?: string | null,
+): Promise<AgentTask[]> {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/tasks${query}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
@@ -530,8 +556,9 @@ export async function getAgentTranscript(
   agentId: string,
   sessionId: string | undefined,
   signal?: AbortSignal,
+  projectId?: string | null,
 ): Promise<AgentTranscript> {
-  const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const query = scopeQueryString({ projectId, sessionId });
   const res = await request(`/agents/${encodeURIComponent(agentId)}/transcript${query}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
@@ -559,6 +586,8 @@ export interface MessageAttachment {
 
 export interface PostMessageOptions {
   content: string;
+  /** Owning project id (sent as both `?project_id=` query and body `project_id`). */
+  projectId?: string | null;
   model?: string;
   reasoning_effort?: string;
   /** While a run is active: `queue` (default) delivers at the next model turn; `interrupt` cancels it. */
@@ -605,7 +634,9 @@ export async function postMessage(
       ...(att.kind ? { kind: att.kind } : {}),
     }));
   }
-  const res = await request(`/sessions/${encodeURIComponent(id)}/messages`, {
+  Object.assign(body, scopeBody({ projectId: options.projectId }));
+  const query = scopeQueryString({ projectId: options.projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/messages${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body),
@@ -618,8 +649,12 @@ export async function postMessage(
   };
 }
 
-export async function abortSession(id: string): Promise<{ ok: boolean; was_running?: boolean }> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}/abort`, {
+export async function abortSession(
+  id: string,
+  projectId?: string | null,
+): Promise<{ ok: boolean; was_running?: boolean }> {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/abort${query}`, {
     method: "POST",
     headers: { Accept: "application/json" },
   });
@@ -627,8 +662,9 @@ export async function abortSession(id: string): Promise<{ ok: boolean; was_runni
   return { ok: Boolean(data.ok), was_running: data.was_running };
 }
 
-export async function deleteSession(id: string): Promise<{ ok: boolean }> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}`, {
+export async function deleteSession(id: string, projectId?: string | null): Promise<{ ok: boolean }> {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
     headers: { Accept: "application/json" },
   });
@@ -658,8 +694,10 @@ export async function postPermissionDecision(
   requestId: string,
   decision: PermissionDecision,
   signal?: AbortSignal,
+  projectId?: string | null,
 ): Promise<PermissionDecisionResult> {
-  const res = await request(`/sessions/${encodeURIComponent(sessionId)}/permission`, {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(sessionId)}/permission${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ request_id: requestId, decision }),
@@ -690,8 +728,13 @@ export function isPermissionGoneError(error: unknown): boolean {
 // Session management: rename, search, fork, continue
 // ---------------------------------------------------------------------------
 
-export async function renameSession(id: string, title: string): Promise<{ ok: boolean; id: string; title: string }> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}/rename`, {
+export async function renameSession(
+  id: string,
+  title: string,
+  projectId?: string | null,
+): Promise<{ ok: boolean; id: string; title: string }> {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/rename${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ title }),
@@ -720,9 +763,10 @@ export async function searchSessions(
   limit = 30,
   signal?: AbortSignal,
   projectId?: string | null,
+  sessionId?: string | null,
 ): Promise<SessionSearchResult[]> {
   const params = new URLSearchParams({ q: query, limit: String(limit) });
-  if (projectId) params.set("project_id", projectId);
+  appendScopeParams(params, { projectId, sessionId });
   const res = await request(`/sessions/search?${params.toString()}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
@@ -759,13 +803,15 @@ export interface ForkSessionOptions {
 export async function forkSession(
   id: string,
   options: ForkSessionOptions,
+  projectId?: string | null,
 ): Promise<{ session_id: string; title: string; copied_messages: number; engagement_mode?: string }> {
   const body: Record<string, unknown> = {
     message_index: options.message_index,
     include_message: options.include_message,
   };
   if (options.title?.trim()) body.title = options.title.trim();
-  const res = await request(`/sessions/${encodeURIComponent(id)}/fork`, {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/fork${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body),
@@ -788,8 +834,12 @@ export async function forkSession(
   };
 }
 
-export async function continueSession(id: string): Promise<{ ok: boolean; session_id: string }> {
-  const res = await request(`/sessions/${encodeURIComponent(id)}/continue`, {
+export async function continueSession(
+  id: string,
+  projectId?: string | null,
+): Promise<{ ok: boolean; session_id: string }> {
+  const query = scopeQueryString({ projectId });
+  const res = await request(`/sessions/${encodeURIComponent(id)}/continue${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: "{}",
@@ -823,10 +873,12 @@ export async function uploadAttachment(
   file: File | Blob,
   filename: string,
   mediaType?: string,
+  projectId?: string | null,
 ): Promise<AttachmentInfo> {
   const mime = (mediaType || file.type || "application/octet-stream").trim() || "application/octet-stream";
-  const query = `filename=${encodeURIComponent(filename)}&media_type=${encodeURIComponent(mime)}`;
-  const url = `${BASE}/sessions/${encodeURIComponent(sessionId)}/attachments?${query}`;
+  const params = new URLSearchParams({ filename, media_type: mime });
+  appendScopeParams(params, { projectId });
+  const url = `${BASE}/sessions/${encodeURIComponent(sessionId)}/attachments?${params.toString()}`;
   let res: Response;
   try {
     res = await fetch(url, {
@@ -866,8 +918,9 @@ export async function uploadAttachment(
 }
 
 /** Download URL for a previously uploaded attachment. */
-export function attachmentDownloadUrl(sessionId: string, fileId: string): string {
-  return `${BASE}/attachments/${encodeURIComponent(sessionId)}/${encodeURIComponent(fileId)}`;
+export function attachmentDownloadUrl(sessionId: string, fileId: string, projectId?: string | null): string {
+  const query = scopeQueryString({ projectId });
+  return `${BASE}/attachments/${encodeURIComponent(sessionId)}/${encodeURIComponent(fileId)}${query}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +958,8 @@ export function parseSseMessage(frame: string): SseMessage | null {
 }
 
 export interface SessionEventsOptions {
+  /** Owning project id (sent as `?project_id=` so the backend validates session ownership). */
+  projectId?: string | null;
   /** Resume cursor: replays buffered events with `seq > since`, then live. Omit for live-only. */
   since?: number | null;
   /**
@@ -928,12 +983,13 @@ export interface SessionEventsOptions {
  * `onError`).
  */
 export async function openSessionEvents(sessionId: string, options: SessionEventsOptions): Promise<void> {
-  const { since, epoch, signal, onEvent, onOpen, onError } = options;
+  const { projectId, since, epoch, signal, onEvent, onOpen, onError } = options;
   const cursor = typeof since === "number" && Number.isFinite(since) ? Math.max(0, Math.floor(since)) : null;
   const params = new URLSearchParams();
   if (cursor !== null) params.set("since", String(cursor));
   const epochValue = typeof epoch === "string" ? epoch.trim() : "";
   if (epochValue) params.set("epoch", epochValue);
+  appendScopeParams(params, { projectId });
   const encodedParams = params.toString();
   const query = encodedParams ? `?${encodedParams}` : "";
 
@@ -1031,4 +1087,58 @@ export async function openSessionEvents(sessionId: string, options: SessionEvent
     }
     reader.releaseLock();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Project container environment (`/api/projects/{id}/env*`)
+// ---------------------------------------------------------------------------
+
+export async function getProjectEnv(projectId: string, signal?: AbortSignal): Promise<ProjectEnvState> {
+  const res = await request(`/projects/${encodeURIComponent(projectId)}/env`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const env = normalizeProjectEnvState(await readJson<unknown>(res));
+  if (!env) throw new ApiError(500, "后端返回了无法解析的项目环境状态");
+  return env;
+}
+
+async function projectEnvAction(
+  projectId: string,
+  action: "start" | "stop" | "restart",
+  signal?: AbortSignal,
+): Promise<ProjectEnvActionResponse> {
+  const res = await request(`/projects/${encodeURIComponent(projectId)}/env/${action}`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const raw = await readJson<unknown>(res);
+  const record = isRecord(raw) ? raw : {};
+  const env = normalizeProjectEnvState(record.env ?? raw);
+  if (!env) throw new ApiError(500, "后端返回了无法解析的项目环境状态");
+  return { ok: record.ok !== false, env };
+}
+
+export function startProjectEnv(projectId: string, signal?: AbortSignal): Promise<ProjectEnvActionResponse> {
+  return projectEnvAction(projectId, "start", signal);
+}
+
+export function stopProjectEnv(projectId: string, signal?: AbortSignal): Promise<ProjectEnvActionResponse> {
+  return projectEnvAction(projectId, "stop", signal);
+}
+
+export function restartProjectEnv(projectId: string, signal?: AbortSignal): Promise<ProjectEnvActionResponse> {
+  return projectEnvAction(projectId, "restart", signal);
+}
+
+export async function getProjectEnvLogs(projectId: string, signal?: AbortSignal): Promise<ProjectEnvLogs> {
+  const res = await request(`/projects/${encodeURIComponent(projectId)}/env/logs`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  return normalizeProjectEnvLogs(await readJson<unknown>(res));
 }

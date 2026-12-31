@@ -83,6 +83,45 @@ impl Drop for HttpTransport {
     }
 }
 
+/// Policy for an explicitly configured MCP endpoint: internal/loopback addresses are a normal
+/// deployment for MCP servers (same-host relaxation used by the redirect validator), while
+/// cloud metadata / link-local addresses are always rejected because `allow_metadata` stays
+/// false. Scheme and domain block/allow rules from `BrowserPolicyConfig` still apply.
+fn mcp_endpoint_policy() -> crate::browser::policy::BrowserPolicyConfig {
+    crate::browser::policy::BrowserPolicyConfig {
+        block_private: false,
+        ..crate::browser::policy::BrowserPolicyConfig::default()
+    }
+}
+
+/// Synchronous URL policy check (scheme, host, metadata, literal addresses) used at transport
+/// construction and when saving configuration.
+fn validate_mcp_endpoint_sync(url: &str) -> Result<(), String> {
+    let parsed = Url::parse(url.trim())
+        .map_err(|err| format!("invalid MCP URL: {err}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!(
+            "scheme `{}` is not allowed (only http and https are permitted)",
+            parsed.scheme()
+        ));
+    }
+    crate::browser::policy::check_url_policy(parsed.as_str(), &mcp_endpoint_policy())
+}
+
+/// Full URL/SSRF policy check for one MCP endpoint request, returning the validated addresses
+/// so the HTTP client can be pinned to them (DNS rebinding protection). Called for the initial
+/// endpoint on every request and for every redirect hop.
+async fn validate_mcp_endpoint(url: &Url) -> Result<Vec<std::net::SocketAddr>, String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!(
+            "scheme `{}` is not allowed (only http and https are permitted)",
+            url.scheme()
+        ));
+    }
+    crate::browser::policy::resolve_url_for_connect_async(url.as_str(), &mcp_endpoint_policy())
+        .await
+}
+
 impl HttpTransport {
     /// Build a Streamable HTTP transport from a server config (without connecting yet).
     /// Header values have `${ENV}` / `$ENV` expanded now (connection construction time).
@@ -98,6 +137,9 @@ impl HttpTransport {
                     "MCP server `{name}`: missing `url` (HTTP transport requires a url)"
                 ))
             })?;
+        validate_mcp_endpoint_sync(url).map_err(|reason| {
+            McpError::Transport(format!("MCP server `{name}` URL blocked: {reason}"))
+        })?;
         let headers = config.expanded_headers();
         let mut secrets = Vec::new();
         for (key, value) in &config.headers {
@@ -123,6 +165,9 @@ impl HttpTransport {
             // hops can strip custom headers / Mcp-Session-Id and every target is checked
             // against the URL/SSRF policy before any request is sent.
             .redirect(reqwest::redirect::Policy::none())
+            // Never route MCP traffic through environment proxies (a proxy could bypass the
+            // redirect/private-address validation done before each hop).
+            .no_proxy()
             .build()
             .map_err(|err| McpError::Transport(format!("failed to build HTTP client: {}", err.without_url())))?;
 
@@ -196,6 +241,7 @@ impl HttpTransport {
     #[allow(clippy::too_many_arguments)]
     fn build_request(
         &self,
+        client: &reqwest::Client,
         method: reqwest::Method,
         url: &Url,
         custom_headers: &HashMap<String, String>,
@@ -204,7 +250,7 @@ impl HttpTransport {
         body: Option<&Value>,
         accept: &str,
     ) -> reqwest::RequestBuilder {
-        let mut req = self.client.request(method, url.clone()).header("Accept", accept);
+        let mut req = client.request(method, url.clone()).header("Accept", accept);
         if body.is_some() {
             req = req.header("Content-Type", "application/json");
         }
@@ -237,6 +283,30 @@ impl HttpTransport {
     ) -> Result<reqwest::Response, McpError> {
         let initial = Url::parse(&self.url)
             .map_err(|err| self.transport_err(format!("invalid MCP URL: {err}")))?;
+        // Validate the configured initial endpoint on every request (POST, notification, retry)
+        // and pin the client to the validated addresses. Redirect hops below are validated and
+        // pinned the same way.
+        let initial_addrs = validate_mcp_endpoint(&initial).await.map_err(|reason| {
+            self.transport_err(format!(
+                "MCP server `{}` URL blocked for `{rpc_method}`: {reason}",
+                self.server_name
+            ))
+        })?;
+        // Literal IP URLs have no DNS resolution to pin and can use the shared client; for
+        // hostnames build a client pinned to the addresses just validated for this request.
+        let initial_is_ip = initial
+            .host_str()
+            .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok());
+        let initial_client = if initial_is_ip {
+            None
+        } else {
+            Some(build_pinned_mcp_client(&initial, &initial_addrs).map_err(|reason| {
+                self.transport_err(format!(
+                    "MCP server `{}` HTTP client setup failed for `{rpc_method}`: {reason}",
+                    self.server_name
+                ))
+            })?)
+        };
         let mut current = initial.clone();
         let mut http_method = reqwest::Method::POST;
         let mut body: Option<Value> = Some(payload.clone());
@@ -244,8 +314,13 @@ impl HttpTransport {
         let mut include_session = true;
         let mut include_protocol = true;
         let mut redirects = 0usize;
+        // Per-hop client pinned to the addresses validated for each target (DNS rebinding
+        // protection); every redirect hop replaces it with a freshly validated pinned client.
+        let mut hop_client: Option<reqwest::Client> = initial_client;
         loop {
+            let client = hop_client.as_ref().unwrap_or(&self.client);
             let req = self.build_request(
+                client,
                 http_method.clone(),
                 &current,
                 &custom_headers,
@@ -280,12 +355,18 @@ impl HttpTransport {
                         self.server_name
                     ))
                 })?;
-                validate_mcp_redirect_target(&initial, &next).await.map_err(|reason| {
+                let pinned = validate_mcp_redirect_target(&initial, &next).await.map_err(|reason| {
                     self.transport_err(format!(
                         "MCP server `{}` redirect blocked for `{rpc_method}`: {reason}",
                         self.server_name
                     ))
                 })?;
+                hop_client = Some(build_pinned_mcp_client(&next, &pinned).map_err(|reason| {
+                    self.transport_err(format!(
+                        "MCP server `{}` HTTP client setup failed for redirect `{rpc_method}`: {reason}",
+                        self.server_name
+                    ))
+                })?);
                 if !same_origin(&current, &next) {
                     // Never forward credentials, session ids or custom headers cross-origin.
                     custom_headers.clear();
@@ -623,8 +704,12 @@ impl HttpTransport {
 
 /// Validate one manual redirect target for MCP HTTP requests: only http/https, never cloud
 /// metadata, and private/loopback targets are rejected unless they are the same host as the
-/// explicitly configured initial endpoint (local/private MCP deployments).
-async fn validate_mcp_redirect_target(initial: &Url, target: &Url) -> Result<(), String> {
+/// explicitly configured initial endpoint (local/private MCP deployments). Returns the
+/// validated addresses so the redirect hop can be pinned to them (DNS rebinding protection).
+async fn validate_mcp_redirect_target(
+    initial: &Url,
+    target: &Url,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     if target.scheme() != "http" && target.scheme() != "https" {
         return Err(format!(
             "scheme `{}` is not allowed (only http and https are permitted)",
@@ -632,8 +717,8 @@ async fn validate_mcp_redirect_target(initial: &Url, target: &Url) -> Result<(),
         ));
     }
     let policy = crate::browser::policy::BrowserPolicyConfig::default();
-    match crate::browser::policy::check_url_policy_async(target.as_str(), &policy).await {
-        Ok(()) => Ok(()),
+    match crate::browser::policy::resolve_url_for_connect_async(target.as_str(), &policy).await {
+        Ok(addrs) => Ok(addrs),
         Err(reason) => {
             if reason.contains("cloud metadata") {
                 return Err(reason);
@@ -643,12 +728,36 @@ async fn validate_mcp_redirect_target(initial: &Url, target: &Url) -> Result<(),
                 .zip(target.host_str())
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
             if same_host && reason.contains("private/loopback") {
-                Ok(())
+                let relaxed = crate::browser::policy::BrowserPolicyConfig {
+                    block_private: false,
+                    ..Default::default()
+                };
+                crate::browser::policy::resolve_url_for_connect_async(target.as_str(), &relaxed).await
             } else {
                 Err(reason)
             }
         }
     }
+}
+
+/// Client for one redirect hop, pinned to the addresses validated for `url` and never using
+/// environment proxies (falls back to a plain no-proxy/no-redirect client if a hostname cannot
+/// be pinned, e.g. an IP literal).
+fn build_pinned_mcp_client(
+    url: &Url,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(host) = url.host_str().filter(|h| h.parse::<std::net::IpAddr>().is_err())
+        && !addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder.build().map_err(|err| {
+        format!("failed to build pinned HTTP client: {}", err.without_url())
+    })
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
@@ -668,13 +777,36 @@ async fn open_get_stream(
     protocol_version: Option<&str>,
 ) -> Option<reqwest::Response> {
     let initial = Url::parse(initial_url).ok()?;
+    let initial_addrs = match validate_mcp_endpoint(&initial).await {
+        Ok(addrs) => addrs,
+        Err(reason) => {
+            tracing::debug!(%reason, "MCP HTTP GET stream initial URL blocked (ignored)");
+            return None;
+        }
+    };
+    let initial_is_ip = initial
+        .host_str()
+        .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok());
+    let initial_client = if initial_is_ip {
+        None
+    } else {
+        match build_pinned_mcp_client(&initial, &initial_addrs) {
+            Ok(client) => Some(client),
+            Err(reason) => {
+                tracing::debug!(%reason, "MCP HTTP GET stream client setup failed (ignored)");
+                return None;
+            }
+        }
+    };
     let mut current = initial.clone();
     let mut custom_headers = headers.clone();
     let mut include_session = session_id.is_some();
     let mut include_protocol = protocol_version.is_some();
     let mut redirects = 0usize;
+    let mut hop_client: Option<reqwest::Client> = initial_client;
     loop {
-        let mut req = client
+        let active_client = hop_client.as_ref().unwrap_or(client);
+        let mut req = active_client
             .get(current.clone())
             .header("Accept", "text/event-stream");
         for (key, value) in &custom_headers {
@@ -710,9 +842,18 @@ async fn open_get_stream(
                 tracing::debug!("MCP HTTP GET stream invalid redirect location (ignored)");
                 return None;
             };
-            if let Err(reason) = validate_mcp_redirect_target(&initial, &next).await {
-                tracing::debug!(%reason, "MCP HTTP GET stream redirect blocked (ignored)");
-                return None;
+            match validate_mcp_redirect_target(&initial, &next).await {
+                Ok(addrs) => match build_pinned_mcp_client(&next, &addrs) {
+                    Ok(client) => hop_client = Some(client),
+                    Err(reason) => {
+                        tracing::debug!(%reason, "MCP HTTP GET stream redirect client failed (ignored)");
+                        return None;
+                    }
+                },
+                Err(reason) => {
+                    tracing::debug!(%reason, "MCP HTTP GET stream redirect blocked (ignored)");
+                    return None;
+                }
             }
             if !same_origin(&current, &next) {
                 custom_headers.clear();
@@ -1253,5 +1394,120 @@ mod tests {
             Some(json!({"ok": "batch"}))
         );
         assert_eq!(prompts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn redirect_validation_pins_same_host_private_and_rejects_metadata() {
+        let initial = Url::parse("http://127.0.0.1:8080/mcp").unwrap();
+        let addrs = validate_mcp_redirect_target(
+            &initial,
+            &Url::parse("http://127.0.0.1:9090/next").unwrap(),
+        )
+        .await
+        .expect("same-host loopback redirect allowed");
+        assert!(!addrs.is_empty(), "validated addresses must be returned for pinning");
+
+        let meta_initial = Url::parse("http://169.254.169.254/mcp").unwrap();
+        let err = validate_mcp_redirect_target(
+            &meta_initial,
+            &Url::parse("http://169.254.169.254/latest").unwrap(),
+        )
+        .await
+        .expect_err("metadata redirect blocked");
+        assert!(err.contains("cloud metadata"), "{err}");
+
+        let err = validate_mcp_redirect_target(
+            &initial,
+            &Url::parse("file:///etc/passwd").unwrap(),
+        )
+        .await
+        .expect_err("file scheme rejected");
+        assert!(err.contains("scheme"), "{err}");
+    }
+
+    #[test]
+    fn initial_mcp_url_policy_blocks_metadata_but_allows_internal() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::ffff:169.254.169.254]/mcp",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:70/",
+        ] {
+            let err = validate_mcp_endpoint_sync(bad).expect_err(bad);
+            assert!(
+                err.contains("cloud metadata") || err.contains("scheme"),
+                "{bad}: {err}"
+            );
+        }
+        for ok in [
+            "http://127.0.0.1:9/mcp",
+            "http://localhost:9/mcp",
+            "http://10.0.0.5:8080/mcp",
+            "http://192.168.1.20/mcp",
+            "https://example.invalid/mcp",
+        ] {
+            assert!(validate_mcp_endpoint_sync(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn transport_construction_rejects_metadata_endpoint() {
+        let cfg = McpServerConfig::http("meta", "http://169.254.169.254/latest/meta-data/");
+        let err = HttpTransport::new(&cfg, 1_000).err().expect("metadata URL must be rejected");
+        assert!(err.to_string().contains("cloud metadata"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn initial_endpoint_validation_resolves_and_rejects_metadata() {
+        let meta = Url::parse("http://169.254.169.254/mcp").unwrap();
+        let err = validate_mcp_endpoint(&meta).await.expect_err("metadata blocked");
+        assert!(err.contains("cloud metadata"), "{err}");
+        let internal = Url::parse("http://127.0.0.1:8080/mcp").unwrap();
+        let addrs = validate_mcp_endpoint(&internal).await.expect("loopback MCP allowed");
+        assert_eq!(addrs.len(), 1);
+        assert_eq!(addrs[0].port(), 8080);
+    }
+
+    #[tokio::test]
+    async fn pinned_mcp_client_connects_to_validated_address_not_dns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await;
+        });
+        // `.invalid` never resolves via DNS; the client must connect to the pinned loopback
+        // address returned by the URL policy instead of re-resolving the hostname.
+        let url = Url::parse(&format!("http://mcp-pinned.invalid:{port}/mcp")).unwrap();
+        let addrs = vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+        let client = build_pinned_mcp_client(&url, &addrs).expect("pinned client");
+        let resp = tokio::time::timeout(Duration::from_secs(3), client.get(url).send())
+            .await
+            .expect("request timed out")
+            .expect("pinned request must succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_listener_rejects_metadata_initial_url_without_connecting() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let headers = HashMap::new();
+        let resp = open_get_stream(
+            "http://169.254.169.254/latest/meta-data/",
+            &client,
+            &headers,
+            None,
+            None,
+        )
+        .await;
+        assert!(resp.is_none());
     }
 }

@@ -8,6 +8,7 @@ import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { useTicker } from "@/hooks/use-ticker";
 import { ApiError, getAgentTranscript } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { historyToTimeline } from "@/lib/history";
 import {
@@ -308,6 +309,8 @@ export interface SubagentSheetProps {
   onSelect: (key: string) => void;
   /** Conversation the sheet belongs to; scopes the transcript request to the caller's session. */
   sessionId: string | null;
+  /** Owning project of the conversation; sent alongside session_id for transcript ownership checks. */
+  projectId?: string | null;
   /** Stop a running background subagent task (POST /sessions/{id}/tasks/{task_id}/stop). */
   onStopTask?: (entry: SubagentEntry) => void;
   stoppingTaskId?: string | null;
@@ -325,10 +328,13 @@ function SubagentSheetInner({
   activeKey,
   onSelect,
   sessionId,
+  projectId = null,
   onStopTask,
   stoppingTaskId = null,
 }: SubagentSheetProps) {
   const activeEntry = activeKey ? (entries.find((entry) => entry.key === activeKey) ?? null) : null;
+  const projectIdRef = React.useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
   const running = activeEntry?.status === "running";
   const anyRunning = entries.some((entry) => entry.status === "running");
   const now = useTicker(Boolean(open && anyRunning));
@@ -379,11 +385,21 @@ function SubagentSheetInner({
       if (disposed || inFlight) return;
       inFlight = true;
       try {
-        const data = await getAgentTranscript(agentId, sessionId ?? undefined, controller.signal);
+        const data = await getAgentTranscript(agentId, sessionId ?? undefined, controller.signal, projectId);
         if (disposed || controller.signal.aborted) return;
         setTranscript({ agentId, status: "ready", messages: data.messages });
       } catch (error) {
         if (disposed || controller.signal.aborted || isAbortError(error)) return;
+        // 403 from a superseded project scope (project switched): drop silently.
+        if (
+          isStaleScopeError(
+            error,
+            { projectId, sessionId: sessionId ?? undefined },
+            { projectId: projectIdRef.current, sessionId: sessionId ?? undefined },
+          )
+        ) {
+          return;
+        }
         const notFound = error instanceof ApiError && error.status === 404;
         setTranscript((prev) => {
           // Keep the last good transcript if a background refresh fails transiently.
@@ -408,7 +424,7 @@ function SubagentSheetInner({
       if (intervalId !== null) window.clearInterval(intervalId);
       controller.abort();
     };
-  }, [open, activeKey, agentId, sessionId, activeStatus, childToolSignature]);
+  }, [open, activeKey, agentId, sessionId, projectId, activeStatus, childToolSignature]);
 
   const transcriptForActive = transcript && transcript.agentId === agentId ? transcript : null;
   const transcriptMessages = transcriptForActive?.status === "ready" ? transcriptForActive.messages : null;
@@ -733,7 +749,7 @@ function SubagentSheetInner({
                         <OverviewMeta label="轮次">
                           {activeEntry.turns !== undefined
                             ? String(activeEntry.turns)
-                            : activeEntry.task
+                            : typeof activeEntry.task?.turns === "number"
                               ? String(activeEntry.task.turns)
                               : "—"}
                         </OverviewMeta>

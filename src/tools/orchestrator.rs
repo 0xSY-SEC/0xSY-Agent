@@ -144,23 +144,55 @@ pub async fn execute_tool_uses_with_pre_errors(
                     cancelled_outcome()
                 } else {
                     let call_env = env_for_call(env, block, tx);
-                    // A panicking tool must become a paired error result instead of unwinding
-                    // the agent loop (and potentially the whole background runner task).
-                    match AssertUnwindSafe(execute_tool(block, tools, &call_env))
-                        .catch_unwind()
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(payload) => {
-                            let message = panic_payload_text(payload.as_ref());
-                            tracing::warn!(
-                                tool = %block.name,
-                                id = %block.id,
-                                panic = %message,
-                                "tool execution panicked"
-                            );
-                            panic_outcome(&message)
+                    let block_for_task = block.clone();
+                    let tools_for_task = Arc::clone(tools);
+                    let tool_name = block.name.clone();
+                    let tool_id = block.id.clone();
+                    // Run the serial tool on its own task so cancellation can stop *waiting*
+                    // immediately without dropping the tool future (dropping bash mid-run could
+                    // orphan its child process). Cancel-aware tools (bash, browser, agent) share
+                    // the cancel flag through `ToolContext::cancel_flag()` and clean themselves
+                    // up; detaching keeps that cleanup alive.
+                    let mut task = tokio::spawn(async move {
+                        // A panicking tool must become a paired error result instead of unwinding
+                        // the agent loop (and potentially the whole background runner task).
+                        match AssertUnwindSafe(execute_tool(&block_for_task, &tools_for_task, &call_env))
+                            .catch_unwind()
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(payload) => {
+                                let message = panic_payload_text(payload.as_ref());
+                                tracing::warn!(
+                                    tool = %tool_name,
+                                    id = %tool_id,
+                                    panic = %message,
+                                    "tool execution panicked"
+                                );
+                                panic_outcome(&message)
+                            }
                         }
+                    });
+                    match cancel_flag.as_ref() {
+                        Some(flag) => {
+                            tokio::select! {
+                                biased;
+                                _ = crate::providers::llm::wait_for_cancel(Arc::clone(flag)) => {
+                                    // If the tool already completed (e.g. it set the cancel flag
+                                    // itself and returned), keep its real result; otherwise stop
+                                    // waiting immediately and return the cancelled result while the
+                                    // detached task cleans up.
+                                    if task.is_finished() {
+                                        serial_join_outcome(task.await)
+                                    } else {
+                                        cancelled = true;
+                                        cancelled_in_flight_outcome()
+                                    }
+                                }
+                                joined = &mut task => serial_join_outcome(joined),
+                            }
+                        }
+                        None => serial_join_outcome(task.await),
                     }
                 };
                 emit_tool_result(tx, turn, block, &outcome);
@@ -273,6 +305,36 @@ fn cancelled_outcome() -> ToolExecutionOutcome {
         summary: format!("error: {message}"),
         duration_ms: 0,
         images: Vec::new(),
+    }
+}
+
+/// Error outcome for a serial tool whose execution was interrupted in flight by the cancel
+/// flag (the tool itself is detached and cleans up via the same flag).
+fn cancelled_in_flight_outcome() -> ToolExecutionOutcome {
+    let message = "操作已取消";
+    ToolExecutionOutcome {
+        content: format!("<tool_use_error>{message}</tool_use_error>"),
+        is_error: true,
+        summary: format!("error: {message}"),
+        duration_ms: 0,
+        images: Vec::new(),
+    }
+}
+
+fn serial_join_outcome(result: Result<ToolExecutionOutcome, tokio::task::JoinError>) -> ToolExecutionOutcome {
+    match result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if err.is_panic() {
+                let payload = err.into_panic();
+                let message = panic_payload_text(payload.as_ref());
+                tracing::warn!(panic = %message, "tool execution panicked");
+                panic_outcome(&message)
+            } else {
+                tracing::warn!(%err, "tool execution task failed to join");
+                panic_outcome(&format!("tool execution task failed: {err}"))
+            }
+        }
     }
 }
 
@@ -422,11 +484,14 @@ async fn run_concurrent_batch(
 mod tests {
     use super::*;
     use crate::agents::testing::ScriptedProvider;
+    use crate::browser::fake::FakeSidecar;
     use crate::config::Config;
     use crate::core::AgentContext;
     use crate::hooks::HookRunner;
     use crate::permissions::{DenyPrompter, PermissionChecker, PermissionMode, PermissionSettings};
     use crate::providers::LlmProvider;
+    use crate::tasks::{TaskRegistry, TaskState};
+    use crate::tools::browser::BrowserTool;
     use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
     use crate::tools::util::test_support::TempDir;
     use async_trait::async_trait;
@@ -590,6 +655,59 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.flag.store(true, Ordering::SeqCst);
             Ok(ToolResult::ok("flag set"))
+        }
+    }
+
+    /// Serial tool that waits for the cancel flag and then performs a slow cleanup step
+    /// (like killing a child process / stopping a browser action) before returning.
+    struct CancelCleanupTool {
+        name: &'static str,
+        flag: Arc<AtomicBool>,
+        started: Arc<tokio::sync::Notify>,
+        cleaned: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CancelCleanupTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "waits for cancel then cleans up"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            while !self.flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.cleaned.store(true, Ordering::SeqCst);
+            Ok(ToolResult::ok("cleaned up after cancel"))
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+    }
+
+    async fn wait_for_fake_rpc_log(fake: &FakeSidecar, needle: &str) -> String {
+        let path = fake.path().join("screenshots").join("rpc_log.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.contains(needle)
+            {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fake rpc log never contained {needle:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -1125,6 +1243,214 @@ mod tests {
             2,
             "panic and follow-up result are both emitted"
         );
+    }
+
+    #[tokio::test]
+    async fn serial_browser_action_is_cancelled_promptly_by_task_stop() {
+        let _home =
+            crate::config::test_support::IsolatedOxsyHome::new("orch-browser-cancel").await;
+        let dir = TempDir::new("orch-browser-cancel");
+        let fake = FakeSidecar::new("orch-cancel");
+        let manager = fake.manager();
+        let after = Arc::new(FakeTool::new("after", false, 0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(BrowserTool::with_manager(manager.clone())));
+        register(&mut registry, &after);
+        let registry = Arc::new(registry);
+
+        // A background subagent task whose shared cancel flag is exposed to tools.
+        let tasks = TaskRegistry::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut task = TaskState::new_agent(
+            "bg-browser",
+            "background browser task",
+            "general-purpose",
+            "test-model",
+            dir.path().join("agent.jsonl"),
+        );
+        task.cancel_flag = Some(Arc::clone(&flag));
+        tasks.register(task);
+        let env = env_with_cancel(&dir, Arc::clone(&flag));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let calls = vec![
+            tool_use("browser-1", "browser", json!({"action": "wait", "seconds": 30})),
+            tool_use("after-1", "after", json!({"id": "tail"})),
+        ];
+        let registry_for_task = Arc::clone(&registry);
+        let run = tokio::spawn(async move {
+            execute_tool_uses(&calls, &registry_for_task, &env, 1, &tx).await
+        });
+        wait_for_fake_rpc_log(&fake, "\"action\": \"wait\"").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let stop_started = Instant::now();
+        assert!(
+            tasks.kill("bg-browser").is_some(),
+            "stop task must find the running background task"
+        );
+        let results = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("cancelled serial batch must return promptly")
+            .unwrap();
+        let elapsed = stop_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stopping a background browser task took {elapsed:?} (must be far below the 45s timeout)"
+        );
+        assert_eq!(results.len(), 2, "every tool_use keeps a paired tool_result");
+        assert_eq!(results[0].is_error, Some(true));
+        assert!(
+            results[0].content_text().contains("操作已取消"),
+            "{}",
+            results[0].content_text()
+        );
+        assert_eq!(results[1].is_error, Some(true));
+        assert!(
+            results[1].content_text().contains("cancelled"),
+            "{}",
+            results[1].content_text()
+        );
+        assert_eq!(
+            after.calls(),
+            0,
+            "tool calls after the cancelled browser operation must not execute"
+        );
+        let events = drain(&mut rx);
+        let result_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            result_ids,
+            vec!["browser-1", "after-1"],
+            "results must stay paired in the original order"
+        );
+        let log = wait_for_fake_rpc_log(&fake, "\"method\": \"cancel\"").await;
+        assert!(
+            log.contains("\"request_id\""),
+            "browser sidecar must receive a request-scoped cancel: {log}"
+        );
+        // The browser instance stays usable after the cancelled action.
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.request("state", json!({}), None),
+        )
+        .await
+        .expect("browser must respond again after cancellation")
+        .unwrap();
+        assert_eq!(fresh["url"], "about:blank");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_interrupt_cancels_inflight_serial_browser_action() {
+        let dir = TempDir::new("orch-browser-session-cancel");
+        let fake = FakeSidecar::new("orch-session-cancel");
+        let manager = fake.manager();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(BrowserTool::with_manager(manager.clone())));
+        let registry = Arc::new(registry);
+        let flag = Arc::new(AtomicBool::new(false));
+        // `env_with_cancel` attaches the same cancel flag the web session interrupt flips.
+        let env = env_with_cancel(&dir, Arc::clone(&flag));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let calls = vec![tool_use(
+            "browser-session",
+            "browser",
+            json!({"action": "wait", "seconds": 30}),
+        )];
+        let run = tokio::spawn(async move {
+            execute_tool_uses(&calls, &registry, &env, 1, &tx).await
+        });
+        wait_for_fake_rpc_log(&fake, "\"action\": \"wait\"").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let started = Instant::now();
+        flag.store(true, Ordering::SeqCst);
+        let results = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("session interrupt must end the browser operation promptly")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "session interrupt took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].is_error, Some(true));
+        assert!(
+            results[0].content_text().contains("操作已取消"),
+            "{}",
+            results[0].content_text()
+        );
+        let log = wait_for_fake_rpc_log(&fake, "\"method\": \"cancel\"").await;
+        assert!(log.contains("\"request_id\""), "{log}");
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.request("state", json!({}), None),
+        )
+        .await
+        .expect("browser must respond again after session interrupt")
+        .unwrap();
+        assert_eq!(fresh["url"], "about:blank");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_serial_tool_is_detached_and_still_cleans_up() {
+        let dir = TempDir::new("orch-cancel-detached");
+        let flag = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(CancelCleanupTool {
+            name: "cleaner",
+            flag: Arc::clone(&flag),
+            started: Arc::clone(&started),
+            cleaned: Arc::clone(&cleaned),
+            calls: Arc::clone(&calls),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(tool);
+        let registry = Arc::new(registry);
+        let env = env_with_cancel(&dir, Arc::clone(&flag));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let calls_uses = vec![tool_use("c1", "cleaner", json!({}))];
+        let cancel = async {
+            started.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flag.store(true, Ordering::SeqCst);
+        };
+        let started_at = Instant::now();
+        let (results, ()) = tokio::join!(
+            execute_tool_uses(&calls_uses, &registry, &env, 1, &tx),
+            cancel
+        );
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "orchestrator must stop waiting without waiting for the tool's 150ms cleanup, took {elapsed:?}"
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].is_error, Some(true));
+        assert!(
+            results[0].content_text().contains("操作已取消"),
+            "{}",
+            results[0].content_text()
+        );
+        // The detached tool observes the same cancel flag and finishes its cleanup.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cleaned.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "detached serial tool never ran its cleanup"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {

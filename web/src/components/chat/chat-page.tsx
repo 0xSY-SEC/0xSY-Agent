@@ -11,6 +11,7 @@ import { ChatComposer } from "@/components/chat/chat-composer";
 import { ChatComposerNotices, ChatInterruptedBanner } from "@/components/chat/chat-composer-notices";
 import { ClearOutputSchemaDialog, EditResendDialog } from "@/components/chat/chat-dialogs";
 import { ChatEmpty } from "@/components/chat/chat-empty";
+import { ChatFilesPanel } from "@/components/chat/chat-files-panel";
 import { ChatHeaderBar } from "@/components/chat/chat-header-bar";
 import { LONG_THINKING_NOTICE_SECONDS } from "@/components/chat/chat-page-helpers";
 import {
@@ -22,7 +23,6 @@ import {
 import { ChatTrafficPanel } from "@/components/chat/chat-traffic-panel";
 import { ChatTranscript } from "@/components/chat/chat-transcript";
 import { PermissionApprovalQueue } from "@/components/chat/permission-approval-card";
-import { SessionFilesSheet } from "@/components/chat/session-files-sheet";
 import { SubagentBar } from "@/components/chat/subagent-bar";
 import { SubagentSheet } from "@/components/chat/subagent-sheet";
 import { useChatAutoContinue } from "@/components/chat/use-chat-auto-continue";
@@ -138,6 +138,65 @@ export function ChatPage() {
   const [eventsGen, setEventsGen] = React.useState(0);
   const [stoppingTaskId, setStoppingTaskId] = React.useState<string | null>(null);
   const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
+
+  // Refs mirror state for use inside async flows and stable callbacks.
+  const activeIdRef = React.useRef<string | null>(null);
+  const loadedIdRef = React.useRef<string | null>(null);
+  const loadingIdRef = React.useRef<string | null>(null);
+  const runningRef = React.useRef(false);
+  const stoppingRef = React.useRef(false);
+  const postingRef = React.useRef(false);
+  const stoppingTaskIdRef = React.useRef<string | null>(null);
+  const currentRunIdRef = React.useRef<string | null>(null);
+  /**
+   * Ids of tool calls present in this session's timeline (history + live `tool_use_start`).
+   * `subagent_event` frames are matched against this set so a late child event never creates a
+   * phantom running subagent node, and buffered replays are not lost to stale render state.
+   */
+  const knownToolIdsRef = React.useRef<Set<string>>(new Set());
+  const bufferingRef = React.useRef<{ sessionId: string; events: SseEvent[] } | null>(null);
+  /**
+   * Session id whose loaded snapshot was `running: true` (page refreshed mid-run). Its live-only
+   * SSE stream missed everything emitted before the refresh, so when this run's `done` arrives
+   * the page re-fetches the persisted session and reconciles the timeline.
+   */
+  const resumedRunSessionRef = React.useRef<string | null>(null);
+  const loadSeqRef = React.useRef(0);
+  const sendSeqRef = React.useRef(0);
+  const previousParamRef = React.useRef<string | null | undefined>(undefined);
+  const tasksReqSeqRef = React.useRef(0);
+  /** Incremented for every live event applied to the active session (guards open-resync races). */
+  const eventRevisionRef = React.useRef(0);
+  /** Sequence of the latest reconnect `getSession` check so an older response never wins. */
+  const openCheckSeqRef = React.useRef(0);
+  /** Latest active project id (mirrored for async flows). */
+  const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  /** Latest project-scoped session list (mirrored so openSession stays identity-stable). */
+  const sessionsRef = React.useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
+  /** Project id of the session currently open/loading (from list summary or detail). */
+  const activeSessionProjectRef = React.useRef<string | null>(null);
+  /** Previous active project id, to detect user-initiated project switches. */
+  const previousProjectIdRef = React.useRef<string | null>(activeProjectId);
+  /**
+   * Session whose event stream last reported `connected`. Guards against a stale `connected`
+   * state from the previous session briefly marking the new session's topology provider connected.
+   */
+  const eventsConnectedSessionRef = React.useRef<string | null>(null);
+
+  const activeSession = React.useMemo(
+    () => (activeId ? (sessions.find((session) => session.id === activeId) ?? null) : null),
+    [activeId, sessions],
+  );
+  /**
+   * Session's owning project: summary/detail project first, else the loader's scoped project.
+   * An active session whose project is still unknown must not borrow an unrelated active project
+   * (that would be rejected with 403); drafts use the active project directly.
+   */
+  const activeSessionProjectId =
+    activeSession?.project_id ?? activeSessionProjectRef.current ?? (activeId ? null : activeProjectId) ?? null;
+
   const {
     setPendingPermissions,
     activePendingPermissions,
@@ -146,7 +205,7 @@ export function ChatPage() {
     handlePermissionDismiss,
     permissionSubmittingRef,
     permissionDismissTimersRef,
-  } = useChatPermissions({ activeId });
+  } = useChatPermissions({ activeId, activeSessionProjectRef });
   /** Server queue still holds messages persisted nowhere (from `SessionDetail.has_pending`). */
   const [pendingQueued, setPendingQueued] = React.useState(false);
   const pendingQueuedRef = React.useRef(false);
@@ -156,10 +215,22 @@ export function ChatPage() {
   }, []);
   const [browserViewOpen, setBrowserViewOpen] = React.useState(false);
   const [trafficOpen, setTrafficOpen] = React.useState(false);
-  const [filesOpen, setFilesOpen] = React.useState(false);
-  const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap" | "blackboard">("traffic");
+  const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap" | "blackboard" | "files">("traffic");
+  const [trafficScope, setTrafficScope] = React.useState<"session" | "all">("session");
   const sitemapUi = useSitemapUi();
-  const { entries: trafficEntries, connState: trafficConnState } = useChatTraffic(trafficOpen, activeId);
+  const chatTrafficStreamScope = React.useMemo(() => {
+    if (trafficScope === "all") return activeProjectId ? { project_id: activeProjectId } : null;
+    if (!activeId) return null;
+    return {
+      session_id: activeId,
+      ...(activeSessionProjectId ? { project_id: activeSessionProjectId } : {}),
+    };
+  }, [trafficScope, activeProjectId, activeId, activeSessionProjectId]);
+  const {
+    entries: trafficEntries,
+    connState: trafficConnState,
+    error: trafficListError,
+  } = useChatTraffic(trafficOpen, chatTrafficStreamScope);
   const isDesktopSplit = useDesktopSplit();
   const modelContextWindow = useModelContextWindow(selectedModel);
 
@@ -197,55 +268,9 @@ export function ChatPage() {
     [trafficEntries, activeId],
   );
 
-  // Refs mirror state for use inside async flows and stable callbacks.
-  const activeIdRef = React.useRef<string | null>(null);
-  const loadedIdRef = React.useRef<string | null>(null);
-  const loadingIdRef = React.useRef<string | null>(null);
-  const runningRef = React.useRef(false);
-  const stoppingRef = React.useRef(false);
-  const postingRef = React.useRef(false);
-  const stoppingTaskIdRef = React.useRef<string | null>(null);
-  const currentRunIdRef = React.useRef<string | null>(null);
-  /**
-   * Ids of tool calls present in this session's timeline (history + live `tool_use_start`).
-   * `subagent_event` frames are matched against this set so a late child event never creates a
-   * phantom running subagent node, and buffered replays are not lost to stale render state.
-   */
-  const knownToolIdsRef = React.useRef<Set<string>>(new Set());
-
-  const bufferingRef = React.useRef<{ sessionId: string; events: SseEvent[] } | null>(null);
-  /**
-   * Session id whose loaded snapshot was `running: true` (page refreshed mid-run). Its live-only
-   * SSE stream missed everything emitted before the refresh, so when this run's `done` arrives
-   * the page re-fetches the persisted session and reconciles the timeline.
-   */
-  const resumedRunSessionRef = React.useRef<string | null>(null);
-  const loadSeqRef = React.useRef(0);
-  const sendSeqRef = React.useRef(0);
-  const previousParamRef = React.useRef<string | null | undefined>(undefined);
-  const tasksReqSeqRef = React.useRef(0);
-  /** Incremented for every live event applied to the active session (guards open-resync races). */
-  const eventRevisionRef = React.useRef(0);
-  /** Sequence of the latest reconnect `getSession` check so an older response never wins. */
-  const openCheckSeqRef = React.useRef(0);
-  /** Latest active project id (mirrored for async flows). */
-  const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
-  activeProjectIdRef.current = activeProjectId;
-  /** Latest project-scoped session list (mirrored so openSession stays identity-stable). */
-  const sessionsRef = React.useRef<SessionSummary[]>(sessions);
-  sessionsRef.current = sessions;
-  /** Project id of the session currently open/loading (from list summary or detail). */
-  const activeSessionProjectRef = React.useRef<string | null>(null);
-  /** Previous active project id, to detect user-initiated project switches. */
-  const previousProjectIdRef = React.useRef<string | null>(activeProjectId);
-  /**
-   * Session whose event stream last reported `connected`. Guards against a stale `connected`
-   * state from the previous session briefly marking the new session's topology provider connected.
-   */
-  const eventsConnectedSessionRef = React.useRef<string | null>(null);
-
   const { discardDeltaBatch, refreshTasks, processEvent, syncKnownToolIds } = useChatEventProcessor({
     activeIdRef,
+    activeSessionProjectRef,
     dispatch,
     knownToolIdsRef,
     runningRef,
@@ -288,9 +313,11 @@ export function ChatPage() {
 
   const { eventsState } = useChatSessionStream({
     activeId,
+    sessionProjectId: activeSessionProjectId,
     eventsSince,
     eventsGen,
     activeIdRef,
+    activeSessionProjectRef,
     loadSeqRef,
     loadingIdRef,
     bufferingRef,
@@ -601,6 +628,7 @@ export function ChatPage() {
   const { handleContinue, handleCancelAutoContinue } = useChatAutoContinue({
     activeId,
     activeIdRef,
+    activeSessionProjectRef,
     interruptionSig,
     interruptedSigRef,
     running,
@@ -623,6 +651,7 @@ export function ChatPage() {
 
   const { handleForkMessage, handleRetryMessage, handleOpenEditResend, handleSubmitEditResend } = useChatBranchActions({
     activeIdRef,
+    activeSessionProjectRef,
     branchBusyRef,
     setBranchBusy,
     openSession,
@@ -651,12 +680,15 @@ export function ChatPage() {
     setFocusNonce,
     setDragActive,
     sitemapUi,
+    activeProjectId,
+    activeId,
     setTrafficOpen,
     setSideTab,
   });
 
   const { stop, handleStopTask } = useChatRunControl({
     activeIdRef,
+    activeSessionProjectRef,
     userStopRef,
     resumedRunSessionRef,
     interruptedSigRef,
@@ -670,10 +702,6 @@ export function ChatPage() {
     refreshTasks,
   });
 
-  const activeSession = React.useMemo(
-    () => (activeId ? (sessions.find((session) => session.id === activeId) ?? null) : null),
-    [activeId, sessions],
-  );
   const title = activeId ? activeSession?.title || detailTitle || "新对话" : "新对话";
   /** Active session's mode (detail first, then list summary); drafts use the mode chosen for the next session. */
   const sessionEngagementMode: EngagementMode = activeId
@@ -820,6 +848,17 @@ export function ChatPage() {
       >
         黑板
       </Button>
+      <Button
+        type="button"
+        variant={sideTab === "files" ? "secondary" : "ghost"}
+        size="xs"
+        onClick={() => setSideTab("files")}
+        aria-pressed={sideTab === "files"}
+        data-testid="chat-side-tab-files"
+        className="text-[11px]"
+      >
+        文件
+      </Button>
     </div>
   );
 
@@ -829,13 +868,22 @@ export function ChatPage() {
       <ChatTrafficPanel
         key={activeId ?? "draft"}
         sessionId={activeId}
+        projectId={activeSessionProjectId}
         entries={trafficEntries}
         connState={trafficConnState}
+        listError={trafficListError}
+        scope={trafficScope}
+        onScopeChange={setTrafficScope}
         onClose={() => setTrafficOpen(false)}
         onSendToAgent={handleTrafficSendToAgent}
       />
     ) : sideTab === "blackboard" ? (
-      <BlackboardPanel sessionId={activeId} />
+      <BlackboardPanel sessionId={activeId} projectId={activeSessionProjectId} />
+    ) : sideTab === "files" ? (
+      <ChatFilesPanel
+        projectId={activeProjectId ?? activeSession?.project_id ?? null}
+        projectName={activeProject?.name ?? activeSession?.project_name ?? null}
+      />
     ) : (
       <SitemapPanel
         sessionId={activeId}
@@ -881,7 +929,10 @@ export function ChatPage() {
           pendingClearOutputSchema={pendingClearOutputSchema}
           outputSchemaSummary={outputSchemaSummary}
           onOpenClearOutputSchema={() => setClearOutputSchemaDialogOpen(true)}
-          onOpenFiles={() => setFilesOpen(true)}
+          onOpenFiles={() => {
+            setSideTab("files");
+            setTrafficOpen(true);
+          }}
           trafficOpen={trafficOpen}
           onToggleTraffic={() => setTrafficOpen((v) => !v)}
           sitemapFloatingOpen={sitemapUi.floatingOpen}
@@ -1055,14 +1106,6 @@ export function ChatPage() {
         ) : null}
       </div>
 
-      <SessionFilesSheet
-        open={filesOpen}
-        onOpenChange={setFilesOpen}
-        projectId={activeProjectId}
-        sessionId={activeId}
-        rootHint={effectiveCwd}
-      />
-
       {!isDesktopSplit ? (
         <Sheet open={trafficOpen} onOpenChange={setTrafficOpen}>
           <SheetContent
@@ -1088,6 +1131,7 @@ export function ChatPage() {
         activeKey={subagentKey}
         onSelect={setSubagentKey}
         sessionId={activeId}
+        projectId={activeSessionProjectId}
         onStopTask={(entry) => void handleStopTask(entry)}
         stoppingTaskId={stoppingTaskId}
       />
@@ -1113,7 +1157,12 @@ export function ChatPage() {
         }}
       />
 
-      <BrowserViewSheet open={browserViewOpen} onOpenChange={setBrowserViewOpen} sessionId={activeId} />
+      <BrowserViewSheet
+        open={browserViewOpen}
+        onOpenChange={setBrowserViewOpen}
+        sessionId={activeId}
+        projectId={activeSessionProjectId}
+      />
       <SitemapWorkbench sessionId={activeId} />
     </div>
   );

@@ -430,6 +430,11 @@ pub struct TrafficDetail {
     pub error: Option<String>,
     #[serde(default)]
     pub frames: Vec<WsFrame>,
+    /// True when this connection produced more than [`MAX_WS_FRAMES_PER_ENTRY`] frames and the
+    /// oldest frames were dropped (so `frames.len() == MAX_WS_FRAMES_PER_ENTRY` means "capped",
+    /// not "exactly this many frames in total").
+    #[serde(default)]
+    pub frames_truncated: bool,
     #[serde(default)]
     pub replayed_from: Option<u64>,
 }
@@ -900,6 +905,7 @@ struct StoredEntry {
     response_body_bytes: Option<u64>,
     error: Option<String>,
     frames: Vec<WsFrame>,
+    frames_truncated: bool,
     replayed_from: Option<u64>,
     ws_total_bytes: u64,
 }
@@ -947,6 +953,7 @@ impl StoredEntry {
             response: self.response.clone(),
             error: self.error.clone(),
             frames: self.frames.clone(),
+            frames_truncated: self.frames_truncated,
             replayed_from: self.replayed_from,
         }
     }
@@ -1022,6 +1029,7 @@ impl StoredEntry {
             response_body_bytes,
             error: d.error,
             frames: d.frames,
+            frames_truncated: d.frames_truncated,
             replayed_from: d.replayed_from,
             ws_total_bytes,
         }
@@ -1458,6 +1466,7 @@ impl TrafficStore {
                     response_body_bytes: None,
                     error: None,
                     frames: Vec::new(),
+                    frames_truncated: false,
                     replayed_from: None,
                     ws_total_bytes: 0,
                 };
@@ -1575,6 +1584,7 @@ impl TrafficStore {
                 if entry.frames.len() > MAX_WS_FRAMES_PER_ENTRY {
                     let excess = entry.frames.len() - MAX_WS_FRAMES_PER_ENTRY;
                     entry.frames.drain(0..excess);
+                    entry.frames_truncated = true;
                 }
                 entry.ws_total_bytes = entry.ws_total_bytes.saturating_add(data_len);
                 entry.summary.size = entry.ws_total_bytes;
@@ -1637,6 +1647,7 @@ impl TrafficStore {
                     response_body_bytes: None,
                     error: None,
                     frames: vec![WsFrame { time: ts, direction, opcode, data, truncated }],
+                    frames_truncated: false,
                     replayed_from: None,
                     ws_total_bytes: data_len,
                 };
@@ -1769,6 +1780,7 @@ impl TrafficStore {
             response_body_bytes: Some(response_body_bytes),
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from,
             ws_total_bytes: 0,
         };
@@ -1843,7 +1855,7 @@ impl TrafficStore {
             redact_traffic_body(&mut b, &secrets);
             cap_captured_body(b, limit)
         });
-        let frames: Vec<WsFrame> = exchange
+        let mut frames: Vec<WsFrame> = exchange
             .frames
             .into_iter()
             .map(|mut f| {
@@ -1851,6 +1863,12 @@ impl TrafficStore {
                 f
             })
             .collect();
+        let mut frames_truncated = false;
+        if frames.len() > MAX_WS_FRAMES_PER_ENTRY {
+            let excess = frames.len() - MAX_WS_FRAMES_PER_ENTRY;
+            frames.drain(0..excess);
+            frames_truncated = true;
+        }
         let (host, path) = split_host_path(url);
         let trim_opt = |v: Option<String>| {
             v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -1948,6 +1966,7 @@ impl TrafficStore {
             response_body_bytes,
             error: exchange.error,
             frames,
+            frames_truncated,
             replayed_from: exchange.replayed_from,
             ws_total_bytes: 0,
         };
@@ -2894,20 +2913,78 @@ mod tests {
         assert_eq!(d.frames[0].direction, "sent");
         assert_eq!(d.frames[1].direction, "received");
         assert_eq!(d.frames[0].opcode, 1);
+        assert!(!d.frames_truncated, "no frames dropped yet");
 
-        // Frame cap: at most 500 frames kept, size keeps accumulating.
-        for i in 0..600 {
+        // Exactly at the cap (500 total, 2 existing + 498 new): not truncated.
+        for i in 0..(MAX_WS_FRAMES_PER_ENTRY as u64 - 2) {
             store.handle_ws_notification(
                 &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"received","opcode":2,"data":"abcd","timestamp_ms":2000 + i}),
                 Some("sess-1"),
                 Some("sess-1"),
             );
         }
+        let d_at_cap = store.get(1).unwrap();
+        assert_eq!(d_at_cap.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+        assert!(!d_at_cap.frames_truncated, "exactly {MAX_WS_FRAMES_PER_ENTRY} frames is not truncated");
+        assert_eq!(d_at_cap.frames[0].time, 1000, "oldest original frame still present");
+
+        // One more frame (501st) drops the oldest and marks the detail as truncated.
+        store.handle_ws_notification(
+            &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"received","opcode":2,"data":"abcd","timestamp_ms":9000}),
+            Some("sess-1"),
+            Some("sess-1"),
+        );
+        let d_over = store.get(1).unwrap();
+        assert_eq!(d_over.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+        assert!(d_over.frames_truncated, "501st frame must flag truncation");
+        assert_eq!(d_over.frames[0].time, 1005, "oldest frame (ts 1000) was dropped");
+        assert_eq!(d_over.frames[MAX_WS_FRAMES_PER_ENTRY - 1].time, 9000);
+
+        // More frames keep the cap and the flag sticky; size keeps accumulating.
+        for i in 0..101 {
+            store.handle_ws_notification(
+                &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"received","opcode":2,"data":"abcd","timestamp_ms":9001 + i}),
+                Some("sess-1"),
+                Some("sess-1"),
+            );
+        }
         let d2 = store.get(1).unwrap();
         assert_eq!(d2.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+        assert!(d2.frames_truncated);
         assert_eq!(d2.summary.size, 12 + 600 * 4);
         assert_eq!(d2.summary.body_bytes, 12 + 600 * 4);
         assert_eq!(d2.summary.wire_bytes, 12 + 600 * 4);
+    }
+
+    #[test]
+    fn websocket_frames_truncated_flag_persists_and_defaults_false_for_legacy_rows() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-ws-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            for i in 0..=(MAX_WS_FRAMES_PER_ENTRY as u64) {
+                assert!(store.handle_ws_notification(
+                    &json!({"socket_key":"sockT","url":"wss://t.test/ws","direction":"received","opcode":1,"data":"x","timestamp_ms":1000 + i}),
+                    Some("s1"),
+                    Some("s1"),
+                ));
+            }
+            let d = store.get(1).unwrap();
+            assert_eq!(d.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+            assert!(d.frames_truncated);
+        }
+        let reopened = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let d = reopened.get(1).unwrap();
+        assert_eq!(d.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+        assert!(d.frames_truncated, "truncation flag survives the JSONL roundtrip");
+
+        // Rows persisted before this field existed deserialize as not truncated.
+        let mut legacy = serde_json::to_value(&d).unwrap();
+        legacy.as_object_mut().unwrap().remove("frames_truncated");
+        let legacy: TrafficDetail = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.frames_truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

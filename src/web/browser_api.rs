@@ -2,7 +2,9 @@
 //!
 //! * `GET /api/browser/status` — cached status (`available`, `running`, `url`, `title`, `cdp_url`,
 //!   `error`) plus `instances` array; supports `?session=<id>&browser_session=<handle>` filtering
-//!   (`session_id` query alias also accepted). Never starts Chrome/sidecar.
+//!   (`session_id` query alias also accepted). Optional ownership scope `?project_id=` /
+//!   `?session_id=` returns only instances owned by that project/session; pairing a session
+//!   with another project's id answers `403`. Never starts Chrome/sidecar.
 //! * `POST /api/browser/takeover` — `{session_id?, browser_session?, mode:"human"|"agent"}`; invalid
 //!   mode -> 400; `human` lazily starts the instance and switches to human control.
 //! * `GET /api/browser/view/stream` — SSE screencast stream (`?session_id=...&browser_session=...`),
@@ -152,13 +154,155 @@ fn validate_project_id_param(state: &WebState, project_id: Option<&str>) -> Resu
     Ok(())
 }
 
+/// Browser mutation/input endpoints must name the owning project or session; an unscoped
+/// request must never fall back to the most recent instance (which may belong to another
+/// project).
+fn require_browser_scope(
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(), Response> {
+    if session_id.is_none() && project_id.is_none() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "project_id or session_id is required",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_browser_target(
     state: &WebState,
     session_id: Option<&str>,
     project_id: Option<&str>,
 ) -> Result<(), Response> {
     validate_project_id_param(state, project_id)?;
-    validate_session_id_param(state, session_id)
+    validate_session_id_param(state, session_id)?;
+    // Hard constraint: a session belongs to exactly one project. Reject a request that pairs a
+    // session recorded under one project with a different project instead of letting it tag the
+    // browser (and its captured traffic) under the wrong project. Legacy sessions without a
+    // recorded project stay unattributed and may be tagged explicitly.
+    if let (Some(session_id), Some(project_id)) = (session_id, project_id) {
+        let owner = session_meta::load(&state.session_dir, session_id)
+            .and_then(|meta| meta.project_id)
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        if let Some(owner) = owner
+            && owner != project_id
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                format!("session_id `{session_id}` and project_id `{project_id}` conflict"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject a request that resolved an instance owned by a different session or project.
+fn verify_instance_ownership(
+    inst: &BrowserInstance,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(session_id) = session_id
+        && inst
+            .session_id
+            .as_deref()
+            .is_some_and(|owner| owner != session_id)
+    {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "browser instance belongs to another session",
+        ));
+    }
+    if let Some(project_id) = project_id
+        && inst
+            .manager
+            .project_id()
+            .as_deref()
+            .is_some_and(|owner| owner != project_id)
+    {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "browser instance belongs to another project",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the effective project/session authorization scope for a browser request (same
+/// narrowing rules as agent runs: a session-level scope can only narrow the project scope).
+fn resolve_browser_scope(
+    state: &WebState,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<crate::scope::ScopePolicy> {
+    let meta = session_id.and_then(|sid| session_meta::load(&state.session_dir, sid));
+    let effective_project = project_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.session_project_id(meta.as_ref()));
+    let project_scope = effective_project
+        .as_deref()
+        .and_then(|pid| state.projects.get(pid))
+        .and_then(|project| project.scope);
+    let session_scope = meta.and_then(|meta| meta.scope);
+    super::runner::effective_session_scope(session_scope.as_ref(), project_scope.as_ref())
+}
+
+/// Scope for an already-resolved instance: the request's session/project when present, else the
+/// instance's own recorded owner (covers explicit `key` lookups and unnamed requests).
+fn scope_for_instance(
+    state: &WebState,
+    inst: &BrowserInstance,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<crate::scope::ScopePolicy> {
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| inst.session_id.clone());
+    let pid = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| inst.manager.project_id());
+    resolve_browser_scope(state, sid.as_deref(), pid.as_deref())
+}
+
+/// Forward the resolved scope to the sidecar (`start.scope` on the next start / `set_policy`
+/// when already running). An empty/unenforced policy stays `None` (legacy behaviour).
+fn apply_scope_to_instance(inst: &BrowserInstance, scope: Option<&crate::scope::ScopePolicy>) {
+    inst.manager
+        .set_scope(scope.filter(|policy| policy.is_enforced()).cloned());
+}
+
+/// Most recently used instance owned by `project_id` (never another project's instance).
+fn most_recent_instance_for_project(
+    pool: &crate::browser::pool::BrowserPool,
+    project_id: &str,
+) -> Option<Arc<BrowserInstance>> {
+    pool.all_instances()
+        .into_iter()
+        .find(|inst| inst.manager.project_id().as_deref() == Some(project_id))
+}
+
+/// Reject a navigation target outside the effective project/session scope.
+fn check_navigation_scope(
+    scope: Option<&crate::scope::ScopePolicy>,
+    url: &str,
+) -> Result<(), Response> {
+    let Some(scope) = scope.filter(|policy| policy.is_enforced()) else {
+        return Ok(());
+    };
+    if url.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    scope
+        .check_url(url)
+        .map_err(|err| json_error(StatusCode::FORBIDDEN, err.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -186,25 +330,45 @@ async fn browser_status(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let session_filter = query
-        .get("session")
-        .or_else(|| query.get("session_id"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let bs_filter = query
-        .get("browser_session")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let clean = |key: &str| {
+        query
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let legacy_session_filter = clean("session");
+    let session_id_filter = clean("session_id");
+    let project_id_filter = clean("project_id");
+    let bs_filter = clean("browser_session");
+
+    // Optional ownership scope: validate the session/project pair exactly like the mutating
+    // browser endpoints (unknown ids -> 400, session recorded under another project -> 403).
+    if let Err(response) = validate_browser_target(
+        &state,
+        session_id_filter.as_deref(),
+        project_id_filter.as_deref(),
+    ) {
+        return response;
+    }
 
     let filtered: Vec<Arc<BrowserInstance>> = state
         .browser_pool
         .all_instances()
         .into_iter()
-        .filter(|inst| match session_filter {
+        .filter(|inst| match legacy_session_filter.as_deref() {
             None => true,
             Some(sf) => inst.session_id.as_deref() == Some(sf) || inst.key == sf,
         })
-        .filter(|inst| match bs_filter {
+        .filter(|inst| match session_id_filter.as_deref() {
+            None => true,
+            Some(sid) => inst.session_id.as_deref() == Some(sid),
+        })
+        .filter(|inst| match project_id_filter.as_deref() {
+            None => true,
+            Some(pid) => inst.manager.project_id().as_deref() == Some(pid),
+        })
+        .filter(|inst| match bs_filter.as_deref() {
             None => true,
             Some(bf) => inst.browser_session.as_deref() == Some(bf),
         })
@@ -285,6 +449,9 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
     if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
+    if let Err(r) = require_browser_scope(session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
@@ -342,6 +509,11 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
             inst.manager.set_project_id(p);
         }
     }
+    if let Err(r) = verify_instance_ownership(&inst, None, project_id.as_deref()) {
+        return r;
+    }
+    let scope = scope_for_instance(&state, &inst, session_id.as_deref(), project_id.as_deref());
+    apply_scope_to_instance(&inst, scope.as_ref());
     inst.touch();
 
     if mode == "human" {
@@ -387,16 +559,67 @@ async fn browser_instances_stop(State(state): State<Arc<WebState>>, body: Bytes)
         Ok(s) => s,
         Err(r) => return r,
     };
-    if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
-        return r;
-    }
+    let project_id = match opt_string_field(&v, "project_id") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
+    if let Err(r) = require_browser_scope(session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
+    if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     let found = if let Some(k) = v.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        state.browser_pool.find_by_key(k)
+        match state.browser_pool.find_by_key(k) {
+            Some(existing) => {
+                // `key` lookup must not stop an instance owned by another session/project.
+                if let Some(sid) = session_id.as_deref()
+                    && existing.session_id.as_deref() != Some(sid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another session",
+                    );
+                }
+                if let Some(pid) = project_id.as_deref()
+                    && existing
+                        .manager
+                        .project_id()
+                        .as_deref()
+                        .is_some_and(|p| p != pid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another project",
+                    );
+                }
+                Some(existing)
+            }
+            None => None,
+        }
     } else {
-        state.browser_pool.find(session_id.as_deref(), browser_session.as_deref())
+        match state
+            .browser_pool
+            .find(session_id.as_deref(), browser_session.as_deref())
+        {
+            Some(existing) => {
+                if let Err(r) =
+                    verify_instance_ownership(&existing, None, project_id.as_deref())
+                {
+                    return r;
+                }
+                Some(existing)
+            }
+            None => match project_id.as_deref() {
+                Some(pid) if session_id.is_none() && browser_session.is_none() => {
+                    most_recent_instance_for_project(&state.browser_pool, pid)
+                }
+                _ => None,
+            },
+        }
     };
     match found {
         Some(inst) => {
@@ -456,6 +679,11 @@ async fn browser_view_stream(
             .find(session_id.as_deref(), browser_session.as_deref())
         {
             Some(existing) => {
+                if let Err(r) =
+                    verify_instance_ownership(&existing, None, project_id.as_deref())
+                {
+                    return r;
+                }
                 // Read-only stream: never re-tag an existing instance just because the request
                 // carried a `project_id`; ownership is set only on explicit create/takeover.
                 existing.touch();
@@ -472,6 +700,20 @@ async fn browser_view_stream(
                     .await
             }
         }
+    } else if let Some(pid) = project_id.as_deref() {
+        // Project-only request: never borrow another project's most recent instance.
+        match most_recent_instance_for_project(&state.browser_pool, pid) {
+            Some(existing) => {
+                existing.touch();
+                Ok(existing)
+            }
+            None => {
+                state
+                    .browser_pool
+                    .get_or_create_checked_with_project(None, None, Some(pid))
+                    .await
+            }
+        }
     } else {
         match state.browser_pool.most_recent_instance() {
             Some(existing) => {
@@ -481,7 +723,7 @@ async fn browser_view_stream(
             None => {
                 state
                     .browser_pool
-                    .get_or_create_checked_with_project(None, None, project_id.as_deref())
+                    .get_or_create_checked_with_project(None, None, None)
                     .await
             }
         }
@@ -490,6 +732,12 @@ async fn browser_view_stream(
         Ok(i) => i,
         Err(msg) => return json_error(StatusCode::CONFLICT, msg),
     };
+    if let Err(r) = verify_instance_ownership(&inst, None, project_id.as_deref()) {
+        return r;
+    }
+    let scope = scope_for_instance(&state, &inst, session_id.as_deref(), project_id.as_deref());
+    apply_scope_to_instance(&inst, scope.as_ref());
+    let stream_scope = scope.filter(|policy| policy.is_enforced());
     let mgr = inst.manager.clone();
 
     // Subscribe before starting screencast so no early frames are lost.
@@ -545,6 +793,12 @@ async fn browser_view_stream(
                         .request("view", json!({"action": "state"}), Some(Duration::from_secs(3)))
                         .await
                     {
+                        // Never surface page URLs outside the project/session scope.
+                        if let Some(scope) = &stream_scope
+                            && scope.check_reported_urls(&val).is_err()
+                        {
+                            continue;
+                        }
                         let payload = json!({
                             "type": "page",
                             "running": true,
@@ -651,16 +905,25 @@ async fn browser_view_input(State(state): State<Arc<WebState>>, body: Bytes) -> 
         Ok(s) => s,
         Err(r) => return r,
     };
-    if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
+    let project_id = match opt_string_field(&v, "project_id") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
-    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
+    if let Err(r) = require_browser_scope(session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
+    if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
 
     let pool = &state.browser_pool;
     let inst = if session_id.is_some() || browser_session.is_some() {
         pool.find(session_id.as_deref(), browser_session.as_deref())
+    } else if let Some(pid) = project_id.as_deref() {
+        most_recent_instance_for_project(pool, pid)
     } else {
         pool.most_recent_instance()
     };
@@ -671,6 +934,11 @@ async fn browser_view_input(State(state): State<Arc<WebState>>, body: Bytes) -> 
             "browser instance is not in human control mode",
         );
     };
+    if let Err(r) = verify_instance_ownership(&inst, None, project_id.as_deref()) {
+        return r;
+    }
+    let scope = scope_for_instance(&state, &inst, session_id.as_deref(), project_id.as_deref());
+    apply_scope_to_instance(&inst, scope.as_ref());
     if inst.manager.control_mode() != "human" {
         return json_error(
             StatusCode::CONFLICT,
@@ -796,6 +1064,9 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
     if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
+    if let Err(r) = require_browser_scope(session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
@@ -829,6 +1100,7 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
     }
 
     let pool = &state.browser_pool;
+    let request_scope = resolve_browser_scope(&state, session_id.as_deref(), project_id.as_deref());
 
     // Normalize + policy check before creating or launching any browser instance.
     let mut norm_url: Option<String> = None;
@@ -848,8 +1120,17 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         }
     }
     if let Some(nu) = norm_url.as_deref().filter(|u| *u != "about:blank") {
+        // Project/session scope is checked first (no DNS resolution for out-of-scope hosts).
+        if let Err(r) = check_navigation_scope(request_scope.as_ref(), nu) {
+            return r;
+        }
         match validate_and_normalize_url_async(nu, &pool.policy_config()).await {
-            Ok(canonical) => norm_url = Some(canonical),
+            Ok(canonical) => {
+                if let Err(r) = check_navigation_scope(request_scope.as_ref(), &canonical) {
+                    return r;
+                }
+                norm_url = Some(canonical);
+            }
             Err(reason) if reason.starts_with("invalid URL") => {
                 return json_error(StatusCode::BAD_REQUEST, reason);
             }
@@ -860,9 +1141,37 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
     }
 
     let found = if let Some(k) = explicit_key.as_deref() {
-        pool.find_by_key(k)
+        match pool.find_by_key(k) {
+            Some(existing) => {
+                // `key` lookup must not act on an instance owned by another session/project.
+                if let Some(sid) = session_id.as_deref()
+                    && existing.session_id.as_deref() != Some(sid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another session",
+                    );
+                }
+                if let Some(pid) = project_id.as_deref()
+                    && existing
+                        .manager
+                        .project_id()
+                        .as_deref()
+                        .is_some_and(|p| p != pid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another project",
+                    );
+                }
+                Some(existing)
+            }
+            None => None,
+        }
     } else if session_id.is_some() || browser_session.is_some() {
         pool.find(session_id.as_deref(), browser_session.as_deref())
+    } else if let Some(pid) = project_id.as_deref() {
+        most_recent_instance_for_project(pool, pid)
     } else {
         pool.most_recent_instance()
     };
@@ -888,8 +1197,20 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
             Err(msg) => return json_error(StatusCode::CONFLICT, msg),
         },
     };
+    if let Err(r) = verify_instance_ownership(&inst, None, project_id.as_deref()) {
+        return r;
+    }
     // Existing instances keep their ownership: view/action is not an explicit takeover and
     // must not re-tag an instance just because the request carried `project_id`.
+    let scope = scope_for_instance(&state, &inst, session_id.as_deref(), project_id.as_deref());
+    apply_scope_to_instance(&inst, scope.as_ref());
+    // The instance-derived scope (e.g. an explicit `key` lookup without session/project params)
+    // applies to the navigation target as well.
+    if let Some(nu) = norm_url.as_deref().filter(|u| *u != "about:blank") {
+        if let Err(r) = check_navigation_scope(scope.as_ref(), nu) {
+            return r;
+        }
+    }
     inst.touch();
 
     // Human view write actions (navigate/back/forward/reload/new_tab/activate_tab/close_tab)
@@ -920,8 +1241,14 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
 
     match inst.manager.request("view", params, Some(timeout)).await {
         Ok(val) => {
-            // Defense in depth: never surface view state whose URL violates the URL/SSRF policy
-            // (e.g. after back/forward/reload or an external navigation).
+            // Defense in depth: never surface view state whose URL violates the project/session
+            // scope or the URL/SSRF policy (e.g. after back/forward/reload or an external
+            // navigation).
+            if let Some(scope) = scope.as_ref().filter(|policy| policy.is_enforced())
+                && let Err(err) = scope.check_reported_urls(&val)
+            {
+                return json_error(StatusCode::FORBIDDEN, err.to_string());
+            }
             if let Some(resp_url) = val
                 .get("url")
                 .and_then(Value::as_str)
@@ -956,7 +1283,7 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
             let err_text = e.to_string();
             let lower = err_text.to_ascii_lowercase();
             let msg = format!("browser view action failed: {err_text}");
-            if lower.contains("blocked") && lower.contains("policy") {
+            if (lower.contains("blocked") && lower.contains("policy")) || lower.contains("out of scope") {
                 json_error(StatusCode::FORBIDDEN, msg)
             } else if lower.contains("human")
                 && (lower.contains("takeover") || lower.contains("control"))
@@ -1090,6 +1417,7 @@ mod view_tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("missing-python").join("python")),
             ..Config::default()
         };
@@ -1125,6 +1453,17 @@ mod view_tests {
     fn seed_session(state: &WebState, id: &str) {
         let _ = std::fs::create_dir_all(&state.session_dir);
         std::fs::write(state.session_dir.join(format!("{id}.jsonl")), "").unwrap();
+    }
+
+    fn seed_session_in_project(state: &WebState, id: &str, project_id: Option<&str>) {
+        let _ = std::fs::create_dir_all(&state.session_dir);
+        let mut meta = crate::session_meta::SessionMeta::fresh(
+            id,
+            "Test Session",
+            state.cwd.to_string_lossy().into_owned(),
+        );
+        meta.project_id = project_id.map(str::to_string);
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
     }
 
     async fn create_project_via_http(app: &Router, name: &str) -> String {
@@ -1264,15 +1603,14 @@ mod view_tests {
         );
         let app = router(state.clone());
 
-        let (st1, b1) = send(&app, post_json("/api/browser/view/action", json!({"action": "state"}))).await;
-        assert_eq!(st1, StatusCode::OK);
-        assert_eq!(
-            parse_body(&b1),
-            json!({
-                "ok": true, "running": false, "url": null, "title": null,
-                "active_target_id": null, "screencast_target": null,
-                "can_go_back": false, "can_go_forward": false, "tabs": []
-            })
+        // Missing project_id/session_id is rejected (400): an unscoped request must not
+        // resolve another project's instance.
+        let (st0, b0) = send(&app, post_json("/api/browser/view/action", json!({"action": "state"}))).await;
+        assert_eq!(st0, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b0));
+        assert!(
+            parse_body(&b0)["error"].as_str().unwrap_or("").contains("project_id or session_id is required"),
+            "{}",
+            String::from_utf8_lossy(&b0)
         );
         assert!(state.browser_pool.is_empty(), "state must not create pool instance");
 
@@ -1282,7 +1620,14 @@ mod view_tests {
         )
         .await;
         assert_eq!(st2, StatusCode::OK);
-        assert_eq!(parse_body(&b2)["running"], false);
+        assert_eq!(
+            parse_body(&b2),
+            json!({
+                "ok": true, "running": false, "url": null, "title": null,
+                "active_target_id": null, "screencast_target": null,
+                "can_go_back": false, "can_go_forward": false, "tabs": []
+            })
+        );
         assert!(state.browser_pool.is_empty());
 
         // Pre-existing shell instance that is not running: still 200 running:false, never spawned.
@@ -1440,11 +1785,15 @@ mod view_tests {
         let st_bc2 = parse_body(&bc2);
         assert!(!st_bc2["tabs"].as_array().unwrap().is_empty(), "closing last tab must keep one tab");
 
-        // Lookup by `key` works; unknown key for state returns running:false without creating.
+        // Lookup by `key` works when scoped to the owning session; unknown key for state
+        // returns running:false without creating.
         let inst = state.browser_pool.find(Some("vn1"), None).unwrap();
         let (stk, bk) = send(
             &app,
-            post_json("/api/browser/view/action", json!({"key": inst.key, "action": "state"})),
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "vn1", "key": inst.key, "action": "state"}),
+            ),
         )
         .await;
         assert_eq!(stk, StatusCode::OK);
@@ -1453,7 +1802,10 @@ mod view_tests {
         let pool_len_before = state.browser_pool.len();
         let (_, bku) = send(
             &app,
-            post_json("/api/browser/view/action", json!({"key": "nonexistent-key-xyz", "action": "state"})),
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "vn1", "key": "nonexistent-key-xyz", "action": "state"}),
+            ),
         )
         .await;
         assert_eq!(parse_body(&bku)["running"], false);
@@ -1716,11 +2068,13 @@ mod view_tests {
             BrowserPolicyConfig { block_private: false, ..Default::default() },
         );
         let app = router(state.clone());
-        seed_session(&state, "lock-sess");
         let default_id = state.projects.default_project_id().unwrap();
         let other_id = create_project_via_http(&app, "Other Project").await;
+        // Two sessions in two different projects.
+        seed_session_in_project(&state, "lock-sess", Some(&default_id));
+        seed_session_in_project(&state, "other-sess", Some(&other_id));
 
-        // Explicit takeover creates the instance owned by the default project.
+        // Each session's takeover creates its own project-owned instance.
         let (st, b) = send(
             &app,
             post_json(
@@ -1732,8 +2086,19 @@ mod view_tests {
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let inst = state.browser_pool.find(Some("lock-sess"), None).unwrap();
         assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+        let (st, _) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "other-sess", "mode": "agent", "project_id": other_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let other_inst = state.browser_pool.find(Some("other-sess"), None).unwrap();
+        assert_eq!(other_inst.manager.project_id().as_deref(), Some(other_id.as_str()));
 
-        // view stream with a different project_id must not re-tag the existing instance.
+        // Pairing a session with a different project is rejected (403) on every endpoint.
         let res = app
             .clone()
             .oneshot(get(&format!(
@@ -1741,15 +2106,7 @@ mod view_tests {
             )))
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        drop(res.into_body());
-        assert_eq!(
-            inst.manager.project_id().as_deref(),
-            Some(default_id.as_str()),
-            "view stream must not re-tag an existing instance"
-        );
-
-        // view action (state) with a different project_id also keeps ownership unchanged.
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
         let (st, b) = send(
             &app,
             post_json(
@@ -1758,10 +2115,28 @@ mod view_tests {
             ),
         )
         .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            parse_body(&b)["error"].as_str().unwrap_or("").contains("conflict"),
+            "{}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+
+        // Consistent session + project works and keeps ownership unchanged.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"action": "state", "session_id": "lock-sess", "project_id": default_id}),
+            ),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
 
-        // Unnamed view stream (most-recent instance branch) with project_id also keeps ownership.
+        // Project-only requests select that project's own instance (never another project's
+        // most-recent one) and never re-tag it.
         let res = app
             .clone()
             .oneshot(get(&format!("/api/browser/view/stream?project_id={other_id}")))
@@ -1769,13 +2144,194 @@ mod view_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         drop(res.into_body());
+        assert_eq!(state.browser_pool.len(), 2, "project-only stream must not create an extra instance");
+        assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+        assert_eq!(other_inst.manager.project_id().as_deref(), Some(other_id.as_str()));
+
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"action": "state", "project_id": other_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(state.browser_pool.len(), 2);
+
+        inst.manager.stop().await;
+        other_inst.manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn browser_endpoints_enforce_scope_project_ownership_and_key_ownership() {
+        let dir = TempDir::new("browser-scope-gate");
+        let fake = FakeSidecar::new("browser-scope-gate-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        let cwd = dir.path().join("proj-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let scoped = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Browser Scoped".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                scope: Some(crate::scope::ScopePolicy {
+                    domains: vec!["localhost".into()],
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let other_id = create_project_via_http(&app, "Browser Other").await;
+        seed_session_in_project(&state, "scoped-sess", Some(&scoped.id));
+        seed_session_in_project(&state, "other-sess", Some(&other_id));
+
+        // Takeover with a conflicting project_id is rejected before any instance is created.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "scoped-sess", "mode": "human", "project_id": other_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        assert!(state.browser_pool.is_empty());
+
+        // Valid takeover forwards the project scope to the sidecar (`start.scope`).
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "scoped-sess", "mode": "human", "project_id": scoped.id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let inst = state.browser_pool.find(Some("scoped-sess"), None).unwrap();
+        let start_params: Value = serde_json::from_str(
+            &std::fs::read_to_string(inst.manager.screenshot_dir().join("start_params.json"))
+                .expect("start_params.json written by fake sidecar"),
+        )
+        .unwrap();
         assert_eq!(
-            inst.manager.project_id().as_deref(),
-            Some(default_id.as_str()),
-            "unnamed view stream must not re-tag the most recent instance"
+            start_params["scope"]["domains"],
+            json!(["localhost"]),
+            "project scope must be forwarded to the sidecar: {start_params}"
+        );
+
+        // Out-of-scope navigation is rejected with 403 `out of scope` (before URL policy/DNS).
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "scoped-sess", "action": "navigate", "url": "http://evil.example/x"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            parse_body(&b)["error"].as_str().unwrap_or("").contains("out of scope"),
+            "{}",
+            String::from_utf8_lossy(&b)
+        );
+
+        // In-scope navigation passes both the scope and the URL policy.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "scoped-sess", "action": "navigate", "url": "http://localhost:9/ok"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(parse_body(&b)["url"], "http://localhost:9/ok");
+
+        // Wrong key: an instance owned by another session/project cannot be acted on or stopped.
+        let (st, _) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "other-sess", "mode": "agent", "project_id": other_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let other_inst = state.browser_pool.find(Some("other-sess"), None).unwrap();
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({
+                    "session_id": "scoped-sess",
+                    "project_id": scoped.id,
+                    "key": other_inst.key,
+                    "action": "state"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/instances/stop",
+                json!({
+                    "session_id": "scoped-sess",
+                    "project_id": scoped.id,
+                    "key": other_inst.key
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            state.browser_pool.find(Some("other-sess"), None).is_some(),
+            "another session's instance must not be stopped through a forged key"
+        );
+
+        // An explicit key without project_id/session_id is rejected (400): unscoped requests
+        // must not resolve another project's instance.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"key": inst.key, "action": "navigate", "url": "http://evil.example/x"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            parse_body(&b)["error"].as_str().unwrap_or("").contains("project_id or session_id is required"),
+            "{}",
+            String::from_utf8_lossy(&b)
+        );
+        // With the owning session named, the same key lookup enforces its scope and rejects
+        // out-of-scope navigation.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "scoped-sess", "key": inst.key, "action": "navigate", "url": "http://evil.example/x"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            parse_body(&b)["error"].as_str().unwrap_or("").contains("out of scope"),
+            "{}",
+            String::from_utf8_lossy(&b)
         );
 
         inst.manager.stop().await;
+        other_inst.manager.stop().await;
     }
 
     #[tokio::test]
@@ -1852,6 +2408,213 @@ mod view_tests {
             .last()
             .expect("view navigate RPC logged");
         assert_eq!(nav["params"]["url"], "http://127.0.0.1:9/a/b");
+
+        inst.manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn status_scope_filters_by_project_and_session_and_rejects_conflict() {
+        let dir = TempDir::new("status-scope");
+        let fake = FakeSidecar::new("status-scope-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        let cwd = state.cwd.to_string_lossy().into_owned();
+        let make_project = |name: &str| {
+            state
+                .projects
+                .create(&crate::projects::ProjectInput {
+                    name: name.to_string(),
+                    description: None,
+                    color: None,
+                    cwd: Some(cwd.clone()),
+                    scope: None,
+                })
+                .unwrap()
+                .id
+        };
+        let proj_a = make_project("Status A");
+        let proj_b = make_project("Status B");
+        seed_session_in_project(&state, "status-a", Some(&proj_a));
+        seed_session_in_project(&state, "status-b", Some(&proj_b));
+
+        state
+            .browser_pool
+            .get_or_create_with_project(Some("status-a"), None, Some(&proj_a));
+        state
+            .browser_pool
+            .get_or_create_with_project(Some("status-b"), None, Some(&proj_b));
+        // Project-owned instance without a chat session.
+        state
+            .browser_pool
+            .get_or_create_with_project(None, None, Some(&proj_a));
+
+        let keys_of = |v: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = v["instances"]
+                .as_array()
+                .expect("instances array")
+                .iter()
+                .filter_map(|i| i["key"].as_str().map(str::to_string))
+                .collect();
+            keys.sort();
+            keys
+        };
+        async fn fetch_status(app: &Router, uri: &str) -> (StatusCode, Value) {
+            let (st, body) = send(app, get(uri)).await;
+            (st, parse_body(&body))
+        }
+
+        // No scope parameters keeps the existing behavior: every instance is returned.
+        let (st, all) = fetch_status(&app, "/api/browser/status").await;
+        assert_eq!(st, StatusCode::OK, "{all}");
+        assert_eq!(keys_of(&all), vec!["default", "status-a", "status-b"], "{all}");
+
+        // project_id filter returns only instances owned by that project.
+        let (st, only_a) = fetch_status(&app, &format!("/api/browser/status?project_id={proj_a}")).await;
+        assert_eq!(st, StatusCode::OK, "{only_a}");
+        assert_eq!(keys_of(&only_a), vec!["default", "status-a"], "{only_a}");
+        let (st, only_b) = fetch_status(&app, &format!("/api/browser/status?project_id={proj_b}")).await;
+        assert_eq!(st, StatusCode::OK, "{only_b}");
+        assert_eq!(keys_of(&only_b), vec!["status-b"], "{only_b}");
+
+        // session_id filter returns only the instance owned by that session.
+        let (st, sess_a) = fetch_status(&app, "/api/browser/status?session_id=status-a").await;
+        assert_eq!(st, StatusCode::OK, "{sess_a}");
+        assert_eq!(keys_of(&sess_a), vec!["status-a"], "{sess_a}");
+        let (st, both) = fetch_status(
+            &app,
+            &format!("/api/browser/status?session_id=status-a&project_id={proj_a}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{both}");
+        assert_eq!(keys_of(&both), vec!["status-a"], "{both}");
+
+        // session + foreign project -> 403 (the session is recorded under project A).
+        let (st, conflict) = fetch_status(
+            &app,
+            &format!("/api/browser/status?session_id=status-a&project_id={proj_b}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{conflict}");
+        assert!(
+            conflict["error"].as_str().unwrap_or("").contains("conflict"),
+            "{conflict}"
+        );
+
+        // Unknown project / session and malformed session id -> 400.
+        let (st, _) = fetch_status(&app, "/api/browser/status?project_id=no-such-project").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = fetch_status(&app, "/api/browser/status?session_id=no-such-session").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = fetch_status(&app, "/api/browser/status?session_id=bad%24id").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Legacy `?session=` filter (unvalidated, matches session_id or key) still works.
+        let (st, legacy) = fetch_status(&app, "/api/browser/status?session=status-b").await;
+        assert_eq!(st, StatusCode::OK, "{legacy}");
+        assert_eq!(keys_of(&legacy), vec!["status-b"], "{legacy}");
+        let (st, unknown) = fetch_status(&app, "/api/browser/status?session=nope").await;
+        assert_eq!(st, StatusCode::OK, "{unknown}");
+        assert!(keys_of(&unknown).is_empty(), "{unknown}");
+        assert_eq!(unknown["running"], false);
+    }
+
+    #[tokio::test]
+    async fn browser_mutation_endpoints_require_scope_and_do_not_touch_other_projects() {
+        let dir = TempDir::new("browser-scope-required");
+        let fake = FakeSidecar::new("browser-scope-required-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+
+        // Missing project_id/session_id -> 400 on every mutating/input endpoint.
+        for (uri, body) in [
+            ("/api/browser/takeover", json!({"mode": "agent"})),
+            ("/api/browser/instances/stop", json!({})),
+            ("/api/browser/view/input", json!({"event": {"kind": "mouse", "x": 1, "y": 2}})),
+            ("/api/browser/view/action", json!({"action": "state"})),
+        ] {
+            let (st, b) = send(&app, post_json(uri, body)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {}", String::from_utf8_lossy(&b));
+            assert!(
+                parse_body(&b)["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("project_id or session_id is required"),
+                "{uri}: {}",
+                String::from_utf8_lossy(&b)
+            );
+        }
+        assert!(state.browser_pool.is_empty(), "unscoped requests must not create/use instances");
+
+        // Two projects with their own session/instance.
+        let proj_a = create_project_via_http(&app, "Scope Required A").await;
+        let proj_b = create_project_via_http(&app, "Scope Required B").await;
+        seed_session_in_project(&state, "req-a", Some(&proj_a));
+        seed_session_in_project(&state, "req-b", Some(&proj_b));
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "req-a", "project_id": proj_a, "mode": "agent"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let inst = state.browser_pool.find(Some("req-a"), None).expect("instance");
+        assert_eq!(inst.manager.project_id().as_deref(), Some(proj_a.as_str()));
+
+        // Project B cannot stop, send input to, or act on project A's instance.
+        let (st, b) = send(
+            &app,
+            post_json("/api/browser/instances/stop", json!({"project_id": proj_b})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(parse_body(&b)["stopped"], false);
+        assert!(
+            state.browser_pool.find(Some("req-a"), None).is_some(),
+            "project A instance must survive"
+        );
+
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/input",
+                json!({"project_id": proj_b, "event": {"kind": "mouse", "x": 1, "y": 2}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+
+        let (st, b) = send(
+            &app,
+            post_json("/api/browser/view/action", json!({"project_id": proj_b, "action": "state"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(parse_body(&b)["running"], false, "project B must not see project A's page");
+
+        // Conflicting session/project pair is rejected (403) on every endpoint.
+        for (uri, body) in [
+            ("/api/browser/takeover", json!({"session_id": "req-a", "project_id": proj_b, "mode": "agent"})),
+            ("/api/browser/instances/stop", json!({"session_id": "req-a", "project_id": proj_b})),
+            (
+                "/api/browser/view/input",
+                json!({"session_id": "req-a", "project_id": proj_b, "event": {"kind": "mouse", "x": 1, "y": 2}}),
+            ),
+            ("/api/browser/view/action", json!({"session_id": "req-a", "project_id": proj_b, "action": "state"})),
+        ] {
+            let (st, b) = send(&app, post_json(uri, body)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {}", String::from_utf8_lossy(&b));
+        }
+        assert!(state.browser_pool.find(Some("req-a"), None).is_some());
 
         inst.manager.stop().await;
     }

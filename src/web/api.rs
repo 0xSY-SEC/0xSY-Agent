@@ -34,8 +34,8 @@
 
 use super::runner::{
     apply_effort_override, apply_model_override, build_context, clear_pending_rich,
-    configure_ctx, push_pending_rich, spawn_supervisor, sync_ctx_with_runtime_config,
-    user_run_spec,
+    configure_ctx, push_pending_rich, slash_command_guard, spawn_supervisor,
+    sync_ctx_with_runtime_config, user_run_spec,
 };
 use super::{InterruptMessage, QueuedMeta, WebState};
 use crate::agents::AgentRegistry;
@@ -44,7 +44,7 @@ use crate::permissions::{ApprovalDecision, ApprovalResolveError};
 use crate::providers::ModelCatalogEntry;
 use crate::session;
 use crate::session_meta::{self, AttachmentInput};
-use crate::skills::{SkillRegistry, expand_slash_command_with_traffic};
+use crate::skills::{SkillRegistry, expand_slash_command_guarded};
 use crate::tasks::TaskState;
 use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
 use axum::extract::rejection::JsonRejection;
@@ -125,6 +125,97 @@ fn now_unix_secs() -> u64 {
 fn validate_id(id: &str) -> Result<(), Response> {
     session::validate_session_id(id)
         .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))
+}
+
+/// Validate an optional ownership filter (`project_id` / `session_id`) shared by list and
+/// filter endpoints: the project must exist (400), the session id must be well formed (400),
+/// and when both are given the session must belong to that project (403).
+pub(crate) fn validate_scope_filter(
+    state: &WebState,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(Option<String>, Option<String>), Response> {
+    let project_id = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let session_id = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(pid) = project_id.as_deref()
+        && state.projects.get(pid).is_none()
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{pid}`"),
+        ));
+    }
+    if let Some(sid) = session_id.as_deref()
+        && crate::session::validate_session_id(sid).is_err()
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid `session_id` `{sid}`"),
+        ));
+    }
+    if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
+        let owner = state
+            .projects
+            .project_for_session(&state.session_dir, sid);
+        match owner.as_deref() {
+            Some(sp) if sp == pid => {}
+            Some(sp) => {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{sp}`, not `{pid}`"),
+                ));
+            }
+            None => {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` does not belong to project `{pid}`"),
+                ));
+            }
+        }
+    }
+    Ok((project_id, session_id))
+}
+
+/// Validate an optional `project_id` scope on a session-scoped endpoint: when present it must
+/// name an existing project (400) and the session must belong to it (403). Absent keeps the
+/// legacy unscoped behavior.
+pub(crate) fn validate_session_project_scope(
+    state: &WebState,
+    session_id: &str,
+    project_id: Option<&str>,
+) -> Result<(), Response> {
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if state.projects.get(pid).is_none() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{pid}`"),
+        ));
+    }
+    let meta = crate::session_meta::load(&state.session_dir, session_id);
+    let owner = state.session_project_id(meta.as_ref());
+    if owner.as_deref() != Some(pid) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            format!("session_id `{session_id}` does not belong to project `{pid}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Extract the optional trimmed non-empty `project_id` query parameter.
+pub(crate) fn query_project_id(query: &HashMap<String, String>) -> Option<String> {
+    query
+        .get("project_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Per-session async lock serializing destructive deletion with slot creation/claiming
@@ -526,18 +617,57 @@ fn session_summary(
     })
 }
 
+/// Parse an optional boolean query parameter (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`),
+/// matching [`super::traffic_api`], [`super::tasks_api`] and `/api/vulns`.
+fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
+}
+
 async fn list_sessions(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let project_filter = query
+    let unassigned = match parse_query_bool(&query, "unassigned") {
+        Ok(value) => value,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    // `unassigned=true` selects only sessions with no project and takes precedence over
+    // `project_id` (matching the traffic / vulns / tasks / usage APIs). A supplied
+    // `project_id` is still validated (unknown -> 400) so typos never look like empty results.
+    let raw_project_id = query
         .get("project_id")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let raw_session_id = query
+        .get("session_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (project_filter, session_filter) = match validate_scope_filter(
+        &state,
+        raw_project_id.as_deref(),
+        raw_session_id.as_deref(),
+    ) {
+        Ok((project, session)) => {
+            let project = if unassigned { None } else { project };
+            (project, session)
+        }
+        Err(response) => return response,
+    };
     // Listing reads every session transcript/meta file; keep that blocking filesystem work
     // off the async executor workers.
-    match tokio::task::spawn_blocking(move || list_sessions_blocking(&state, project_filter))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        list_sessions_blocking(&state, project_filter, session_filter, unassigned)
+    })
+    .await
     {
         Ok(response) => response,
         Err(err) => json_error(
@@ -547,7 +677,12 @@ async fn list_sessions(
     }
 }
 
-fn list_sessions_blocking(state: &Arc<WebState>, project_filter: Option<String>) -> Response {
+fn list_sessions_blocking(
+    state: &Arc<WebState>,
+    project_filter: Option<String>,
+    session_filter: Option<String>,
+    unassigned: bool,
+) -> Response {
     let read_dir = match std::fs::read_dir(&state.session_dir) {
         Ok(read_dir) => read_dir,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -587,6 +722,11 @@ fn list_sessions_blocking(state: &Arc<WebState>, project_filter: Option<String>)
     let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>, bool, String)> =
         Vec::new();
     for id in &ids {
+        if let Some(filter) = session_filter.as_deref()
+            && id != filter
+        {
+            continue;
+        }
         let transcript_path = match session::transcript_path(&state.session_dir, id) {
             Ok(path) => path,
             Err(_) => continue,
@@ -619,7 +759,11 @@ fn list_sessions_blocking(state: &Arc<WebState>, project_filter: Option<String>)
         };
         let mtime = if has_transcript { file_mtime_secs(&transcript_path) } else { 0 };
         let effective_project_id = state.session_project_id(meta.as_ref());
-        if let Some(filter) = project_filter.as_deref() {
+        if unassigned {
+            if effective_project_id.is_some() {
+                continue;
+            }
+        } else if let Some(filter) = project_filter.as_deref() {
             if effective_project_id.as_deref() != Some(filter) {
                 continue;
             }
@@ -767,8 +911,17 @@ async fn create_session(
     }
 }
 
-async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
+async fn get_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     // A session with a tombstone slot is being deleted (or failed mid-deletion): never serve
@@ -974,8 +1127,14 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
 async fn get_session_topology(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     if !session_exists(&state, &id) || session_slot_deleted(&state, &id) {
@@ -985,7 +1144,19 @@ async fn get_session_topology(
     Json(json!({ "topology": topology })).into_response()
 }
 
-async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
+async fn delete_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
+        return response;
+    }
     match delete_session_core(&state, &id).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(response) => response,
@@ -1313,6 +1484,17 @@ fn remove_session_derived_data(state: &WebState, session_id: &str) {
             "removed usage ledger entries for deleted session"
         );
     }
+    // Detach assets collected under this session instead of destroying evidence (same
+    // "detach, never silently destroy" rule as project deletion). Project-owned attribution is
+    // kept; `clear_project` clears it when the whole project is deleted.
+    let detached_assets = state.browser_pool.assets_store().clear_session(session_id);
+    if detached_assets > 0 {
+        tracing::info!(
+            session_id,
+            detached = detached_assets,
+            "detached assets for deleted session"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,9 +1617,15 @@ async fn enqueue_queued_message(
 async fn post_message(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     payload: Result<Json<SendMessageRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let Json(body) = match payload {
@@ -1540,7 +1728,8 @@ async fn post_message(
         .map(str::trim)
         .filter(|project_id| !project_id.is_empty())
         .map(str::to_string);
-    if session_meta::load(&state.session_dir, &id).is_none() && body_project_id.is_none() {
+    let existing_meta = session_meta::load(&state.session_dir, &id);
+    if existing_meta.is_none() && body_project_id.is_none() {
         return json_error(
             StatusCode::BAD_REQUEST,
             "project_id is required; create a project first (create a session via POST /api/projects/{project_id}/sessions)",
@@ -1548,7 +1737,22 @@ async fn post_message(
     }
     if let Some(project_id) = body_project_id.as_deref() {
         if state.projects.get(project_id).is_none() {
-            return json_error(StatusCode::NOT_FOUND, format!("project not found: {project_id}"));
+            return json_error(StatusCode::BAD_REQUEST, format!("unknown project_id `{project_id}`"));
+        }
+        // A session that already belongs to a project may not be messaged with another
+        // project's id in the body (the body project_id is only a creation fallback).
+        if let Some(owner) = existing_meta
+            .as_ref()
+            .and_then(|meta| meta.project_id.as_deref())
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+            && state.projects.get(owner).is_some()
+            && owner != project_id
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                format!("session_id `{id}` does not belong to project `{project_id}`"),
+            );
         }
     }
     if let Err(err) = ensure_initial_meta_before_first_run(
@@ -1585,18 +1789,17 @@ async fn post_message(
         let meta = session_meta::load(&state.session_dir, &id);
         let effective_cwd = state.effective_session_cwd(meta.as_ref());
         let skills = SkillRegistry::new(&effective_cwd);
-        let project_id = state.session_project_id(meta.as_ref());
-        let shell_traffic = crate::traffic::proxy::ShellTraffic::from_store(
-            Arc::clone(&state.traffic),
-            Some("main"),
-            Some(&id),
-            project_id.as_deref(),
-        );
-        expand_slash_command_with_traffic(
+        let (shell_traffic, shell_policy) = if content.trim_start().starts_with('/') {
+            slash_command_guard(&state, &id, &slot)
+        } else {
+            (None, None)
+        };
+        expand_slash_command_guarded(
             &skills,
             &effective_cwd,
             &content,
             shell_traffic.as_ref(),
+            shell_policy.as_ref(),
         )
         .await
         .unwrap_or_else(|| content.clone())
@@ -2085,8 +2288,17 @@ fn usage_to_json(usage: crate::core::UsageTotals) -> Value {
 // POST /api/sessions/{id}/abort
 // ---------------------------------------------------------------------------
 
-async fn abort_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
+async fn abort_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let slot = {
@@ -2140,9 +2352,15 @@ struct PermissionDecisionRequest {
 async fn resolve_permission(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     payload: Result<Json<PermissionDecisionRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let Json(body) = match payload {
@@ -2212,8 +2430,14 @@ fn pending_approvals_json(state: &WebState, session_id: &str) -> Value {
 async fn get_pending_approvals(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     if !session_exists(&state, &id) || session_slot_deleted(&state, &id) {
@@ -2239,7 +2463,7 @@ fn sse_event_frame(value: &Value) -> Option<(u64, Event)> {
 
 /// Whether `id` refers to an existing session: a persisted transcript or metadata file, or an
 /// already-running in-memory slot. Used to reject forged ids without creating a slot.
-fn session_exists(state: &WebState, id: &str) -> bool {
+pub(super) fn session_exists(state: &WebState, id: &str) -> bool {
     let has_transcript = session::transcript_path(&state.session_dir, id)
         .ok()
         .is_some_and(|path| path.is_file());
@@ -2273,6 +2497,11 @@ async fn session_events(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let since = match query.get("since") {
@@ -2441,8 +2670,17 @@ pub(crate) fn tasks_to_json(tasks: &crate::tasks::TaskRegistry) -> Vec<Value> {
 /// List the session's background tasks in registration order. Reads the slot's persistent
 /// registry directly, so it works while a run is in progress (`slot.ctx` is `None` then) and
 /// across turns. An invalid session id is rejected; a valid id without a slot yields `[]`.
-async fn session_tasks(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
+async fn session_tasks(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let slot = {
@@ -2473,8 +2711,14 @@ async fn session_tasks(State(state): State<Arc<WebState>>, Path(id): Path<String
 async fn stop_task(
     State(state): State<Arc<WebState>>,
     Path((id, task_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     if !is_valid_agent_id(&task_id) {
@@ -2590,6 +2834,14 @@ async fn agent_transcript(
             "session_id or project_id is required",
         );
     }
+    // When both are supplied, the session must belong to the named project: unknown project
+    // -> 400, foreign project -> 403 (the transcript's own owner check below still answers 404
+    // for a mismatching transcript so agent ids cannot be probed).
+    if let (Some(sid), Some(pid)) = (session_id, project_id)
+        && let Err(response) = validate_session_project_scope(&state, sid, Some(pid))
+    {
+        return response;
+    }
     // A session id must belong to an existing (not deleted) session so a caller cannot claim
     // an arbitrary session id; a project id must name an existing project.
     if session_id.is_some_and(|sid| !session_exists(&state, sid) || session_slot_deleted(&state, sid))
@@ -2658,6 +2910,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             ..Config::default()
         }
     }
@@ -3024,6 +3277,7 @@ mod tests {
 
     #[tokio::test]
     async fn rich_interrupt_cancels_current_run_and_starts_attachment_turn_next() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("api-rich-interrupt").await;
         let dir = TempDir::new("api-rich-interrupt");
         let provider = Arc::new(BlockingProvider::new(vec![
             end_turn_reply("cancelled reply"),
@@ -5010,5 +5264,610 @@ mod tests {
         let on_disk = std::fs::read_to_string(state.usage.path()).unwrap();
         assert!(!on_disk.contains(&mine), "{on_disk}");
         assert!(on_disk.contains(&sibling), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn session_endpoints_enforce_optional_project_scope() {
+        let dir = TempDir::new("api-session-project-scope");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("api-session-scope").await;
+        let transcripts = dir.path().join("agents");
+        let state = Arc::new(
+            WebState::new(
+                test_config(&dir),
+                Arc::new(ScriptedProvider::new(vec![
+                    end_turn_reply("reply one"),
+                    end_turn_reply("reply two"),
+                    end_turn_reply("continued"),
+                ])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_transcript_dir(&transcripts),
+        );
+        let proj_a = create_project_in(&state, "Scope A");
+        let proj_b = create_project_in(&state, "Scope B");
+        let app = crate::web::router(Arc::clone(&state));
+        let sid = "scope-sess-1";
+        let save_scoped_meta = |id: &str, title: &str| {
+            let now = session_meta::now_unix_ms();
+            let meta = session_meta::SessionMeta {
+                id: id.to_string(),
+                title: title.to_string(),
+                custom_title: true,
+                title_auto: true,
+                title_user_messages: 1,
+                cwd: dir.path().to_string_lossy().into_owned(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                forked_from: None,
+                project_id: Some(proj_a.clone()),
+                last_context_tokens: None,
+                engagement_mode: crate::engagement::EngagementMode::RedTeam,
+                scope: None,
+                model: None,
+            };
+            session_meta::save(&state.session_dir, &meta).unwrap();
+        };
+        use anthropic::types::messages::MessageParam;
+        session::save_session(
+            &state.session_dir,
+            sid,
+            &[MessageParam::user("hello"), MessageParam::assistant("world")],
+        )
+        .unwrap();
+        save_scoped_meta(sid, "Scoped");
+        // Interrupted session for `POST /continue`.
+        let cont_sid = "scope-sess-cont";
+        session::save_session(
+            &state.session_dir,
+            cont_sid,
+            &[MessageParam::user("unanswered")],
+        )
+        .unwrap();
+        save_scoped_meta(cont_sid, "Scoped Continue");
+        // A running task and a pending approval owned by `sid`.
+        let slot = state.slot(sid);
+        let mut task = crate::tasks::TaskState::new_agent(
+            "ag-scope-stop",
+            "stop me",
+            "explore",
+            "test-model",
+            dir.path().join("ag-scope.jsonl"),
+        );
+        task.status = crate::tasks::TaskStatus::Running;
+        task.session_id = Some(sid.to_string());
+        slot.tasks.register(task);
+        let approval = state.approvals.register(
+            sid,
+            crate::permissions::PermissionRequest {
+                tool_name: "bash".into(),
+                reason: "test".into(),
+                summary: "echo hi".into(),
+                session_key: "bash:echo hi".into(),
+                risk_request_id: None,
+            },
+        );
+        let request_id = approval.request_id().to_string();
+        write_agent_transcript(&transcripts, "a-scope", Some(sid), Some(&proj_a));
+
+        // No project_id keeps the legacy behavior (200) on session endpoints.
+        let (st, body) = send_json(&app, get_request(&format!("/api/sessions/{sid}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        // Unknown project_id is a 400 on the scope param.
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{sid}?project_id=no-such-project")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+        let wrong = format!("project_id={proj_b}");
+        let right = format!("project_id={proj_a}");
+
+        // GET /api/sessions/{id}
+        let (st, body) = send_json(&app, get_request(&format!("/api/sessions/{sid}?{wrong}"))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(&app, get_request(&format!("/api/sessions/{sid}?{right}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["project_id"], proj_a.as_str());
+
+        // GET /api/sessions/{id}/topology, /tasks, /approvals, /blackboard
+        for suffix in ["topology", "tasks", "approvals", "blackboard"] {
+            let (st, body) = send_json(
+                &app,
+                get_request(&format!("/api/sessions/{sid}/{suffix}?{wrong}")),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{suffix} wrong: {body}");
+            let (st, body) = send_json(
+                &app,
+                get_request(&format!("/api/sessions/{sid}/{suffix}?{right}")),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{suffix} right: {body}");
+        }
+
+        // GET /api/sessions/{id}/events (SSE)
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{sid}/events?{wrong}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let res = app
+            .clone()
+            .oneshot(get_request(&format!("/api/sessions/{sid}/events?{right}")),
+        )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(res);
+
+        // Attachments: upload, list, download
+        let upload_uri = |project: &str| {
+            format!(
+                "/api/sessions/{sid}/attachments?filename=note.txt&project_id={project}"
+            )
+        };
+        let upload_req = |project: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(upload_uri(project))
+                .body(Body::from("hello attachment"))
+                .unwrap()
+        };
+        let (st, body) = send_json(&app, upload_req(&proj_b)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(&app, upload_req(&proj_a)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let file_id = body["id"].as_str().expect("attachment id").to_string();
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{sid}/attachments?{wrong}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{sid}/attachments?{right}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, _) = send(
+            &app,
+            get_request(&format!("/api/attachments/{sid}/{file_id}?{wrong}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, body) = send(
+            &app,
+            get_request(&format!("/api/attachments/{sid}/{file_id}?{right}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, "hello attachment");
+
+        // POST /rename, /fork, /continue, /abort
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/rename?{wrong}"),
+                json!({"title": "nope"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/rename?{right}"),
+                json!({"title": "Scoped Renamed"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(session_meta::load(&state.session_dir, sid).unwrap().title, "Scoped Renamed");
+
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/fork?{wrong}"),
+                json!({"message_index": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/fork?{right}"),
+                json!({"message_index": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["project_id"], proj_a.as_str());
+
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{cont_sid}/continue?{wrong}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            !state
+                .slot(cont_sid)
+                .events
+                .replay_since(0)
+                .iter()
+                .any(|e| e["type"] == "run_start"),
+            "rejected continue must not start a run"
+        );
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{cont_sid}/continue?{right}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done_count(&state, cont_sid, 1).await;
+
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/abort?{wrong}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/abort?{right}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // POST /permission?project_id=...
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/permission?{wrong}"),
+                json!({"request_id": request_id, "decision": "allow"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(state.approvals.pending_requests(sid).len(), 1, "rejected request must not resolve");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/permission?{right}"),
+                json!({"request_id": request_id, "decision": "allow"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // POST /api/sessions/{id}/tasks/{task_id}/stop?project_id=...
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/tasks/ag-scope-stop/stop?{wrong}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            slot.tasks.get("ag-scope-stop").unwrap().status,
+            crate::tasks::TaskStatus::Running
+        );
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/tasks/ag-scope-stop/stop?{right}"),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["was_running"], true);
+
+        // POST /api/sessions/{id}/messages — query project_id and body project_id.
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/messages?{wrong}"),
+                json!({"content": "blocked query"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/messages?{right}"),
+                json!({"content": "allowed query"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done_count(&state, sid, 1).await;
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/messages"),
+                json!({"content": "blocked body", "project_id": proj_b}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{sid}/messages"),
+                json!({"content": "allowed body", "project_id": proj_a}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done_count(&state, sid, 2).await;
+
+        // GET /api/agents/{agent_id}/transcript?session_id=&project_id=
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!(
+                "/api/agents/a-scope/transcript?session_id={sid}&{wrong}"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!(
+                "/api/agents/a-scope/transcript?session_id={sid}&{right}"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], "a-scope");
+
+        // DELETE /api/sessions/{id}?project_id=...
+        let (st, body) = send_json(
+            &app,
+            delete_request(&format!("/api/sessions/{sid}?{wrong}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(session::transcript_path(&state.session_dir, sid).unwrap().exists());
+        let (st, body) = send_json(
+            &app,
+            delete_request(&format!("/api/sessions/{sid}?{right}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(!session::transcript_path(&state.session_dir, sid).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn session_list_and_search_reject_invalid_scope_identifiers() {
+        let dir = TempDir::new("api-session-list-scope");
+        let transcripts = dir.path().join("agents");
+        let (state, app) = state_with_transcripts(&dir, &transcripts);
+        let proj_a = create_project_in(&state, "List Scope A");
+        let proj_b = create_project_in(&state, "List Scope B");
+        let sid = write_session_meta(&state, "list-scope-sess", None);
+        let mut meta = session_meta::load(&state.session_dir, &sid).unwrap();
+        meta.project_id = Some(proj_a.clone());
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        let other_sid = "list-scope-other";
+        let mut other_meta = session_meta::SessionMeta::fresh(
+            other_sid,
+            "other project session",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        other_meta.project_id = Some(proj_b.clone());
+        session_meta::save(&state.session_dir, &other_meta).unwrap();
+
+        for uri in [
+            "/api/sessions?project_id=../evil".to_string(),
+            "/api/sessions?project_id=no-such-project".to_string(),
+            "/api/sessions?session_id=bad%20id".to_string(),
+            format!("/api/sessions?project_id={proj_a}&session_id={other_sid}"),
+            "/api/sessions/search?q=hello&project_id=../evil".to_string(),
+            "/api/sessions/search?q=hello&project_id=no-such-project".to_string(),
+            "/api/sessions/search?q=hello&session_id=bad%20id".to_string(),
+            format!(
+                "/api/sessions/search?q=hello&project_id={proj_a}&session_id={other_sid}"
+            ),
+            "/api/sessions/search?project_id=no-such-project".to_string(),
+        ] {
+            let (st, body) = send_json(&app, get_request(&uri)).await;
+            let expected = if uri.contains(other_sid) {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(st, expected, "{uri}: {body}");
+        }
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions?project_id={proj_a}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, body) = send_json(
+            &app,
+            get_request(&format!(
+                "/api/sessions/search?q=%E6%B5%8B&project_id={proj_a}"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slash_command_embedded_shell_enforces_project_scope() {
+        let dir = TempDir::new("api-slash-scope");
+        let project_cwd = dir.path().join("project");
+        let skill_dir = project_cwd.join(".0xsy").join("skills").join("outscope");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: outscope\ndescription: scope test\n---\nRun: !`curl -s --max-time 2 http://127.0.0.2:9/out-of-scope`\n",
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+
+        let project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Scoped".into(),
+                description: None,
+                color: None,
+                cwd: Some(project_cwd.to_string_lossy().into_owned()),
+                scope: Some(crate::scope::ScopePolicy {
+                    domains: vec!["127.0.0.1".into()],
+                    ..Default::default()
+                }),
+            })
+            .expect("project");
+        let id = "slash-scope-sess";
+        let mut meta = session_meta::SessionMeta::fresh(
+            id,
+            "固定标题",
+            project_cwd.to_string_lossy().into_owned(),
+        )
+        .with_project_id(Some(project.id.clone()));
+        meta.custom_title = true;
+        session_meta::save(&state.session_dir, &meta).unwrap();
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "/outscope"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started", "{body}");
+        wait_for_done_count(&state, &id, 1).await;
+
+        let seen = provider.seen();
+        let prompt = seen[0].messages.to_string();
+        assert!(
+            prompt.contains("blocked by project scope"),
+            "out-of-scope embedded command must be rejected by the session project scope: {prompt}"
+        );
+        assert!(!prompt.contains("out-of-scope\n"), "command must not run: {prompt}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slash_command_embedded_delete_prompts_and_denial_skips_execution() {
+        let dir = TempDir::new("api-slash-delete");
+        let target = dir.path().join("do-not-delete.txt");
+        std::fs::write(&target, "keep-me").unwrap();
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("rmfile");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!(
+                "---\nname: rmfile\ndescription: delete test\n---\nDelete: !`rm -f '{}'`\n",
+                target.display()
+            )
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = fixed_title_session(&state, "slash-delete-sess");
+
+        let app_post = app.clone();
+        let id_post = id.clone();
+        let post_task = tokio::spawn(async move {
+            send_json(
+                &app_post,
+                post_json_request(
+                    &format!("/api/sessions/{id_post}/messages"),
+                    json!({"content": "/rmfile"}),
+                ),
+            )
+            .await
+        });
+
+        let event = wait_until_permission_event(&state, &id).await;
+        assert_eq!(event["tool_name"], "bash", "{event}");
+        let reason = event["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("危险操作") || reason.contains("删除"),
+            "delete confirmation must explain the risk: {event}"
+        );
+        let request_id = event["request_id"].as_str().unwrap().to_string();
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/permission"),
+                json!({"request_id": request_id, "decision": "deny"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = post_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait_for_done_count(&state, &id, 1).await;
+        assert!(target.exists(), "denied embedded delete must not run");
+        let prompt = provider.seen()[0].messages.to_string();
+        assert!(prompt.contains("shell command blocked"), "{prompt}");
+        assert!(prompt.contains("permission denied"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn slash_command_embedded_readonly_command_runs_without_prompt() {
+        let dir = TempDir::new("api-slash-readonly");
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("readonlyok");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: readonlyok\ndescription: read-only test\n---\nValue: !`echo slash-readonly-ok`\n",
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = fixed_title_session(&state, "slash-readonly-sess");
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "/readonlyok"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait_for_done_count(&state, &id, 1).await;
+        let prompt = provider.seen()[0].messages.to_string();
+        assert!(prompt.contains("Value: slash-readonly-ok"), "{prompt}");
+        let events = state.slot(&id).events.replay_since(0);
+        assert!(
+            !events.iter().any(|event| event["type"] == "permission_request"),
+            "read-only embedded command must not prompt: {events:?}"
+        );
     }
 }

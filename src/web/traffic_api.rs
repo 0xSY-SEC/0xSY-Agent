@@ -12,7 +12,9 @@
 //!   and all other list filters supported; `_source` / `_owner` extension fields included),
 //!   with `Content-Disposition: attachment; filename="traffic.har"`.
 //! * `GET /api/traffic/{id}` — `TrafficDetail` (all Summary fields + `request` + `response` +
-//!   `error` + `frames` + `replayed_from`); non-numeric id -> 400, unknown id -> 404. Optional
+//!   `error` + `frames` + `frames_truncated` + `replayed_from`); `frames_truncated` is true when
+//!   the connection exceeded the 500-frame retention cap and oldest frames were dropped.
+//!   Non-numeric id -> 400, unknown id -> 404. Optional
 //!   `?project_id=` / `?session_id=` scope: when given, the entry must belong to it, otherwise
 //!   404 `traffic entry not found` (same "not found" answer as `/api/sitemap/detail`).
 //! * `GET /api/traffic/{id}/export?format=curl|python|har` — `200 {"format":...,"content":"..."}`
@@ -111,11 +113,28 @@ fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, 
     }
 }
 
+/// Validate the optional `project_id` / `session_id` list scope: unknown project or malformed
+/// session -> 400; a session that does not belong to the named project -> 403.
+fn validate_traffic_scope_filter(
+    state: &WebState,
+    query: &HashMap<String, String>,
+) -> Result<(), Response> {
+    let project_id = query
+        .get("project_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let session_id = query
+        .get("session_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    super::api::validate_scope_filter(state, project_id.as_deref(), session_id.as_deref())
+        .map(|_| ())
+}
+
 fn parse_traffic_filters(
     query: &HashMap<String, String>,
     limit: usize,
-) -> Result<TrafficFilter, String> {
-    let since = parse_query_u64(query, "since")?;
+) -> Result<TrafficFilter, String> {    let since = parse_query_u64(query, "since")?;
     let status = match query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => None,
         Some(raw) => Some(
@@ -218,6 +237,9 @@ async fn list_traffic(
         Ok(f) => f,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    if let Err(response) = validate_traffic_scope_filter(&state, &query) {
+        return response;
+    }
     let (entries, skipped) = state.traffic.query_page(&filter);
     Json(list_payload(entries, skipped)).into_response()
 }
@@ -231,6 +253,9 @@ async fn export_har(
         Ok(f) => f,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    if let Err(response) = validate_traffic_scope_filter(&state, &query) {
+        return response;
+    }
     // HAR entries are chronological (oldest first).
     let mut details = state.traffic.query_details(&filter);
     details.reverse();
@@ -314,9 +339,26 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             format!("unknown project_id `{project_id}`"),
         );
     }
-    // Caller scope comes from the request's explicit `project_id` or from the project that owns
-    // `session_id` — NEVER from the original entry being replayed (auto-filling the original
-    // project into `input.project_id` used to bypass the cross-project check).
+    // An explicit `session_id` must name an existing session; previously unknown ids silently
+    // fell back to the default project / unscoped caller.
+    if let Some(session_id) = input.session_id.as_deref() {
+        if crate::session::validate_session_id(session_id).is_err() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid session_id `{session_id}`"),
+            );
+        }
+        if !super::api::session_exists(&state, session_id) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown session_id `{session_id}`"),
+            );
+        }
+    }
+    // Caller scope comes from the request's explicit `project_id`, else the project that owns
+    // the valid `session_id`, else (when the request carries no project ownership, including a
+    // valid session without one) the project that owns the traffic entry being replayed so its
+    // project Scope still applies.
     let session_project = input
         .session_id
         .as_deref()
@@ -332,13 +374,42 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             ),
         );
     }
+    // Use the entry's own project when the caller has no project ownership: no explicit
+    // `project_id`, and either no `session_id` or a valid session that has no project
+    // attribution (e.g. its project was deleted / a CLI session without a project). A session
+    // id alone must not skip the replayed entry's project scope and cross-project checks.
+    let entry_project = if input.project_id.is_none() && session_project.is_none() {
+        input
+            .id
+            .and_then(|id| state.traffic.get(id))
+            .and_then(|detail| detail.summary.project_id)
+            .map(|project_id| project_id.trim().to_string())
+            .filter(|project_id| !project_id.is_empty())
+    } else {
+        None
+    };
     let caller_project = input
         .project_id
         .clone()
-        .or_else(|| session_project.clone());
-    // The replay engine authorizes against `caller` (never `input.project_id`); when the caller
-    // is unscoped the engine falls back to the original entry's project only for recording
-    // attribution, not for authorization.
+        .or_else(|| session_project.clone())
+        .or(entry_project);
+    // Project/session authorization scope (same resolution as agent runs: a session-level scope
+    // can only narrow the owning project's scope). The Web repeater must enforce it on the
+    // resolved URL and every redirect hop, like `traffic_replay` does.
+    let project_scope = caller_project
+        .as_deref()
+        .and_then(|pid| state.projects.get(pid))
+        .and_then(|project| project.scope);
+    let session_scope = input
+        .session_id
+        .as_deref()
+        .and_then(|sid| crate::session_meta::load(&state.session_dir, sid))
+        .and_then(|meta| meta.scope);
+    let scope = super::runner::effective_session_scope(session_scope.as_ref(), project_scope.as_ref());
+    // The replay engine authorizes against `caller` (never `input.project_id`). When the
+    // request had no ownership fields, `caller.project_id` is the replayed entry's project (so
+    // its Scope is enforced and the cross-project check still runs); it is never used to widen
+    // an explicit caller's scope.
     let caller = replay::ReplayCaller {
         project_id: caller_project,
         session_id: input.session_id.clone(),
@@ -347,7 +418,7 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
         // browser tabs (`web:replay`). Authorization still depends only on caller project/session.
         owner: Some(WEB_REPLAY_OWNER.to_string()),
     };
-    match replay::execute_replay(&state.browser_pool, &input, &caller).await {
+    match replay::execute_replay_with_scope(&state.browser_pool, &input, &caller, scope.as_ref()).await {
         Ok(success) => Json(success.to_json()).into_response(),
         Err(e) => json_error(
             StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -386,11 +457,6 @@ async fn clear_traffic(
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    if all {
-        let deleted = state.traffic.len();
-        state.traffic.clear();
-        return Json(json!({ "ok": true, "deleted": deleted })).into_response();
-    }
     let clean_str = |key: &str| {
         query
             .get(key)
@@ -399,7 +465,15 @@ async fn clear_traffic(
     };
     let project_id = clean_str("project_id");
     let session_id = clean_str("session_id");
-    if project_id.is_none() && session_id.is_none() {
+    // `all` must stand alone: combining it with a scope silently ignored the scope and wiped
+    // every project's traffic.
+    if all && (project_id.is_some() || session_id.is_some()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "`all=true` cannot be combined with `project_id` or `session_id`; pass `all=true` alone for a full clear or use a scoped filter without `all`",
+        );
+    }
+    if !all && project_id.is_none() && session_id.is_none() {
         return json_error(
             StatusCode::BAD_REQUEST,
             "refusing to delete all traffic records: specify `project_id` or `session_id`, or pass `all=true` to confirm",
@@ -421,9 +495,35 @@ async fn clear_traffic(
             format!("invalid `session_id` `{sid}`"),
         );
     }
-    let deleted = state
-        .traffic
-        .remove_matching(project_id.as_deref(), session_id.as_deref());
+    if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
+        let owner = state
+            .projects
+            .project_for_session(&state.session_dir, sid);
+        match owner.as_deref() {
+            Some(sp) if sp == pid => {}
+            Some(sp) => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` belongs to project `{sp}`, not `{pid}`"),
+                );
+            }
+            None => {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("session_id `{sid}` does not belong to project `{pid}`"),
+                );
+            }
+        }
+    }
+    let deleted = if all {
+        let deleted = state.traffic.len();
+        state.traffic.clear();
+        deleted
+    } else {
+        state
+            .traffic
+            .remove_matching(project_id.as_deref(), session_id.as_deref())
+    };
     Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
@@ -435,6 +535,9 @@ async fn traffic_stream(
         Ok(f) => f,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    if let Err(response) = validate_traffic_scope_filter(&state, &query) {
+        return response;
+    }
     let rx = state.traffic.subscribe();
     let store = Arc::clone(&state.traffic);
     // Size the outbound buffer so a full resync snapshot (bounded by `max_entries`) can be
@@ -712,6 +815,7 @@ mod tests {
             }),
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from: None,
         };
         for fmt in ["curl", "python"] {
@@ -775,6 +879,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
@@ -838,6 +943,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             traffic_max_entries: 8,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
@@ -975,6 +1081,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             traffic_max_entries: 8,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
@@ -986,6 +1093,29 @@ mod tests {
             Arc::new(McpManager::empty()),
             None,
         ));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Stream A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Stream B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap()
+            .id;
         let app = router(state.clone());
 
         async fn next_data_frame(body: &mut axum::body::Body) -> Value {
@@ -1030,7 +1160,9 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/traffic/stream?project_id=proj-a&owner=worker-1")
+                    .uri(&format!(
+                        "/api/traffic/stream?project_id={proj_a}&owner=worker-1"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1054,10 +1186,10 @@ mod tests {
             );
         };
         // Wrong project, wrong owner and unassigned entries must never leak into this stream.
-        push("other-project", "http://b.test/secret", Some("proj-b"), "s2", "worker-1");
-        push("other-owner", "http://a.test/other-owner", Some("proj-a"), "s1", "main");
+        push("other-project", "http://b.test/secret", Some(&proj_b), "s2", "worker-1");
+        push("other-owner", "http://a.test/other-owner", Some(&proj_a), "s1", "main");
         push("unassigned", "http://loose.test/manual", None, "s1", "worker-1");
-        push("match", "http://a.test/match", Some("proj-a"), "s1", "worker-1");
+        push("match", "http://a.test/match", Some(&proj_a), "s1", "worker-1");
         let frame = next_data_frame(&mut body).await;
         assert_eq!(frame["action"], "new", "{frame}");
         assert_eq!(frame["entry"]["url"], "http://a.test/match", "{frame}");
@@ -1065,7 +1197,7 @@ mod tests {
         // A filtered resync snapshot also contains only matching entries. Flood past the
         // broadcast ring capacity (max_entries = 8 -> ring 256) to force `Lagged`.
         for i in 0..320u64 {
-            let project = if i % 2 == 0 { Some("proj-a") } else { Some("proj-b") };
+            let project = if i % 2 == 0 { Some(proj_a.as_str()) } else { Some(proj_b.as_str()) };
             let owner = if i % 3 == 0 { "worker-1" } else { "main" };
             push(
                 &format!("flood-{i}"),
@@ -1080,7 +1212,7 @@ mod tests {
             .query(
                 &parse_traffic_filters(
                     &HashMap::from([
-                        ("project_id".to_string(), "proj-a".to_string()),
+                        ("project_id".to_string(), proj_a.clone()),
                         ("owner".to_string(), "worker-1".to_string()),
                     ]),
                     usize::MAX,
@@ -1097,7 +1229,7 @@ mod tests {
         for _ in 0..expected_ids.len() {
             let snapshot = next_data_frame(&mut body).await;
             assert_eq!(snapshot["action"], "update", "{snapshot}");
-            assert_eq!(snapshot["entry"]["project_id"], "proj-a", "{snapshot}");
+            assert_eq!(snapshot["entry"]["project_id"], proj_a, "{snapshot}");
             assert_eq!(snapshot["entry"]["owner"], "worker-1", "{snapshot}");
             snapshot_ids.push(snapshot["entry"]["id"].as_u64().unwrap());
         }
@@ -1107,8 +1239,8 @@ mod tests {
         assert_eq!(snapshot_ids, expected_sorted);
 
         // Live events after the resync remain filtered server-side.
-        push("post-resync-match", "http://a.test/after", Some("proj-a"), "s1", "worker-1");
-        push("post-resync-other", "http://b.test/after", Some("proj-b"), "s1", "worker-1");
+        push("post-resync-match", "http://a.test/after", Some(&proj_a), "s1", "worker-1");
+        push("post-resync-other", "http://b.test/after", Some(&proj_b), "s1", "worker-1");
         let live = next_data_frame(&mut body).await;
         assert_eq!(live["entry"]["url"], "http://a.test/after", "{live}");
     }
@@ -1218,6 +1350,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
@@ -1333,6 +1466,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
@@ -1376,14 +1510,36 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("cross-project"), "{body}");
 
-        // Session-derived caller project (no explicit project_id) is also enforced: omitting
-        // project_id no longer inherits the original entry's project to bypass the check.
-        let res = app.clone().oneshot(post(json!({"id": id, "session_id": "sess-unknown"}))).await.unwrap();
+        // Session-derived caller project (no explicit project_id) is also enforced: a valid
+        // session belonging to another project is rejected before any outbound request.
+        crate::session_meta::save(
+            &state.session_dir,
+            &{
+                let mut meta = crate::session_meta::SessionMeta::fresh(
+                    "sess-default",
+                    "Default session",
+                    state.cwd.to_string_lossy().into_owned(),
+                );
+                meta.project_id = Some(default_id.clone());
+                meta
+            },
+        )
+        .unwrap();
+        let res = app.clone().oneshot(post(json!({"id": id, "session_id": "sess-default"}))).await.unwrap();
         let status = res.status();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8_lossy(&bytes).into_owned();
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("cross-project"), "{body}");
+
+        // A session_id that does not exist is a 400 instead of silently degrading to the
+        // default project / unscoped caller.
+        let res = app.clone().oneshot(post(json!({"id": id, "session_id": "sess-unknown"}))).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("session_id"), "{body}");
 
         // Unknown explicit project still -> 400.
         let res = app.clone().oneshot(post(json!({"id": id, "project_id": "missing"}))).await.unwrap();
@@ -1411,6 +1567,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             ..Config::default()
         };
         let base_state = WebState::new(
@@ -1469,6 +1626,389 @@ mod tests {
 
         for inst in state.browser_pool.all_instances() {
             inst.manager.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_http_enforces_project_scope_before_any_request() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::scope::ScopePolicy;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-replay-http-scope-gate");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            sitemap_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let cwd_str = dir.path().join("cwd").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&cwd_str).unwrap();
+        let project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Scoped Replay".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd_str),
+                scope: Some(ScopePolicy {
+                    domains: vec!["allowed.test".into()],
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let app = router(state.clone());
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/traffic/replay")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+
+        // Out-of-scope target is rejected with 403 `out of scope` before any network activity.
+        let res = app
+            .clone()
+            .oneshot(post(json!({
+                "url": "http://out-of-scope.test/secret",
+                "method": "GET",
+                "project_id": project.id,
+                "timeout_ms": 2000
+            })))
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("out of scope"), "{body}");
+        assert!(state.traffic.is_empty(), "rejected replay must not record traffic");
+
+        // No ownership fields at all: the caller scope is resolved from the replayed entry's
+        // own project, so that project's Scope still rejects an out-of-scope URL before any
+        // network activity (previously the whole check was skipped).
+        state.traffic.handle_notification_for_project(
+            &json!({
+                "key": "scoped-entry",
+                "phase": "request",
+                "request": {
+                    "method": "GET",
+                    "url": "http://out-of-scope.test/from-entry",
+                    "headers": {},
+                    "timestamp_ms": 1
+                }
+            }),
+            Some("sess-entry-owner"),
+            None,
+            Some(&project.id),
+        );
+        let entry_id = state.traffic.query(&TrafficFilter::default())[0].id;
+        assert_eq!(
+            state.traffic.get(entry_id).unwrap().summary.project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+        let res = app
+            .clone()
+            .oneshot(post(json!({"id": entry_id, "timeout_ms": 2000})))
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("out of scope"), "{body}");
+        assert_eq!(state.traffic.len(), 1, "rejected replay must not record a new entry");
+
+        // A valid `session_id` whose session has no project attribution (e.g. a CLI-created
+        // session or one whose project was deleted) must not skip the replayed entry's own
+        // project scope: replaying another project's out-of-scope entry is still rejected.
+        let mut orphan_meta = crate::session_meta::SessionMeta::fresh(
+            "sess-cli-orphan",
+            "CLI session without project",
+            state.cwd.to_string_lossy().into_owned(),
+        );
+        orphan_meta.project_id = Some("deleted-project".into());
+        crate::session_meta::save(&state.session_dir, &orphan_meta).unwrap();
+        assert_eq!(
+            state.projects.project_for_session(&state.session_dir, "sess-cli-orphan"),
+            None,
+            "session has no project attribution"
+        );
+        let res = app
+            .clone()
+            .oneshot(post(json!({
+                "id": entry_id,
+                "session_id": "sess-cli-orphan",
+                "timeout_ms": 2000
+            })))
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("out of scope"), "{body}");
+        assert_eq!(state.traffic.len(), 1, "rejected replay must not record a new entry");
+    }
+
+    #[tokio::test]
+    async fn clear_traffic_scope_matrix_rejects_conflicts_and_isolates_projects() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::projects::ProjectInput;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-clear-scope-matrix");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            sitemap_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&ProjectInput {
+                name: "Traffic Clear A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap();
+        let proj_b = state
+            .projects
+            .create(&ProjectInput {
+                name: "Traffic Clear B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap();
+        for (sid, pid) in [("sess-a", proj_a.id.as_str()), ("sess-b", proj_b.id.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "traffic clear session",
+                state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+        let seed = |key: &str, project: &str, session: &str| {
+            state.traffic.handle_notification_for_project(
+                &json!({
+                    "key": key, "phase": "request",
+                    "request": {
+                        "method": "GET", "url": format!("http://traffic-clear.test/{key}"),
+                        "headers": {}, "timestamp_ms": 1
+                    }
+                }),
+                Some(session),
+                Some("inst"),
+                Some(project),
+            );
+        };
+        seed("a1", &proj_a.id, "sess-a");
+        seed("b1", &proj_b.id, "sess-b");
+        assert_eq!(state.traffic.len(), 2);
+        let app = router(state.clone());
+        let send = |uri: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("DELETE")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+
+        // Nothing specified -> 400 and nothing deleted.
+        let (st, body) = send("/api/traffic".to_string()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(state.traffic.len(), 2);
+
+        // all=true combined with project_id -> 400 and nothing deleted.
+        let (st, body) = send(format!("/api/traffic?all=true&project_id={}", proj_a.id)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("cannot be combined"), "{body}");
+        assert_eq!(state.traffic.len(), 2);
+
+        // all=true combined with session_id -> 400 and nothing deleted.
+        let (st, body) = send("/api/traffic?all=true&session_id=sess-a".to_string()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("cannot be combined"), "{body}");
+        assert_eq!(state.traffic.len(), 2);
+
+        // Conflicting project_id/session_id -> 403 and nothing deleted.
+        let (st, body) = send(format!(
+            "/api/traffic?project_id={}&session_id=sess-b",
+            proj_a.id
+        ))
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(state.traffic.len(), 2);
+
+        // Project-scoped clear removes only that project's entries.
+        let (st, body) = send(format!("/api/traffic?project_id={}", proj_a.id)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(state.traffic.len(), 1);
+        let remaining = state.traffic.query(&TrafficFilter::default());
+        assert_eq!(remaining[0].key, "b1");
+
+        // all=true alone clears everything that remains.
+        seed("a2", &proj_a.id, "sess-a");
+        assert_eq!(state.traffic.len(), 2);
+        let (st, body) = send("/api/traffic?all=true".to_string()).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 2, "{body}");
+        assert!(state.traffic.is_empty());
+    }
+
+    #[tokio::test]
+    async fn traffic_list_and_export_reject_invalid_scope_identifiers() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-list-scope-validation");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            sitemap_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let proj_a = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Traffic List A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let proj_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Traffic List B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        for (sid, pid) in [("sess-a", proj_a.as_str()), ("sess-b", proj_b.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "traffic scope session",
+                state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+        let app = router(state.clone());
+        let get_status = |uri: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        for uri in [
+            "/api/traffic?project_id=../evil".to_string(),
+            "/api/traffic?project_id=no-such-project".to_string(),
+            "/api/traffic?session_id=bad%20id".to_string(),
+            format!("/api/traffic?project_id={proj_a}&session_id=sess-b"),
+            "/api/traffic/export.har?project_id=no-such-project".to_string(),
+            format!("/api/traffic/export.har?project_id={proj_b}&session_id=sess-a"),
+            "/api/traffic/stream?project_id=no-such-project".to_string(),
+        ] {
+            let (st, body) = get_status(uri.clone()).await;
+            let expected = if uri.contains("sess-b") || uri.contains("sess-a") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(st, expected, "{uri}: {body}");
+        }
+        // Valid scopes succeed.
+        for uri in [
+            format!("/api/traffic?project_id={proj_a}"),
+            format!("/api/traffic?session_id=sess-a"),
+            format!("/api/traffic?project_id={proj_a}&session_id=sess-a"),
+            format!("/api/traffic/export.har?project_id={proj_a}"),
+        ] {
+            let (st, body) = get_status(uri.clone()).await;
+            assert_eq!(st, StatusCode::OK, "{uri}: {body}");
         }
     }
 }

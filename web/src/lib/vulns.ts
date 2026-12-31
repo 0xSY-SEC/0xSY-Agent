@@ -1,6 +1,7 @@
 // Types, fetch helpers, SSE stream helper and presentation helpers for vulnerability annotations.
 
 import { ApiError } from "./api";
+import { openReconnectingEventSource } from "./event-source";
 import { formatDateTime } from "./format";
 import { isRecord } from "./utils";
 
@@ -612,29 +613,19 @@ export interface VulnStreamHandlers {
  * Returns a disposer that closes the EventSource.
  */
 export function openVulnStream(handlers: VulnStreamHandlers, scope?: VulnScopeParams): () => void {
-  if (typeof EventSource === "undefined") {
-    handlers.onError?.();
-    return () => {};
-  }
   const query = vulnScopeQuery(scope).toString();
-  const source = new EventSource(query ? `/api/vulns/stream?${query}` : "/api/vulns/stream");
-  const handleMessage = (event: MessageEvent<string>) => {
-    if (typeof event.data !== "string") return;
-    const parsed = parseVulnStreamEvent(event.data);
-    if (parsed) handlers.onEvent(parsed);
-  };
-  source.onopen = () => handlers.onOpen?.();
-  source.onerror = () => handlers.onError?.();
-  source.onmessage = handleMessage;
-  // Tolerate servers that emit named `event: vulns` frames in addition to unnamed ones.
-  source.addEventListener("vulns", handleMessage as EventListener);
-  return () => {
-    source.onopen = null;
-    source.onerror = null;
-    source.onmessage = null;
-    source.removeEventListener("vulns", handleMessage as EventListener);
-    source.close();
-  };
+  return openReconnectingEventSource(
+    query ? `/api/vulns/stream?${query}` : "/api/vulns/stream",
+    {
+      onMessage: (data) => {
+        const parsed = parseVulnStreamEvent(data);
+        if (parsed) handlers.onEvent(parsed);
+      },
+      onOpen: handlers.onOpen,
+      onError: handlers.onError,
+    },
+    ["vulns"],
+  );
 }
 
 // ---------------------------------------------------------------------------

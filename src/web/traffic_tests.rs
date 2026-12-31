@@ -24,6 +24,7 @@ fn test_config(dir: &TempDir) -> Config {
         session_dir: Some(dir.path().join("sessions")),
         wait_background_on_end: false,
         traffic_persist: false,
+        sitemap_persist: false,
         // Point browser python at a nonexistent path by default so tests never touch real Python.
         browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
         ..Config::default()
@@ -128,6 +129,17 @@ async fn traffic_list_filters_order_next_and_validation() {
     let dir = TempDir::new("traffic-list");
     let state = state_with_tools(&dir, Arc::new(ScriptedProvider::new(Vec::new())), ToolRegistry::new());
     feed_sample(&state.traffic);
+    let proj_x = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Traffic X".into(),
+            description: None,
+            color: None,
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            scope: None,
+        })
+        .unwrap()
+        .id;
     let app = router(state.clone());
 
     let (st, ct, body) = send(&app, get("/api/traffic")).await;
@@ -205,7 +217,7 @@ async fn traffic_list_filters_order_next_and_validation() {
         }),
         None,
         None,
-        Some("proj-x"),
+        Some(proj_x.as_str()),
     );
     let (st, _, b) = send(&app, get("/api/traffic?unassigned=true")).await;
     assert_eq!(st, StatusCode::OK, "{b}");
@@ -224,11 +236,19 @@ async fn traffic_list_filters_order_next_and_validation() {
     assert_eq!(v["skipped"], 1);
     assert_eq!(v["has_more"], true);
 
-    let (st, _, b) = send(&app, get("/api/traffic?unassigned=true&project_id=proj-x")).await;
+    let (st, _, b) = send(
+        &app,
+        get(&format!("/api/traffic?unassigned=true&project_id={proj_x}")),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["entries"].as_array().unwrap().len(), 3, "unassigned overrides project_id");
-    let (st, _, b) = send(&app, get("/api/traffic?unassigned=false&project_id=proj-x")).await;
+    let (st, _, b) = send(
+        &app,
+        get(&format!("/api/traffic?unassigned=false&project_id={proj_x}")),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["entries"].as_array().unwrap().len(), 1);

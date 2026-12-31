@@ -1,6 +1,13 @@
 // Pure draft <-> config conversions, dirty checks, validation and patch building for /settings.
 
-import { type AppConfig, type ConfigPatch, normalizeModelLimits } from "@/lib/config-api";
+import {
+  type AppConfig,
+  type ConfigPatch,
+  DEFAULT_RISK_GATE,
+  normalizeModelLimits,
+  RISK_GATE_LEVEL_OPTIONS,
+  type RiskGateLevel,
+} from "@/lib/config-api";
 import type { ModelLimitOverride } from "@/lib/types";
 
 export interface ConfigDraft {
@@ -8,6 +15,9 @@ export interface ConfigDraft {
   model_limits: Record<string, ModelLimitOverride>;
   reasoning_effort: string;
   permission_mode: string;
+  risk_gate_enabled: boolean;
+  risk_gate_level: RiskGateLevel;
+  risk_gate_exempt_paths_text: string;
   max_turns: string;
   subagent_max_turns: string;
   max_tokens: string;
@@ -24,6 +34,9 @@ export interface ConfigDraft {
   llm_retry_base_ms: string;
   llm_retry_max_ms: string;
   llm_models_text: string;
+  asset_rate_per_sec: string;
+  auto_add_dictionary: boolean;
+  log_retention_days: string;
 }
 
 export const POSITIVE_INT_FIELDS = [
@@ -31,6 +44,8 @@ export const POSITIVE_INT_FIELDS = [
   "subagent_max_turns",
   "auto_compact_threshold_tokens",
   "bash_timeout_ms",
+  "asset_rate_per_sec",
+  "log_retention_days",
 ] as const;
 
 export const NONNEG_INT_FIELDS = [
@@ -62,6 +77,8 @@ export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: 
   llm_max_retries: { min: 0, max: 20 },
   llm_retry_base_ms: { min: 0 },
   llm_retry_max_ms: { min: 0 },
+  asset_rate_per_sec: { min: 1, max: 4_294_967_295 },
+  log_retention_days: { min: 1, max: 4_294_967_295 },
 };
 
 export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
@@ -74,6 +91,8 @@ export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
   llm_max_retries: "最大重试次数",
   llm_retry_base_ms: "重试基础间隔",
   llm_retry_max_ms: "重试最大间隔",
+  asset_rate_per_sec: "每秒请求上限",
+  log_retention_days: "日志保留天数",
 };
 
 /** Per-model override input limits (mirrors the UI/backend validation for `model_limits`). */
@@ -87,12 +106,43 @@ export const MODEL_LIMIT_ERRORS = {
   max_output_tokens: "最大输出 Tokens 需为整数，且不小于 1（留空则不单独覆盖）",
 } as const;
 
+export const RISK_GATE_EXEMPT_PATH_ERROR = "免确认路径必须是绝对路径";
+
+/** Split the exempt-path textarea into trimmed, non-empty path lines. */
+export function parseExemptPathsText(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export function formatExemptPathsText(paths: readonly string[]): string {
+  return paths
+    .map((path) => path.trim())
+    .filter((path) => path.length > 0)
+    .join("\n");
+}
+
+function riskGateOf(config: AppConfig) {
+  return config.risk_gate ?? DEFAULT_RISK_GATE;
+}
+
+function normalizedSnapshotExemptPaths(config: AppConfig): string[] {
+  return riskGateOf(config)
+    .exempt_paths.map((path) => path.trim())
+    .filter((path) => path.length > 0);
+}
+
 export function draftFromConfig(config: AppConfig): ConfigDraft {
+  const riskGate = riskGateOf(config);
   return {
     model: config.model,
     model_limits: normalizeModelLimits(config.model_limits),
     reasoning_effort: config.reasoning_effort,
     permission_mode: config.permission_mode,
+    risk_gate_enabled: riskGate.enabled,
+    risk_gate_level: riskGate.level,
+    risk_gate_exempt_paths_text: formatExemptPathsText(riskGate.exempt_paths),
     max_turns: String(config.max_turns),
     subagent_max_turns: String(config.subagent_max_turns),
     max_tokens: String(config.max_tokens),
@@ -109,6 +159,9 @@ export function draftFromConfig(config: AppConfig): ConfigDraft {
     llm_retry_base_ms: String(config.llm_retry_base_ms),
     llm_retry_max_ms: String(config.llm_retry_max_ms),
     llm_models_text: config.llm_fallback_models.join(", "),
+    asset_rate_per_sec: String(config.asset_rate_per_sec),
+    auto_add_dictionary: config.auto_add_dictionary,
+    log_retention_days: String(config.log_retention_days),
   };
 }
 
@@ -227,6 +280,20 @@ export function mapBackendConfigErrorToFields(message: string): Partial<Record<s
   if (trimmed.includes("llm_retry_base_ms") && trimmed.includes("llm_retry_max_ms")) {
     return { llm_retry_base_ms: RETRY_INTERVAL_CROSS_ERROR };
   }
+  if (trimmed.includes("model_limits") || trimmed.includes("context_window") || trimmed.includes("max_output_tokens")) {
+    return { model_limits: `模型限额配置无效：${trimmed}` };
+  }
+  if (trimmed.includes("免确认路径") || trimmed.includes("exempt_paths")) {
+    return {
+      risk_gate_exempt_paths: trimmed.includes("绝对路径") ? RISK_GATE_EXEMPT_PATH_ERROR : trimmed,
+    };
+  }
+  if (trimmed.includes("risk_gate") || /risk gate/i.test(trimmed)) {
+    if (/level|严格程度/i.test(trimmed)) {
+      return { risk_gate_level: `严格程度无效：${trimmed}` };
+    }
+    return { risk_gate: `危险操作拦截配置无效：${trimmed}` };
+  }
 
   const knownKeys: string[] = [...Object.keys(NUMERIC_FIELD_LABELS), "model"];
   let bestKey: string | null = null;
@@ -257,6 +324,15 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (!modelLimitsEqual(draft.model_limits, snapshot.model_limits)) return true;
   if (draft.reasoning_effort !== snapshot.reasoning_effort) return true;
   if (draft.permission_mode !== snapshot.permission_mode) return true;
+  const riskGate = riskGateOf(snapshot);
+  if (draft.risk_gate_enabled !== riskGate.enabled) return true;
+  if (draft.risk_gate_level !== riskGate.level) return true;
+  if (
+    JSON.stringify(parseExemptPathsText(draft.risk_gate_exempt_paths_text)) !==
+    JSON.stringify(normalizedSnapshotExemptPaths(snapshot))
+  ) {
+    return true;
+  }
   for (const key of NUMERIC_FIELDS) {
     if (isNumericFieldDirty(key, draft[key], snapshot[key])) return true;
   }
@@ -266,6 +342,7 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (draft.memory_auto_consolidate !== snapshot.memory_auto_consolidate) return true;
   if (draft.browser_headless !== snapshot.browser_headless) return true;
   if (draft.browser_block_private !== snapshot.browser_block_private) return true;
+  if (draft.auto_add_dictionary !== snapshot.auto_add_dictionary) return true;
   if (JSON.stringify(parseModelsText(draft.llm_models_text)) !== JSON.stringify(snapshot.llm_fallback_models)) {
     return true;
   }
@@ -289,6 +366,13 @@ export function validateDraft(draft: ConfigDraft): Partial<Record<string, string
   const errors: Partial<Record<string, string>> = {};
   const model = draft.model.trim();
   if (!model) errors.model = "模型 ID 不能为空";
+  if (!RISK_GATE_LEVEL_OPTIONS.some((option) => option.value === draft.risk_gate_level)) {
+    errors.risk_gate_level = "严格程度无效";
+  }
+  const exemptPaths = parseExemptPathsText(draft.risk_gate_exempt_paths_text);
+  if (exemptPaths.some((path) => !path.startsWith("/"))) {
+    errors.risk_gate_exempt_paths = RISK_GATE_EXEMPT_PATH_ERROR;
+  }
   for (const key of POSITIVE_INT_FIELDS) {
     if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
   }
@@ -317,6 +401,24 @@ export function validateDraft(draft: ConfigDraft): Partial<Record<string, string
       errors.max_output_tokens = MODEL_LIMIT_ERRORS.max_output_tokens;
     }
   }
+  // Validate overrides for models other than the current one too: they are not visible in the
+  // form, but are sent with the save patch and would fail the backend PUT with a raw 400.
+  const invalidLimitModels: string[] = [];
+  for (const [modelId, override] of Object.entries(draft.model_limits)) {
+    if (modelId === model) continue;
+    const maxOutput = override.max_output_tokens ?? null;
+    const invalidContext =
+      !Number.isSafeInteger(override.context_window) ||
+      override.context_window < MODEL_LIMIT_FIELD_LIMITS.context_window.min;
+    const invalidMaxOutput =
+      maxOutput !== null &&
+      (!Number.isSafeInteger(maxOutput) || maxOutput < MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min);
+    if (invalidContext || invalidMaxOutput) invalidLimitModels.push(modelId);
+  }
+  if (invalidLimitModels.length > 0) {
+    const shown = invalidLimitModels.slice(0, 3).join("、");
+    errors.model_limits = `以下模型的限额配置无效：${shown}${invalidLimitModels.length > 3 ? " 等" : ""}（context_window / max_output_tokens 需为有效正整数）`;
+  }
   return errors;
 }
 
@@ -331,6 +433,20 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   }
   if (draft.reasoning_effort !== snapshot.reasoning_effort) patch.reasoning_effort = draft.reasoning_effort;
   if (draft.permission_mode !== snapshot.permission_mode) patch.permission_mode = draft.permission_mode;
+  const riskGate = riskGateOf(snapshot);
+  const exemptPaths = parseExemptPathsText(draft.risk_gate_exempt_paths_text);
+  const riskGateChanged =
+    draft.risk_gate_enabled !== riskGate.enabled ||
+    draft.risk_gate_level !== riskGate.level ||
+    JSON.stringify(exemptPaths) !== JSON.stringify(normalizedSnapshotExemptPaths(snapshot));
+  if (riskGateChanged) {
+    // The backend replaces the whole `risk_gate` block, so always send all three fields.
+    patch.risk_gate = {
+      enabled: draft.risk_gate_enabled,
+      level: draft.risk_gate_level,
+      exempt_paths: exemptPaths,
+    };
+  }
 
   for (const key of NUMERIC_FIELDS) {
     const value = parseNumericField(key, draft[key]);
@@ -348,6 +464,9 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   if (draft.browser_headless !== snapshot.browser_headless) patch.browser_headless = draft.browser_headless;
   if (draft.browser_block_private !== snapshot.browser_block_private) {
     patch.browser_block_private = draft.browser_block_private;
+  }
+  if (draft.auto_add_dictionary !== snapshot.auto_add_dictionary) {
+    patch.auto_add_dictionary = draft.auto_add_dictionary;
   }
 
   const models = parseModelsText(draft.llm_models_text);

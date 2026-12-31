@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { useTicker } from "@/hooks/use-ticker";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { planProgress } from "@/lib/plan";
 import {
   getStoppableTaskId,
@@ -34,7 +35,7 @@ import {
 } from "@/lib/subagent";
 import { fetchTasks, formatTaskElapsed, isTaskActive, TaskApiError, type TaskItem } from "@/lib/tasks";
 import type { PlanItem, SessionPlan } from "@/lib/types";
-import { cn, isAbortError } from "@/lib/utils";
+import { cn, errorMessage, isAbortError } from "@/lib/utils";
 
 export function SubagentStatusIcon({ status, className }: { status: SubagentStatus; className?: string }) {
   switch (status) {
@@ -567,17 +568,26 @@ export function BackgroundTasksSection({
   onOpenTask,
   onRequestClose,
 }: BackgroundTasksSectionProps) {
-  const { activeChatSessionId } = useAppStore();
+  const { activeChatSessionId, activeProjectId, sessions } = useAppStore();
   const [urlSessionId, setUrlSessionId] = React.useState<string | null>(() => readUrlSessionId());
   const [bashTasks, setBashTasks] = React.useState<TaskItem[]>([]);
   const [unsupported, setUnsupported] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [localTask, setLocalTask] = React.useState<TaskItem | null>(null);
   const [localOpen, setLocalOpen] = React.useState(false);
 
   const propSessionId = sessionId?.trim() ? sessionId : null;
   const effectiveSessionId = propSessionId || activeChatSessionId || urlSessionId;
+  const sessionProjectId = React.useMemo(() => {
+    if (!effectiveSessionId) return null;
+    const listed = sessions.find((session) => session.id === effectiveSessionId)?.project_id?.trim();
+    if (listed) return listed;
+    return effectiveSessionId === activeChatSessionId ? (activeProjectId ?? null) : null;
+  }, [sessions, effectiveSessionId, activeChatSessionId, activeProjectId]);
+  const sessionProjectIdRef = React.useRef<string | null>(sessionProjectId);
+  sessionProjectIdRef.current = sessionProjectId;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: urlSessionId is a deliberate trigger when the URL session changes (popstate)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: urlSessionId is a deliberate trigger when the URL session changes (popstate); sessionProjectId scopes the request
   React.useEffect(() => {
     if (!open) return;
     const syncedUrlSessionId = readUrlSessionId();
@@ -586,26 +596,52 @@ export function BackgroundTasksSection({
     if (!targetSessionId) {
       // Draft / no session: never surface global unowned Bash tasks in the chat popover.
       setBashTasks([]);
+      setLoadError(null);
       return;
     }
+    const requestedProjectId = sessionProjectId;
 
     let disposed = false;
     let inFlight = false;
     let controller: AbortController | null = null;
+    setLoadError(null);
 
     const load = async () => {
       if (inFlight || disposed) return;
       inFlight = true;
       controller = new AbortController();
       try {
-        // Server-side session scope: only this conversation's background Bash tasks.
-        const list = await fetchTasks({ kind: "bash", session_id: targetSessionId }, controller.signal);
+        // Server-side session + owning-project scope: only this conversation's background Bash
+        // tasks, validated against the session's project on the backend.
+        const list = await fetchTasks(
+          {
+            kind: "bash",
+            session_id: targetSessionId,
+            ...(requestedProjectId ? { project_id: requestedProjectId } : {}),
+          },
+          controller.signal,
+        );
         if (disposed) return;
         setBashTasks(list);
+        setLoadError(null);
         setUnsupported(false);
       } catch (error) {
-        if (disposed || isAbortError(error)) return;
-        if (error instanceof TaskApiError && error.status === 404) setUnsupported(true);
+        if (disposed || controller?.signal.aborted || isAbortError(error)) return;
+        if (error instanceof TaskApiError && error.status === 404) {
+          setUnsupported(true);
+          return;
+        }
+        // A 403 caused by switching project while the request was in flight is not an error.
+        if (
+          isStaleScopeError(
+            error,
+            { projectId: requestedProjectId, sessionId: targetSessionId },
+            { projectId: sessionProjectIdRef.current, sessionId: targetSessionId },
+          )
+        ) {
+          return;
+        }
+        setLoadError(errorMessage(error));
       } finally {
         inFlight = false;
         controller = null;
@@ -627,7 +663,7 @@ export function BackgroundTasksSection({
       window.removeEventListener("popstate", handlePopState);
       controller?.abort();
     };
-  }, [open, propSessionId, activeChatSessionId, urlSessionId]);
+  }, [open, propSessionId, activeChatSessionId, urlSessionId, sessionProjectId]);
 
   const sessionBashTasks = effectiveSessionId ? bashTasks.filter((task) => task.session_id === effectiveSessionId) : [];
   const hasRunning = sessionBashTasks.some((task) => isTaskActive(task.status));
@@ -669,7 +705,11 @@ export function BackgroundTasksSection({
           </Link>
         </div>
 
-        {sessionBashTasks.length === 0 ? (
+        {loadError ? (
+          <p className="px-2 py-2 text-[11px] text-destructive" role="alert" data-testid="background-tasks-error">
+            加载后台命令失败：{loadError}
+          </p>
+        ) : sessionBashTasks.length === 0 ? (
           showEmptyHint ? (
             <p className="px-2 py-2 text-[11px] text-muted-foreground/75" data-testid="background-tasks-empty">
               暂无后台命令

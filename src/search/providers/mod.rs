@@ -341,6 +341,23 @@ pub(crate) fn parse_mcp_body(body: &str) -> Result<String, ProviderError> {
     Err(ProviderError::other("empty MCP response body"))
 }
 
+/// Reject search provider endpoints that are not plain http(s) or point at cloud metadata /
+/// link-local addresses. Loopback/private endpoints stay allowed (self-hosted SearXNG and the
+/// offline test mocks run there); redirect following is disabled on the search client so a
+/// provider redirect cannot bounce to a metadata/private host either.
+pub(crate) fn validate_search_endpoint(url: &str) -> Result<(), ProviderError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(ProviderError::other("empty provider endpoint"));
+    }
+    let policy = crate::browser::policy::BrowserPolicyConfig {
+        block_private: false,
+        ..Default::default()
+    };
+    crate::browser::policy::check_url_policy(trimmed, &policy)
+        .map_err(|reason| ProviderError::other(format!("provider endpoint blocked: {reason}")))
+}
+
 pub async fn mcp_call(
     client: &reqwest::Client,
     endpoint: &str,
@@ -348,6 +365,7 @@ pub async fn mcp_call(
     args: Value,
     timeout_dur: Duration,
 ) -> Result<String, ProviderError> {
+    validate_search_endpoint(endpoint)?;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,

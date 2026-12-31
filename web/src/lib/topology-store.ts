@@ -130,13 +130,13 @@ export function applySessionDetailTopology(sessionId: string, rawTopology: unkno
   patchEntry(sessionId, { topology: next, loaded: true, loading: false, error: null });
 }
 
-async function runFetch(sessionId: string): Promise<void> {
+async function runFetch(sessionId: string, projectId?: string | null): Promise<void> {
   const m = getMeta(sessionId);
   const token = ++m.fetchToken;
   const eventsAtStart = m.eventRevision;
   patchEntry(sessionId, { loading: true, error: null });
   try {
-    const fetched = await fetchSessionTopology(sessionId);
+    const fetched = await fetchSessionTopology(sessionId, undefined, projectId);
     if (token !== m.fetchToken) return;
     const prev = getEntry(sessionId);
     let nextTopology: SessionTopology | null;
@@ -160,13 +160,16 @@ async function runFetch(sessionId: string): Promise<void> {
  * Ensure a persisted topology snapshot is loaded once per session (deduped in-flight).
  * Pass `force: true` only for explicit user refresh / retry buttons or `hello.reset` recovery.
  */
-export function ensureSessionTopology(sessionId: string | null, options?: { force?: boolean }): Promise<void> {
+export function ensureSessionTopology(
+  sessionId: string | null,
+  options?: { force?: boolean; projectId?: string | null },
+): Promise<void> {
   if (!sessionId) return Promise.resolve();
   const existing = snapshots.get(sessionId);
   if (!options?.force && existing?.loaded) return Promise.resolve();
   const m = getMeta(sessionId);
   if (!options?.force && m.inFlight) return m.inFlight;
-  const task = runFetch(sessionId).finally(() => {
+  const task = runFetch(sessionId, options?.projectId).finally(() => {
     if (m.inFlight === task) m.inFlight = null;
   });
   m.inFlight = task;

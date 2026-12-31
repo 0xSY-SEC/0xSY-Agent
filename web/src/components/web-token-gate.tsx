@@ -21,18 +21,17 @@ import {
   loginWithToken,
   openTokenLoginDialog,
   subscribeWebAuth,
+  type WebAuthGateState,
 } from "@/lib/web-auth";
+
+const EMPTY_AUTH_STATE: WebAuthGateState = { open: false, message: "", tokenRequired: false };
 
 /**
  * Global Web access-token gate (BUG-58): installs the `/api/` 401 fetch interceptor once and
  * renders the shared token input dialog whenever any API request hits 401.
  */
 export function WebTokenGate() {
-  const authState = React.useSyncExternalStore(subscribeWebAuth, getWebAuthState, () => ({
-    open: false,
-    message: "",
-    tokenRequired: false,
-  }));
+  const authState = React.useSyncExternalStore(subscribeWebAuth, getWebAuthState, () => EMPTY_AUTH_STATE);
   const [token, setToken] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -123,7 +122,7 @@ export function WebTokenGate() {
                   setToken(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="粘贴 web-token 或 OXSY_WEB_TOKEN 的值"
+                placeholder="粘贴访问令牌"
                 autoComplete="off"
                 disabled={submitting}
                 aria-invalid={Boolean(error)}
@@ -148,8 +147,7 @@ export function WebTokenGate() {
                 <code className="font-mono text-foreground">%USERPROFILE%\.0xsy\web-token</code>）。
               </p>
               <p>
-                也可使用环境变量 <code className="font-mono">OXSY_WEB_TOKEN</code> 的值，或用{" "}
-                <code className="font-mono">/?token=&lt;令牌&gt;</code> 打开页面完成登录。
+                也可用 <code className="font-mono">/?token=&lt;令牌&gt;</code> 打开页面完成登录。
               </p>
             </div>
 

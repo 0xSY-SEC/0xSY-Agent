@@ -9,9 +9,20 @@
 //! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan),
 //! `update_topology` (22nd, the main agent's network/attack topology graph), `blackboard`
 //! (23rd, the session-wide shared findings board for the main agent and all subagents),
-//! `coverage` (24th, the SRC-mode path coverage ledger), and `js_analyze` (25th, JS
-//! attack-surface intelligence extraction: endpoints -> sitemap, intel -> blackboard).
+//! `coverage` (24th, the SRC-mode path coverage ledger), `js_analyze` (25th, JS
+//! attack-surface intelligence extraction: endpoints -> sitemap, intel -> blackboard),
+//! `asset_query` (26th, query the asset collection data layer), `domain_collect` (27th,
+//! domain report: DNS / CT / Whois / status classification -> asset store), and
+//! `company_query` (28th, Fengniao company info query), `domain_brute` (29th, domain
+//! brute-force candidate generation/validation), `host_collide` (30th, virtual-host collision),
+//! and `port_scan` (31st, naabu-based port scan import/verify).
 
+use crate::assets::brute::DomainBruteTool;
+use crate::assets::company_tool::CompanyQueryTool;
+use crate::assets::due_diligence_tool::DueDiligenceTool;
+use crate::assets::host_collide_tool::HostCollideTool;
+use crate::assets::port_scan_tool::PortScanTool;
+use crate::assets::tool::{AssetQueryTool, DomainCollectTool};
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
 use crate::sitemap::SiteMapTool;
@@ -67,6 +78,13 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(BlackboardTool::new()),
         Arc::new(CoverageTool::new()),
         Arc::new(JsAnalyzeTool::new()),
+        Arc::new(AssetQueryTool::new()),
+        Arc::new(DomainCollectTool::new()),
+        Arc::new(CompanyQueryTool::new()),
+        Arc::new(DomainBruteTool::new()),
+        Arc::new(HostCollideTool::new()),
+        Arc::new(PortScanTool::new()),
+        Arc::new(DueDiligenceTool::new()),
     ]
 }
 
@@ -85,10 +103,11 @@ mod tests {
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
             "traffic_annotate", "update_plan", "update_topology", "blackboard", "coverage",
-            "js_analyze",
+            "js_analyze", "asset_query", "domain_collect", "company_query",
+            "domain_brute", "host_collide", "port_scan", "due_diligence",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 32);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -96,11 +115,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 25);
+        assert_eq!(registry.len(), 32);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 25);
+        assert_eq!(sdk_tools.len(), 32);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");
@@ -247,9 +266,43 @@ mod tests {
         assert_eq!(required("js_analyze"), json!(null));
         assert_eq!(
             js.input_schema()["properties"]["action"]["enum"],
-            json!(["analyze", "extract_endpoints", "secrets", "fingerprints", "chunks", "favicon_hash"])
+            json!(["analyze", "extract_endpoints", "secrets", "fingerprints", "chunks", "favicon_hash", "batch"])
         );
         assert_eq!(js.input_schema()["properties"]["max_scripts"]["maximum"], 100);
+
+        let aq = find("asset_query");
+        assert!(aq.is_read_only(&input) && aq.is_concurrency_safe(&input));
+        assert!(!aq.should_defer());
+        assert_eq!(required("asset_query"), json!(null));
+        assert_eq!(
+            aq.input_schema()["properties"]["action"]["enum"],
+            json!(["list", "summary"])
+        );
+        let dc = find("domain_collect");
+        assert!(!dc.is_read_only(&input) && !dc.is_concurrency_safe(&input));
+        assert!(!dc.should_defer());
+        assert_eq!(required("domain_collect"), json!(["domain"]));
+        assert_eq!(dc.input_schema()["required"], json!(["domain"]));
+        let cq = find("company_query");
+        assert!(!cq.is_read_only(&input) && !cq.is_concurrency_safe(&input));
+        assert!(!cq.should_defer());
+        assert_eq!(required("company_query"), json!(["action"]));
+        let db = find("domain_brute");
+        assert!(!db.is_read_only(&input) && !db.is_concurrency_safe(&input));
+        assert!(!db.should_defer());
+        assert_eq!(required("domain_brute"), json!(["domain"]));
+        let hc = find("host_collide");
+        assert!(!hc.is_read_only(&input) && !hc.is_concurrency_safe(&input));
+        assert!(!hc.should_defer());
+        assert_eq!(required("host_collide"), json!(["targets"]));
+        let ps = find("port_scan");
+        assert!(!ps.is_read_only(&input) && !ps.is_concurrency_safe(&input));
+        assert!(!ps.should_defer());
+        assert_eq!(required("port_scan"), json!(["mode"]));
+        let dd = find("due_diligence");
+        assert!(!dd.is_read_only(&input) && !dd.is_concurrency_safe(&input));
+        assert!(!dd.should_defer());
+        assert_eq!(required("due_diligence"), json!(["company"]));
 
         let tq = find("traffic_query");
         let tg = find("traffic_get");

@@ -636,3 +636,24 @@ async fn keyed_rest_adapters_hit_mock_endpoints_with_expected_params() {
     assert_eq!(sx_hits[0].snippet, "sx body");
     assert_eq!(sx_hits[0].published_at, "2026-12-22");
 }
+
+#[test]
+fn search_provider_endpoints_reject_metadata_and_non_http_schemes() {
+    use super::providers::validate_search_endpoint;
+    assert!(validate_search_endpoint("https://api.tavily.com/search").is_ok());
+    assert!(
+        validate_search_endpoint("http://127.0.0.1:8888/search").is_ok(),
+        "self-hosted loopback endpoints stay allowed"
+    );
+    for bad in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/latest",
+        "http://[64:ff9b::a9fe:a9fe]/",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1/",
+        "",
+    ] {
+        assert!(validate_search_endpoint(bad).is_err(), "{bad} must be rejected");
+    }
+}

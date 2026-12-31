@@ -80,6 +80,17 @@ pub async fn execute_tool(
     let started = Instant::now();
     let mut outcome = execute_tool_inner(block, tools, env).await;
     outcome.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let log_context = crate::logs::LogContext::from_tool_ctx(&env.tool_ctx);
+    let error_text = outcome.is_error.then_some(outcome.content.as_str());
+    crate::logs::log_tool_call(
+        &log_context,
+        &block.name,
+        &block.input,
+        &outcome.summary,
+        outcome.duration_ms,
+        !outcome.is_error,
+        error_text,
+    );
     outcome
 }
 
@@ -659,6 +670,55 @@ mod tests {
         assert_eq!(outcome.content, "echo:hi");
         assert_eq!(outcome.summary, "ok");
         assert_eq!(fake.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_call_is_logged_with_context_and_masked_params() {
+        let guard = crate::logs::test_support::GlobalLogGuard::new("exec-tool-log").await;
+        let dir = TempDir::new("exec-log");
+        let fake = Arc::new(FakeTool::new("echo", "echo:hi"));
+        let tools = registry_with(&fake);
+        let mut env = bypass_env(&dir);
+        env.tool_ctx.session_id = Some("sess-exec-log".into());
+        env.tool_ctx.project_id = Some("proj-exec-log".into());
+        let outcome = execute_tool(
+            &tool_use(
+                "t-log",
+                "echo",
+                json!({"text": "hi", "api_key": "PLACEHOLDER_EXEC_TOOL_SECRET", "password": "PLACEHOLDER_EXEC_PASSWORD"}),
+            ),
+            &tools,
+            &env,
+        )
+        .await;
+        assert!(!outcome.is_error);
+        let records = guard.store().recent();
+        let record = records
+            .iter()
+            .rev()
+            .find(|r| r.event == "tool_call" && r.session_id.as_deref() == Some("sess-exec-log"))
+            .expect("tool_call log");
+        assert_eq!(record.category, crate::logs::LogCategory::Pentest);
+        assert_eq!(record.project_id.as_deref(), Some("proj-exec-log"));
+        assert_eq!(record.detail["tool"], "echo");
+        assert_eq!(record.detail["success"], true);
+        assert!(record.detail["duration_ms"].is_u64());
+        let text = serde_json::to_string(record).unwrap();
+        assert!(!text.contains("PLACEHOLDER_EXEC_TOOL_SECRET"), "{text}");
+        assert!(!text.contains("PLACEHOLDER_EXEC_PASSWORD"), "{text}");
+        assert_eq!(record.detail["params"]["api_key"], "PLAC****");
+        assert_eq!(record.detail["params"]["password"], "PLAC****");
+
+        let failed = execute_tool(&tool_use("t-fail", "missing_tool", json!({})), &tools, &env).await;
+        assert!(failed.is_error);
+        let records = guard.store().recent();
+        let failed_record = records
+            .iter()
+            .rev()
+            .find(|r| r.event == "tool_call" && r.detail["success"] == false)
+            .expect("failed tool_call log");
+        assert_eq!(failed_record.level, crate::logs::LogLevel::Warn);
+        assert!(failed_record.detail["error"].as_str().is_some());
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 import * as React from "react";
 import { toast } from "sonner";
 import { forkSession, getSession } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { imagesToPendingAttachments, type PendingAttachment } from "@/lib/attachments";
 import { resolveMessageIndex } from "@/lib/history";
 import type { SessionSummary, TimelineItem, UserItem } from "@/lib/types";
@@ -10,6 +11,7 @@ import { errorMessage } from "@/lib/utils";
 
 export interface UseChatBranchActionsParams {
   activeIdRef: React.RefObject<string | null>;
+  activeSessionProjectRef: React.RefObject<string | null>;
   branchBusyRef: React.RefObject<boolean>;
   setBranchBusy: React.Dispatch<React.SetStateAction<boolean>>;
   openSession: (id: string, force?: boolean) => Promise<void>;
@@ -28,6 +30,7 @@ export interface UseChatBranchActionsParams {
 
 export function useChatBranchActions({
   activeIdRef,
+  activeSessionProjectRef,
   branchBusyRef,
   setBranchBusy,
   openSession,
@@ -47,18 +50,23 @@ export function useChatBranchActions({
       if (!sessionId || branchBusyRef.current) return;
       branchBusyRef.current = true;
       setBranchBusy(true);
+      const requestedProjectId = activeSessionProjectRef.current;
       try {
         // 1. Fetch authoritative `messages` right now and map the bubble to its exact array index.
-        const detail = await getSession(sessionId);
+        const detail = await getSession(sessionId, requestedProjectId);
         if (activeIdRef.current !== sessionId) return;
         const messageIndex = resolveMessageIndex(item, detail.messages);
         const includeMessage = mode === "fork";
 
         // 2. Create the forked branch on the server.
-        const forked = await forkSession(sessionId, {
-          message_index: messageIndex,
-          include_message: includeMessage,
-        });
+        const forked = await forkSession(
+          sessionId,
+          {
+            message_index: messageIndex,
+            include_message: includeMessage,
+          },
+          requestedProjectId,
+        );
         if (activeIdRef.current !== sessionId) return;
         const newId = forked.session_id;
         void refreshSessions();
@@ -93,6 +101,17 @@ export function useChatBranchActions({
         }
         await send(textToSend, false, { sessionId: newId, attachments });
       } catch (error) {
+        if (activeIdRef.current !== sessionId) return;
+        // A 403 for a superseded project scope (user switched project mid-request): drop silently.
+        if (
+          isStaleScopeError(
+            error,
+            { projectId: requestedProjectId, sessionId },
+            { projectId: activeSessionProjectRef.current, sessionId },
+          )
+        ) {
+          return;
+        }
         toast.error("创建分支失败", { description: errorMessage(error) });
       } finally {
         branchBusyRef.current = false;

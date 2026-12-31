@@ -30,6 +30,8 @@ pub(crate) mod util;
 #[cfg(test)]
 mod tab_isolation_tests;
 
+pub use crate::assets::company_tool::{COMPANY_QUERY_TOOL_NAME, CompanyQueryTool};
+pub use crate::assets::tool::{ASSET_QUERY_TOOL_NAME, AssetQueryTool, DOMAIN_COLLECT_TOOL_NAME, DomainCollectTool};
 pub use bash::BashTool;
 pub use blackboard::{BLACKBOARD_TOOL_NAME, BlackboardTool};
 pub use browser::BrowserTool;

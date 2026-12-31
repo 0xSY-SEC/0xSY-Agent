@@ -15,7 +15,7 @@
 //! * Invalid session ids return HTTP 400.
 
 use super::WebState;
-use super::api::json_error;
+use super::api::{json_error, validate_session_project_scope};
 use crate::blackboard;
 use axum::Json;
 use axum::Router;
@@ -36,6 +36,8 @@ pub fn router() -> Router<Arc<WebState>> {
 struct BlackboardQuery {
     /// Optional single-entry filter.
     key: Option<String>,
+    /// Optional project ownership scope (403 when the session belongs to another project).
+    project_id: Option<String>,
 }
 
 async fn get_blackboard(
@@ -45,6 +47,11 @@ async fn get_blackboard(
 ) -> Response {
     if blackboard::blackboard_path(&state.session_dir, &id).is_none() {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid session id `{id}`"));
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query.project_id.as_deref())
+    {
+        return response;
     }
     // Share the process-wide lock with the tool so version/entries are read consistently.
     // The global lock and disk read are blocking, so keep them off the async worker pool.
@@ -119,6 +126,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             ..Config::default()
         };
         Arc::new(WebState::new(

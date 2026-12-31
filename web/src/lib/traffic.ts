@@ -1,6 +1,7 @@
 // Types, fetch helpers, and native EventSource stream helper for the Burp-style traffic view.
 
 import { ApiError } from "./api";
+import { openReconnectingEventSource } from "./event-source";
 import { sniffImageMime } from "./traffic-packet";
 import { isRecord } from "./utils";
 
@@ -83,6 +84,8 @@ export interface TrafficDetail extends TrafficSummary {
   error: string | null;
   /** WebSocket frames (empty array for non-WS entries). */
   frames: TrafficWsFrame[];
+  /** True when the entry exceeded the retained frame cap and the oldest frames were dropped. */
+  frames_truncated: boolean;
   /** Original entry id when this entry was produced by Repeater replay. */
   replayed_from: number | null;
   source: TrafficSource;
@@ -301,6 +304,8 @@ export function normalizeTrafficDetail(raw: unknown): TrafficDetail | null {
     response: normalizeMessageBody(raw.response),
     error: nullableString(raw.error),
     frames: normalizeWsFrames(raw.frames),
+    // Older entries have no flag: treat a missing field as not truncated.
+    frames_truncated: raw.frames_truncated === true,
     replayed_from: nullableNumber(raw.replayed_from),
   };
 }
@@ -454,6 +459,9 @@ export interface TrafficReplayRequest {
   timeout_ms?: number;
   insecure_tls?: boolean;
   via?: TrafficReplayVia;
+  /** Caller ownership scope (passed when the replayed entry carries one) for backend Scope checks. */
+  project_id?: string;
+  session_id?: string;
 }
 
 export interface TrafficReplayResponse {
@@ -659,28 +667,18 @@ export interface TrafficStreamHandlers {
  * the EventSource.
  */
 export function openTrafficStream(handlers: TrafficStreamHandlers, params: TrafficStreamParams = {}): () => void {
-  if (typeof EventSource === "undefined") {
-    handlers.onError?.();
-    return () => {};
-  }
-  const source = new EventSource(trafficStreamUrl(params));
-  const handleMessage = (event: MessageEvent<string>) => {
-    if (typeof event.data !== "string") return;
-    const parsed = parseTrafficStreamEvent(event.data);
-    if (parsed) handlers.onEvent(parsed);
-  };
-  source.onopen = () => handlers.onOpen?.();
-  source.onerror = () => handlers.onError?.();
-  source.onmessage = handleMessage;
-  // Tolerate servers that emit named `event: traffic` frames in addition to unnamed ones.
-  source.addEventListener("traffic", handleMessage as EventListener);
-  return () => {
-    source.onopen = null;
-    source.onerror = null;
-    source.onmessage = null;
-    source.removeEventListener("traffic", handleMessage as EventListener);
-    source.close();
-  };
+  return openReconnectingEventSource(
+    trafficStreamUrl(params),
+    {
+      onMessage: (data) => {
+        const parsed = parseTrafficStreamEvent(data);
+        if (parsed) handlers.onEvent(parsed);
+      },
+      onOpen: handlers.onOpen,
+      onError: handlers.onError,
+    },
+    ["traffic"],
+  );
 }
 
 // ---------------------------------------------------------------------------

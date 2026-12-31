@@ -32,7 +32,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,7 +47,15 @@ pub fn router() -> Router<Arc<WebState>> {
             "/api/projects/{id}",
             get(get_project).patch(update_project).delete(delete_project),
         )
-        .route("/api/projects/{id}/sessions", axum::routing::post(create_project_session))
+        .route("/api/projects/{id}/sessions", post(create_project_session))
+        .route("/api/projects/{id}/env", get(project_env_get))
+        .route("/api/projects/{id}/env/start", post(project_env_start))
+        .route("/api/projects/{id}/env/stop", post(project_env_stop))
+        .route("/api/projects/{id}/env/restart", post(project_env_restart))
+        .route("/api/projects/{id}/env/logs", get(project_env_logs))
+        .route("/api/project-env/status", get(project_env_status))
+        .route("/api/project-env/build", post(project_env_build_start))
+        .route("/api/project-env/build/{task_id}", get(project_env_build_get))
 }
 
 fn validate_project_id(id: &str) -> Result<(), Response> {
@@ -84,6 +92,8 @@ struct CreateProjectRequest {
     cwd: Option<String>,
     #[serde(default)]
     scope: Option<ScopePolicy>,
+    #[serde(default)]
+    env_enabled: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -172,6 +182,7 @@ fn project_summary_with_session_count(
         "session_count": session_count,
         "vuln_count": vuln_count,
         "traffic_count": traffic_count,
+        "env": state.project_env.status(&project.id),
     })
 }
 
@@ -293,6 +304,7 @@ async fn create_project(
         .filter(|cwd| !cwd.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
+    let env_enabled = body.env_enabled;
     let input = ProjectInput {
         name: body.name,
         description: body.description,
@@ -304,6 +316,34 @@ async fn create_project(
     let created = tokio::task::spawn_blocking(move || projects.create(&input)).await;
     match created {
         Ok(Ok(project)) => {
+            let store = state.browser_pool.assets_store();
+            crate::assets::project_scope::sync_project_scope_assets(
+                &store,
+                &project.id,
+                project.scope.as_ref(),
+            );
+            crate::assets::project_scope::sync_project_scope_dictionary(
+                &project.id,
+                project.scope.as_ref(),
+                &state.cwd,
+            );
+            let project_cwd = if project.cwd.trim().is_empty() {
+                state.cwd.clone()
+            } else {
+                std::path::PathBuf::from(&project.cwd)
+            };
+            if let Err(err) = state
+                .project_env
+                .register_new_project(
+                    &project.id,
+                    &project_cwd,
+                    project.scope.as_ref(),
+                    env_enabled,
+                )
+                .await
+            {
+                tracing::warn!(project_id = %project.id, %err, "failed to register project environment");
+            }
             Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
         }
         Ok(Err(err)) => project_error_response(err),
@@ -370,6 +410,17 @@ async fn update_project(
     let updated = tokio::task::spawn_blocking(move || projects.update(&id, &patch)).await;
     match updated {
         Ok(Ok(project)) => {
+            let store = state.browser_pool.assets_store();
+            crate::assets::project_scope::sync_project_scope_assets(
+                &store,
+                &project.id,
+                project.scope.as_ref(),
+            );
+            crate::assets::project_scope::sync_project_scope_dictionary(
+                &project.id,
+                project.scope.as_ref(),
+                &state.cwd,
+            );
             Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
         }
         Ok(Err(err)) => project_error_response(err),
@@ -496,6 +547,9 @@ async fn delete_project(
     }
     // Stop any remaining browser instances attributed to the deleted project.
     let _ = state.browser_pool.stop_project(&id).await;
+    if let Err(err) = state.project_env.remove_project(&id).await {
+        tracing::warn!(project_id = %id, %err, "failed to remove project environment");
+    }
     // Associated vulnerabilities / traffic / site-map records: by default detach them from the
     // project (move to "unattributed") so historical evidence is never silently destroyed.
     // `purge=true` physically deletes them instead (matches the removed project id only).
@@ -503,20 +557,24 @@ async fn delete_project(
         let vulns = state.browser_pool.vuln_store().remove_by_project(&id);
         let traffic = state.traffic.remove_by_project(&id);
         let sites = state.browser_pool.sitemap_store().remove_by_project(&id);
+        let assets = state.browser_pool.assets_store().remove_by_project(&id);
         json!({
             "vulns": vulns,
             "traffic": traffic,
             "sites": sites,
+            "assets": assets,
             "purged": true,
         })
     } else {
         let vulns = state.browser_pool.vuln_store().clear_project(&id);
         let traffic = state.traffic.clear_project(&id);
         let sites = state.browser_pool.sitemap_store().clear_project(&id);
+        let assets = state.browser_pool.assets_store().clear_project(&id);
         json!({
             "vulns": vulns,
             "traffic": traffic,
             "sites": sites,
+            "assets": assets,
             "purged": false,
         })
     };
@@ -666,6 +724,137 @@ async fn create_project_session(
     }
 }
 
+fn project_env_cwd(state: &WebState, project: &Project) -> std::path::PathBuf {
+    if project.cwd.trim().is_empty() {
+        state.cwd.clone()
+    } else {
+        std::path::PathBuf::from(&project.cwd)
+    }
+}
+
+fn project_env_error_response(err: crate::project_env::ProjectEnvError) -> Response {
+    use crate::project_env::ProjectEnvError;
+    let status = match &err {
+        ProjectEnvError::InvalidProjectId(_) => StatusCode::BAD_REQUEST,
+        ProjectEnvError::NotFound(_)
+        | ProjectEnvError::MissingDockerfile(_)
+        | ProjectEnvError::BuildNotFound(_) => StatusCode::NOT_FOUND,
+        ProjectEnvError::NotEnabled(_)
+        | ProjectEnvError::Conflict(_)
+        | ProjectEnvError::Unavailable(_)
+        | ProjectEnvError::BuildInProgress(_) => StatusCode::CONFLICT,
+        ProjectEnvError::Failed(_) | ProjectEnvError::Internal(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    json_error(status, err.to_string())
+}
+
+fn require_env_project(state: &WebState, id: &str) -> Result<Project, Response> {
+    validate_project_id(id)?;
+    state
+        .projects
+        .get(id)
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, format!("project not found: {id}")))
+}
+
+async fn project_env_get(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match require_env_project(&state, &id) {
+        Ok(project) => Json(state.project_env.status(&project.id)).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn project_env_start(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let project = match require_env_project(&state, &id) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let cwd = project_env_cwd(&state, &project);
+    match state
+        .project_env
+        .start_project(&project.id, &cwd, project.scope.as_ref())
+        .await
+    {
+        Ok(env) => Json(json!({ "ok": true, "env": env })).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
+async fn project_env_stop(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let project = match require_env_project(&state, &id) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    match state.project_env.stop_project(&project.id).await {
+        Ok(env) => Json(json!({ "ok": true, "env": env })).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
+async fn project_env_restart(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let project = match require_env_project(&state, &id) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let cwd = project_env_cwd(&state, &project);
+    match state
+        .project_env
+        .restart_project(&project.id, &cwd, project.scope.as_ref())
+        .await
+    {
+        Ok(env) => Json(json!({ "ok": true, "env": env })).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
+async fn project_env_logs(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let project = match require_env_project(&state, &id) {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    match state.project_env.container_logs(&project.id).await {
+        Ok(logs) => Json(logs).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
+async fn project_env_status(State(state): State<Arc<WebState>>) -> Response {
+    Json(state.project_env.global_status().await).into_response()
+}
+
+async fn project_env_build_start(State(state): State<Arc<WebState>>) -> Response {
+    match state.project_env.start_build().await {
+        Ok(task) => (StatusCode::ACCEPTED, Json(task)).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
+async fn project_env_build_get(
+    State(state): State<Arc<WebState>>,
+    Path(task_id): Path<String>,
+) -> Response {
+    match state.project_env.build_task(&task_id) {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => project_env_error_response(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +880,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             ..Config::default()
         }
     }
@@ -1256,8 +1446,7 @@ mod tests {
             .collect();
         assert_eq!(ids_b, vec![b1.as_str()]);
         let (st, unknown) = send(&app, get("/api/sessions?project_id=nope")).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(unknown["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{unknown}");
 
         // Detail fields.
         let (st, detail) = send(&app, get(&format!("/api/sessions/{b1}"))).await;
@@ -1338,19 +1527,32 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert!(session_meta::load(&state.session_dir, "no-project-msg").is_none());
-
-        // Existing meta (created under B) keeps its project_id/cwd even if the body passes A.
+        // Existing meta (created under B) rejects a body project_id naming another project.
         let created = create_project_session(&app, &project_b_id).await;
         let b_id = created["id"].as_str().unwrap().to_string();
         let before_meta = session_meta::load(&state.session_dir, &b_id).unwrap();
-        let seq = state.slot(&b_id).events.last_seq();
         let (st, body) = send(
             &app,
             post_json(
                 &format!("/api/sessions/{b_id}/messages"),
                 json!({"content": "existing meta", "project_id": project_a_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        let unchanged_meta = session_meta::load(&state.session_dir, &b_id).unwrap();
+        assert_eq!(unchanged_meta.project_id.as_deref(), Some(project_b_id.as_str()));
+        assert_eq!(unchanged_meta.cwd, dir_b.display().to_string());
+
+        // Matching body project_id is accepted and keeps project_id/cwd unchanged.
+        let seq = state.slot(&b_id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_json(
+                &format!("/api/sessions/{b_id}/messages"),
+                json!({"content": "existing meta", "project_id": project_b_id}),
             ),
         )
         .await;
@@ -1972,6 +2174,8 @@ mod tests {
 
     #[tokio::test]
     async fn project_api_scope_create_patch_clear_and_validate() {
+        let _home =
+            crate::config::test_support::IsolatedOxsyHome::new("project-api-scope").await;
         let dir = TempDir::new("project-api-scope");
         let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
         let app = crate::web::router(Arc::clone(&state));
@@ -2080,4 +2284,267 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_type}");
     }
+
+    #[tokio::test]
+    async fn sessions_list_unassigned_filter_takes_precedence_and_validates() {
+        let dir = TempDir::new("sessions-unassigned");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        let project_a = create_project(&app, "A", None).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let created = create_project_session(&app, &project_a_id).await;
+        let a1 = created["id"].as_str().unwrap().to_string();
+
+        let save_meta = |id: &str, project_id: Option<&str>| {
+            let mut meta = session_meta::SessionMeta::fresh(id, id, dir.path().to_string_lossy());
+            meta.project_id = project_id.map(str::to_string);
+            session_meta::save(&state.session_dir, &meta).unwrap();
+        };
+        // Dangling project id -> effective project_id is null (unassigned).
+        save_meta("sess-dangling", Some("gone-project"));
+        // Legacy session without a project id -> default project (assigned).
+        save_meta("sess-legacy", None);
+        assert!(state.projects.default_project_id().is_some());
+
+        let ids_for = |body: &Value| -> Vec<String> {
+            body["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // unassigned=true returns only sessions whose effective project_id is null.
+        for query in ["unassigned=true", "unassigned=1"] {
+            let (st, body) = send(&app, get(&format!("/api/sessions?{query}"))).await;
+            assert_eq!(st, StatusCode::OK, "{query}: {body}");
+            assert_eq!(ids_for(&body), vec!["sess-dangling".to_string()], "{query}: {body}");
+            assert!(body["sessions"][0]["project_id"].is_null(), "{body}");
+        }
+
+        // unassigned=true takes precedence over project_id.
+        let (st, body) = send(
+            &app,
+            get(&format!("/api/sessions?unassigned=true&project_id={project_a_id}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(ids_for(&body), vec!["sess-dangling".to_string()], "{body}");
+
+        // unassigned=false keeps the normal project_id filter (and the full list without it).
+        let (st, body) = send(
+            &app,
+            get(&format!("/api/sessions?unassigned=false&project_id={project_a_id}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(ids_for(&body), vec![a1.clone()], "{body}");
+        let (st, body) = send(&app, get("/api/sessions?unassigned=false")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let all = ids_for(&body);
+        assert_eq!(all.len(), 3, "{body}");
+        assert!(all.contains(&a1) && all.contains(&"sess-dangling".to_string()) && all.contains(&"sess-legacy".to_string()));
+
+        // Invalid unassigned values are rejected with 400.
+        let (st, body) = send(&app, get("/api/sessions?unassigned=maybe")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().is_some_and(|err| err.contains("unassigned")), "{body}");
+    }
+
+    #[tokio::test]
+    async fn project_scope_single_ips_are_saved_and_synced_to_assets() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("project-scope-ips").await;
+        let dir = TempDir::new("project-api-scope-ips");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+        let scope_json = json!({
+            "domains": ["dev-shop.example.com"],
+            "ips": ["10.0.0.8"],
+            "cidrs": ["192.168.10.0/24"]
+        });
+        let (st, created) = send(
+            &app,
+            post_json("/api/projects", json!({"name": "Single IP Scope", "scope": scope_json})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{created}");
+        let project_id = created["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["project"]["scope"]["ips"], json!(["10.0.0.8"]));
+        assert_eq!(
+            state.projects.get(&project_id).unwrap().scope.unwrap().ips,
+            vec!["10.0.0.8".to_string()]
+        );
+        // Invalid single IP is rejected while CIDR entries stay in cidrs.
+        let (st, bad) = send(
+            &app,
+            post_json(
+                "/api/projects",
+                json!({"name": "BadIP", "scope": {"ips": ["not-an-ip"]}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(bad["error"].as_str().unwrap_or("").contains("ips"), "{bad}");
+
+        // Scope entries were written into the project's asset list with source project_scope.
+        let store = state.browser_pool.assets_store();
+        let (nodes, total) = store.list(&crate::assets::AssetFilter {
+            project_id: Some(project_id.clone()),
+            limit: 100,
+            ..Default::default()
+        });
+        assert_eq!(total, 3, "{nodes:?}");
+        for node in &nodes {
+            assert!(node.sources.iter().any(|s| s.source == crate::assets::AssetSource::ProjectScope));
+            assert_eq!(node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(false));
+        }
+        assert!(nodes.iter().any(|n| n.value == "dev-shop.example.com"
+            && n.kind == crate::assets::AssetKind::Domain));
+        assert!(nodes.iter().any(|n| n.value == "10.0.0.8"
+            && n.kind == crate::assets::AssetKind::Ip));
+        assert!(nodes.iter().any(|n| n.value == "192.168.10.0/24"));
+
+        // Remove single IP and domain via PATCH: assets remain but are marked out_of_scope.
+        let (st, patched) = send(
+            &app,
+            patch_json(
+                &format!("/api/projects/{project_id}"),
+                json!({"scope": {"domains": [], "ips": [], "cidrs": ["192.168.10.0/24"]}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        let (nodes, total) = store.list(&crate::assets::AssetFilter {
+            project_id: Some(project_id.clone()),
+            limit: 100,
+            ..Default::default()
+        });
+        assert_eq!(total, 3);
+        let ip_node = nodes.iter().find(|n| n.value == "10.0.0.8").unwrap();
+        assert_eq!(ip_node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(true));
+        let cidr_node = nodes.iter().find(|n| n.value == "192.168.10.0/24").unwrap();
+        assert_eq!(cidr_node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[tokio::test]
+    async fn project_env_api_validates_ownership_and_create_flag() {
+        let dir = TempDir::new("project-api-env");
+        let mut cfg = test_config(&dir);
+        cfg.project_env_enabled = true;
+        cfg.project_env_image = "oxsy-test-missing-image-for-api".into();
+        let manager = Arc::new(crate::project_env::ProjectEnvManager::new(
+            crate::project_env::ProjectEnvConfig {
+                enabled: true,
+                image: cfg.project_env_image.clone(),
+                idle_minutes: 30,
+                state_path: dir.path().join("project_env.json"),
+                container_prefix: crate::project_env::DEFAULT_CONTAINER_PREFIX.to_string(),
+                docker_program: "docker".to_string(),
+                docker_config_dir: Some(dir.path().join("docker-config")),
+                iptables_program: "iptables".to_string(),
+                dockerfile_path: dir.path().join("Dockerfile"),
+                build_context_dir: dir.path().to_path_buf(),
+                platform_ports: Vec::new(),
+                exec_shell: vec!["sh".to_string(), "-c".to_string()],
+                exec_ready_timeout: Duration::from_secs(5),
+            },
+        ));
+        let state = Arc::new(
+            WebState::new(
+                cfg,
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_project_env_manager(manager),
+        );
+        let app = crate::web::router(Arc::clone(&state));
+
+        // Explicit env_enabled=false -> not_enabled.
+        let (st, a) = send(
+            &app,
+            post_json(
+                "/api/projects",
+                json!({"name": "EnvOff", "cwd": dir.path().to_string_lossy(), "env_enabled": false}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{a}");
+        let a_id = a["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(a["project"]["env"]["project_id"], a_id);
+        assert_eq!(a["project"]["env"]["enabled"], false);
+        assert_eq!(a["project"]["env"]["status"], "not_enabled");
+
+        // Omitted env_enabled with a missing base image -> unavailable with reason.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/projects",
+                json!({"name": "EnvAuto", "cwd": dir.path().to_string_lossy()}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let b_id = b["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(b["project"]["env"]["enabled"], false);
+        assert_eq!(b["project"]["env"]["status"], "unavailable");
+        assert!(
+            b["project"]["env"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("oxsy-test-missing-image-for-api")),
+            "{b}"
+        );
+
+        // GET env returns the project-scoped status object (ownership by project id).
+        let (st, env_a) = send(&app, get(&format!("/api/projects/{a_id}/env"))).await;
+        assert_eq!(st, StatusCode::OK, "{env_a}");
+        assert_eq!(env_a["project_id"], a_id);
+        assert_eq!(env_a["status"], "not_enabled");
+        assert_eq!(env_a["container_name"], format!("oxsy-project-{a_id}"));
+        assert!(env_a.get("last_executed_at_ms").is_some());
+        let (st, env_b) = send(&app, get(&format!("/api/projects/{b_id}/env"))).await;
+        assert_eq!(st, StatusCode::OK, "{env_b}");
+        assert_eq!(env_b["project_id"], b_id);
+        assert_eq!(env_b["status"], "unavailable");
+
+        // Unknown project -> 404, invalid id -> 400.
+        let (st, _) = send(&app, get("/api/projects/no-such-project/env")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send(&app, get("/api/projects/bad%20id/env")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Mutating endpoints require an enabled environment.
+        for route in ["start", "stop", "restart"] {
+            let (st, body) = send(
+                &app,
+                post_empty(&format!("/api/projects/{a_id}/env/{route}")),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{route}: {body}");
+            assert!(body["error"].is_string());
+        }
+        let (st, _) = send(&app, get(&format!("/api/projects/{a_id}/env/logs"))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let (st, global) = send(&app, get("/api/project-env/status")).await;
+        assert_eq!(st, StatusCode::OK, "{global}");
+        assert!(global["docker_available"].is_boolean());
+        assert_eq!(global["image"], "oxsy-test-missing-image-for-api");
+        assert_eq!(global["image_built"], false);
+        assert!(global["enabled_projects"].is_u64());
+        assert!(global.get("reason").is_some());
+
+        let (st, _) = send(&app, get("/api/project-env/build/build-missing")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Deleting the project clears its environment record.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{a_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, _) = send(&app, get(&format!("/api/projects/{a_id}/env"))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
 }

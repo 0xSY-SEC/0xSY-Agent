@@ -220,6 +220,7 @@ def build_chrome_args(
     user_data_dir: str,
     headless: bool = True,
     window_size: tuple[int, int] = (1280, 800),
+    proxy_url: str | None = None,
 ) -> list[str]:
     width, height = int(window_size[0]), int(window_size[1])
     args = [
@@ -229,6 +230,15 @@ def build_chrome_args(
     ]
     if headless:
         args.append("--headless=new")
+    if proxy_url:
+        # Force every TCP connection (including loopback and WebSocket handshakes) through the
+        # sidecar's policy-enforcing local proxy. `<-loopback>` removes Chromium's implicit
+        # loopback proxy bypass. Also keep WebRTC off direct UDP paths where supported.
+        args += [
+            f"--proxy-server={proxy_url}",
+            "--proxy-bypass-list=<-loopback>",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ]
     args += [
         "--no-sandbox",
         "--disable-dev-shm-usage",
@@ -267,12 +277,20 @@ def launch_chromium(
     window_size: tuple[int, int] = (1280, 800),
     timeout: float = 30.0,
     attempts: int = 3,
+    proxy_url: str | None = None,
 ) -> ChromeInstance:
     """Launch Chromium headless on a free local debugging port and wait for CDP."""
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         port = free_port()
-        args = build_chrome_args(executable, port, user_data_dir, headless=headless, window_size=window_size)
+        args = build_chrome_args(
+            executable,
+            port,
+            user_data_dir,
+            headless=headless,
+            window_size=window_size,
+            proxy_url=proxy_url,
+        )
         logger.info("launching Chromium (attempt %d, port %d): %s", attempt, port, " ".join(args))
         popen_kwargs: dict = dict(
             stdin=subprocess.DEVNULL,
@@ -682,15 +700,71 @@ def find_processes_for_user_data_dir(user_data_dir: str) -> list[int]:
     return pids
 
 
-def prepare_user_data_dir(user_data_dir: str) -> None:
+PROFILE_MARKER_NAME = ".oxsy-sidecar-profile"
+
+
+def mark_user_data_dir(user_data_dir: str) -> None:
+    """Mark a user-data-dir as sidecar-managed so later cleanup may touch it.
+
+    ``prepare_user_data_dir`` only kills matching Chrome processes and removes ``Singleton*``
+    locks from directories carrying this marker, so pointing ``user_data_dir`` at a user's real
+    Chrome profile never kills their browser or deletes its lock files.
+    """
+    try:
+        base = Path(user_data_dir).expanduser().resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        (base / PROFILE_MARKER_NAME).write_text("oxsy-sidecar\n", encoding="utf-8")
+    except Exception as exc:
+        logger.debug("could not write profile marker in %s: %s", user_data_dir, exc)
+
+
+def is_within_profile_root(user_data_dir: str, profiles_root: str | None) -> bool:
+    """Whether ``user_data_dir`` is strictly inside the sidecar-managed ``profiles_root``.
+
+    Directories outside that root (for example a user's own Chrome profile) and the root
+    itself are never considered sidecar-managed. Both paths are resolved first, so a symlink
+    under the root that points elsewhere cannot be marked or cleaned either.
+    """
+    if not profiles_root:
+        return False
+    try:
+        root = Path(str(profiles_root)).expanduser().resolve()
+        target = Path(str(user_data_dir)).expanduser().resolve()
+    except Exception:
+        return False
+    if target == root:
+        return False
+    return root in target.parents
+
+
+def prepare_user_data_dir(user_data_dir: str, profiles_root: str | None = None) -> None:
     """Prepare a reused ``user_data_dir`` before launching Chrome.
 
-    1. If leftover (orphan) Chrome processes reference this user_data_dir, kill them first
+    Only sidecar-managed profiles are touched: directories carrying the
+    :data:`PROFILE_MARKER_NAME` marker, plus legacy (older-version) existing directories that
+    live strictly inside the sidecar's own ``profiles_root`` — those receive the marker on
+    first use so they become eligible for cleanup. An arbitrary directory outside the root
+    (e.g. the user's real Chrome profile) is left completely untouched — no marker is written,
+    no process is killed and no ``Singleton*`` lock file is removed.
+
+    1. Mark legacy profiles under the sidecar-owned root (if unmarked).
+    2. If leftover (orphan) Chrome processes reference this user_data_dir, kill them first
        (they would otherwise hijack our launch and talk on their own debugging port).
-    2. Only after confirming no live process references the directory, remove stale
+    3. Only after confirming no live process references the directory, remove stale
        ``Singleton*`` lock files so Chrome starts cleanly.
     """
     target = str(Path(user_data_dir).expanduser().resolve())
+    base = Path(target)
+    if not (base / PROFILE_MARKER_NAME).is_file():
+        if base.is_dir() and is_within_profile_root(target, profiles_root):
+            logger.info("marking legacy sidecar-managed profile %s", target)
+            mark_user_data_dir(target)
+        else:
+            logger.info(
+                "user_data_dir %s is not a sidecar-managed profile; skipping orphan-process/lock cleanup",
+                target,
+            )
+            return
     pids = find_processes_for_user_data_dir(target)
     if pids:
         logger.info("killing %d leftover Chrome process(es) using %s: %s", len(pids), target, pids)
@@ -714,7 +788,6 @@ def prepare_user_data_dir(user_data_dir: str) -> None:
         if remaining:
             logger.warning("leftover Chrome processes still alive for %s: %s", target, remaining)
             return
-    base = Path(target)
     if not base.is_dir():
         return
     removed = 0

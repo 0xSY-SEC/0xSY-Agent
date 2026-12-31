@@ -12,7 +12,8 @@
 
 use super::api::{
     extract_title, json_error, load_transcript_values, load_transcript_values_lenient,
-    session_operation_lock, session_slot_deleted, visible_messages_for_text,
+    query_project_id, session_operation_lock, session_slot_deleted, validate_scope_filter,
+    validate_session_project_scope, visible_messages_for_text,
 };
 use super::runner::{
     build_context, configure_ctx, run_spec, spawn_supervisor, sync_ctx_with_runtime_config,
@@ -73,9 +74,15 @@ struct RenameRequest {
 async fn rename_session(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     payload: Result<Json<RenameRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     // Serialize rename with session deletion so a rename can never recreate meta after the
@@ -225,14 +232,26 @@ async fn search_sessions(
             }
         },
     };
+    let raw_project_id = query
+        .get("project_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let raw_session_id = query
+        .get("session_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let project_filter = match validate_scope_filter(
+        &state,
+        raw_project_id.as_deref(),
+        raw_session_id.as_deref(),
+    ) {
+        Ok((project, _)) => project,
+        Err(response) => return response,
+    };
     let q = query.get("q").map(|s| s.trim()).unwrap_or("");
     if q.is_empty() {
         return Json(json!({ "results": [] })).into_response();
     }
-    let project_filter = query
-        .get("project_id")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
 
     let needle_lower = q.to_lowercase();
     let needle_chars = q.chars().count();
@@ -422,9 +441,15 @@ struct ForkRequest {
 async fn fork_session(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     payload: Result<Json<ForkRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     let Json(body) = match payload {
@@ -558,8 +583,14 @@ async fn fork_session(
 async fn continue_session(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
         return response;
     }
     // Serialize with session deletion (and first-message claims) so continue cannot start a
@@ -733,6 +764,7 @@ mod tests {
             session_dir: Some(dir.path().join("sessions")),
             wait_background_on_end: false,
             traffic_persist: false,
+            sitemap_persist: false,
             ..Config::default()
         }
     }

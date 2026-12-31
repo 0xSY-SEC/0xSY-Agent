@@ -1082,6 +1082,15 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       const cancelled = Boolean(event.cancelled) || CANCELLED_MESSAGE_RE.test(raw);
       const now = Date.now();
       const items = finalizeStreaming(state.items);
+      // Informational backend notices (e.g. auto-continue limit paused) are published as `error`
+      // events with `notice: true`; show them as a neutral timeline notice, not a red error bubble.
+      if ((event as { notice?: unknown }).notice === true) {
+        return {
+          ...state,
+          items: [...items, { kind: "notice", id: nextId("notice"), text: raw, severity: "info", createdAt: now }],
+          phase: "idle",
+        };
+      }
       if (cancelled) {
         if (state.cancelledNoted) return { ...state, items, phase: "idle" };
         return {

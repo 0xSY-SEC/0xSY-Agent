@@ -10,6 +10,7 @@ import {
   postMessage,
   uploadAttachment,
 } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   buildPendingAttachment,
   fileToDataUrl,
@@ -200,6 +201,13 @@ export function useChatSend({
       const mode = intent === "queue" ? "queue" : intent === "interrupt" ? "interrupt" : undefined;
       const clientId = newClientId();
       const seq = sendSeqRef.current;
+      /** Owning project of a session handled by this send (session's own project first). */
+      const projectForSession = (sessionId: string | null | undefined): string | null => {
+        if (!sessionId) return activeProjectIdRef.current;
+        if (sessionId === activeIdRef.current) return activeSessionProjectRef.current;
+        const listed = sessionsRef.current.find((session) => session.id === sessionId)?.project_id?.trim();
+        return listed || activeSessionProjectRef.current || null;
+      };
       // Only forward model/reasoning overrides when the user explicitly picked them; otherwise
       // omit both so the backend applies the current global settings (which may have changed).
       const explicitModel = modelExplicit ? selectedModel.trim() || undefined : undefined;
@@ -237,6 +245,8 @@ export function useChatSend({
 
       /** Session created on demand for this send; rolled back if the first message fails. */
       let createdSessionId: string | null = null;
+      /** Owning project of the on-demand-created session (used for scoped cleanup DELETE). */
+      let createdSessionProjectId: string | null = null;
 
       const restoreSentInput = () => {
         if (!text || inputRef.current.trim()) return false;
@@ -308,11 +318,13 @@ export function useChatSend({
       const discardCreatedSession = async (restore?: () => void): Promise<boolean> => {
         const created = createdSessionId;
         if (!created) return false;
+        const createdProjectId = createdSessionProjectId ?? projectForSession(created);
         createdSessionId = null;
+        createdSessionProjectId = null;
         resetToDraft();
         restore?.();
         try {
-          await deleteSession(created);
+          await deleteSession(created, createdProjectId);
         } catch {
           // Best-effort cleanup — never block the composer on a failed rollback DELETE.
         }
@@ -322,8 +334,10 @@ export function useChatSend({
 
       const abandonCreatedSessionQuietly = () => {
         const created = createdSessionId;
+        const createdProjectId = createdSessionProjectId ?? projectForSession(created);
         createdSessionId = null;
-        if (created) void deleteSession(created).catch(() => {});
+        createdSessionProjectId = null;
+        if (created) void deleteSession(created, createdProjectId).catch(() => {});
       };
 
       const ensureTargetSessionId = async (): Promise<string | null> => {
@@ -337,10 +351,11 @@ export function useChatSend({
         if (sendSeqRef.current !== seq || activeProjectIdRef.current !== projectId) {
           // Session switched, project changed or composer reset while creating — discard the
           // orphan so it cannot be adopted into another project's draft.
-          if (created.id) void deleteSession(created.id).catch(() => {});
+          if (created.id) void deleteSession(created.id, created.project_id || projectId).catch(() => {});
           return null;
         }
         if (!created.id) throw new ApiError(0, "后端未返回会话 ID");
+        const createdProjectId = created.project_id || projectId;
         const adoptedId = adoptCreatedSession({
           id: created.id,
           title: created.title || "新对话",
@@ -351,6 +366,7 @@ export function useChatSend({
           engagement_mode: created.engagement_mode,
         });
         createdSessionId = adoptedId;
+        createdSessionProjectId = createdProjectId;
         return adoptedId;
       };
 
@@ -363,6 +379,7 @@ export function useChatSend({
 
         let sessionId = options?.sessionId ?? activeIdRef.current;
         const draftCreation = !sessionId;
+        let messageProjectId: string | null = null;
         try {
           if (!sessionId) sessionId = await ensureTargetSessionId();
           if (!sessionId || sendSeqRef.current !== seq) {
@@ -372,7 +389,9 @@ export function useChatSend({
             }
             return false;
           }
+          messageProjectId = projectForSession(sessionId);
           const result = await postMessage(sessionId, {
+            projectId: messageProjectId,
             content: text,
             model: explicitModel,
             reasoning_effort: explicitEffort,
@@ -384,11 +403,13 @@ export function useChatSend({
             // The POST already reached the server: the message landed in the original session.
             // Keep that session (do not delete it) and tell the user where the message went.
             createdSessionId = null;
+            createdSessionProjectId = null;
             notifyLandedInOtherSession(sessionId);
             return false;
           }
           // Message landed — the session now has content and must be kept.
           createdSessionId = null;
+          createdSessionProjectId = null;
           if (clearOutputSchemaOnSend) {
             pendingClearOutputSchemaRef.current = false;
             setPendingClearOutputSchema(false);
@@ -402,6 +423,17 @@ export function useChatSend({
         } catch (error) {
           if (sendSeqRef.current !== seq) {
             abandonCreatedSessionQuietly();
+            // 403 for a superseded project/session scope (project switched mid-send): drop silently.
+            if (
+              messageProjectId &&
+              isStaleScopeError(
+                error,
+                { projectId: messageProjectId, sessionId },
+                { projectId: activeSessionProjectRef.current ?? activeProjectIdRef.current, sessionId },
+              )
+            ) {
+              return false;
+            }
             notifyStaleSendFailure(error, { text: true });
             return false;
           }
@@ -436,6 +468,7 @@ export function useChatSend({
       // Attachments flow: upload raw bytes first (keeping text + cards on failure), then post.
       let optimisticAdded = false;
       let targetSessionId = options?.sessionId ?? activeIdRef.current;
+      let messageProjectId: string | null = null;
       try {
         const sessionId = await ensureTargetSessionId();
         if (!sessionId || sendSeqRef.current !== seq) {
@@ -458,7 +491,13 @@ export function useChatSend({
           items.map(async (item) => {
             if (item.uploaded) return { localId: item.localId, ok: true as const, info: item.uploaded };
             try {
-              const info = await uploadAttachment(sessionId, item.file, item.file.name, item.file.type || undefined);
+              const info = await uploadAttachment(
+                sessionId,
+                item.file,
+                item.file.name,
+                item.file.type || undefined,
+                projectForSession(sessionId),
+              );
               return { localId: item.localId, ok: true as const, info };
             } catch (err) {
               return { localId: item.localId, ok: false as const, error: errorMessage(err) };
@@ -536,7 +575,9 @@ export function useChatSend({
         });
         optimisticAdded = true;
 
+        messageProjectId = projectForSession(sessionId);
         const result = await postMessage(sessionId, {
+          projectId: messageProjectId,
           content: text,
           model: explicitModel,
           reasoning_effort: explicitEffort,
@@ -548,10 +589,12 @@ export function useChatSend({
         if (sendSeqRef.current !== seq) {
           // The POST already reached the server: the message + attachments landed in `sessionId`.
           createdSessionId = null;
+          createdSessionProjectId = null;
           notifyLandedInOtherSession(sessionId);
           return false;
         }
         createdSessionId = null;
+        createdSessionProjectId = null;
         if (clearOutputSchemaOnSend) {
           pendingClearOutputSchemaRef.current = false;
           setPendingClearOutputSchema(false);
@@ -564,6 +607,17 @@ export function useChatSend({
       } catch (error) {
         if (sendSeqRef.current !== seq) {
           abandonCreatedSessionQuietly();
+          // 403 for a superseded project/session scope (project switched mid-send): drop silently.
+          if (
+            messageProjectId &&
+            isStaleScopeError(
+              error,
+              { projectId: messageProjectId, sessionId: targetSessionId },
+              { projectId: activeSessionProjectRef.current ?? activeProjectIdRef.current, sessionId: targetSessionId },
+            )
+          ) {
+            return false;
+          }
           notifyStaleSendFailure(error, { text: true, attachments: true });
           return false;
         }

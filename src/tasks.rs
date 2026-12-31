@@ -32,6 +32,77 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn task_log_context(task: &TaskState) -> crate::logs::LogContext {
+    crate::logs::LogContext {
+        project_id: task.project_id.clone(),
+        session_id: task.session_id.clone(),
+        task_id: Some(task.id.clone()),
+    }
+}
+
+fn truncate_log_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn task_log_detail(task: &TaskState) -> serde_json::Value {
+    serde_json::json!({
+        "kind": task.kind.as_str(),
+        "status": task.status.as_str(),
+        "description": task.description,
+        "agent_type": task.agent_type,
+        "model": task.model,
+        "command": task.command,
+        "duration_ms": task.duration_ms,
+        "turns": task.turns,
+        "input_tokens": task.input_tokens,
+        "output_tokens": task.output_tokens,
+        "error": task.error.as_deref().map(|e| truncate_log_text(e, 500)),
+        "result_summary": task.result.as_deref().map(|r| truncate_log_text(r, 300)),
+    })
+}
+
+fn log_task_started(task: &TaskState) {
+    crate::logs::log(
+        crate::logs::LogCategory::System,
+        crate::logs::LogLevel::Info,
+        "task_start",
+        format!("后台任务开始：{}（{}）", task.kind.as_str(), task.description),
+        &task_log_context(task),
+        task_log_detail(task),
+    );
+}
+
+fn log_task_ended(task: &TaskState) {
+    let (level, verb) = match task.status {
+        TaskStatus::Completed => (crate::logs::LogLevel::Info, "完成"),
+        TaskStatus::Failed => (crate::logs::LogLevel::Error, "失败"),
+        TaskStatus::Killed => (crate::logs::LogLevel::Warn, "已停止"),
+        _ => return,
+    };
+    let detail = match task.error.as_deref() {
+        Some(error) => format!("：{}", truncate_log_text(error.replace('\n', " ").as_str(), 160)),
+        None => String::new(),
+    };
+    crate::logs::log(
+        crate::logs::LogCategory::System,
+        level,
+        "task_end",
+        format!(
+            "后台任务{verb}：{}（{}）{detail}",
+            task.kind.as_str(),
+            task.description
+        ),
+        &task_log_context(task),
+        task_log_detail(task),
+    );
+}
+
 /// Lifecycle status of a background task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -620,7 +691,7 @@ pub(crate) fn remove_bash_task_files_from(dir: &std::path::Path, owner: BashTask
         else {
             continue;
         };
-        if manifest.id.is_empty() || !matches(&manifest) {
+        if !is_valid_task_file_id(&manifest.id) || !matches(&manifest) {
             continue;
         }
         let mut gone = true;
@@ -806,6 +877,7 @@ impl TaskRegistry {
         if registered.kind == TaskKind::Bash {
             persist_bash_manifest(&registered);
         }
+        log_task_started(&registered);
         ClaimOutcome::Claimed(registered)
     }
 
@@ -898,7 +970,8 @@ impl TaskRegistry {
     pub fn set_status(&self, id: &str, status: TaskStatus) -> Option<TaskState> {
         let mut inner = self.lock();
         let state = inner.tasks.get_mut(id)?;
-        if !state.status.is_terminal() {
+        let previous = state.status;
+        if !previous.is_terminal() {
             state.status = status;
             if status.is_terminal() {
                 let now = now_ms();
@@ -913,6 +986,13 @@ impl TaskRegistry {
         drop(inner);
         if updated.kind == TaskKind::Bash {
             persist_bash_manifest(&updated);
+        }
+        if previous != updated.status {
+            if updated.status == TaskStatus::Running {
+                log_task_started(&updated);
+            } else if updated.status.is_terminal() {
+                log_task_ended(&updated);
+            }
         }
         Some(updated)
     }
@@ -948,6 +1028,7 @@ impl TaskRegistry {
         if updated.kind == TaskKind::Bash {
             persist_bash_manifest(&updated);
         }
+        log_task_ended(&updated);
         Some(updated)
     }
 
@@ -981,6 +1062,7 @@ impl TaskRegistry {
         if updated.kind == TaskKind::Bash {
             persist_bash_manifest(&updated);
         }
+        log_task_ended(&updated);
         Some(updated)
     }
 
@@ -1020,6 +1102,7 @@ impl TaskRegistry {
         if updated.kind == TaskKind::Bash {
             persist_bash_manifest(&updated);
         }
+        log_task_ended(&updated);
         Some(updated)
     }
 
@@ -1095,6 +1178,7 @@ impl TaskRegistry {
         if updated.kind == TaskKind::Bash {
             persist_bash_manifest(&updated);
         }
+        log_task_ended(&updated);
         FinalizeOutcome::Applied(updated)
     }
 
@@ -2171,6 +2255,31 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         assert_eq!(remove_bash_task_files_from(&dir, BashTaskOwner::Project("proj-2")), 1);
 
+        // A crafted manifest id with path separators must never delete files outside the tasks
+        // directory (the id is validated before it is joined into a deletion path).
+        let root = std::env::temp_dir().join(format!("oxsy-manifest-traversal-{}", uuid::Uuid::new_v4()));
+        let tasks_dir = root.join("tasks");
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        std::fs::write(root.join("settings.json"), b"precious").unwrap();
+        std::fs::write(root.join("settings.log"), b"precious").unwrap();
+        std::fs::write(
+            tasks_dir.join("evil.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "../settings",
+                "command": "echo hi",
+                "session_id": "sess-del",
+                "start_time": 10,
+                "status": "completed",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remove_bash_task_files_from(&tasks_dir, BashTaskOwner::Session("sess-del")), 0);
+        assert!(root.join("settings.json").exists(), "traversal id must not delete outside files");
+        assert!(root.join("settings.log").exists());
+        assert!(tasks_dir.join("evil.json").exists(), "invalid manifest is skipped, not treated as removed");
+        let _ = std::fs::remove_dir_all(&root);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2363,5 +2472,34 @@ mod tests {
             }
             ClaimOutcome::Busy(_) => panic!("terminal task must be claimable"),
         }
+    }
+
+    #[tokio::test]
+    async fn background_task_start_and_end_are_logged() {
+        let guard = crate::logs::test_support::GlobalLogGuard::new("tasks-lifecycle-log").await;
+        let registry = TaskRegistry::new();
+        let mut task = agent_task("log-task-1", "demo background task");
+        task.project_id = Some("proj-log".into());
+        task.session_id = Some("sess-log".into());
+        let ClaimOutcome::Claimed(claimed) = registry.claim_run(task) else {
+            panic!("fresh task must be claimable");
+        };
+        assert_eq!(claimed.id, "log-task-1");
+        registry.complete(&claimed.id, "all done");
+        let records = guard.store().recent();
+        let start = records
+            .iter()
+            .find(|r| r.event == "task_start" && r.task_id.as_deref() == Some("log-task-1"))
+            .expect("task_start log");
+        assert_eq!(start.category, crate::logs::LogCategory::System);
+        assert_eq!(start.project_id.as_deref(), Some("proj-log"));
+        assert_eq!(start.session_id.as_deref(), Some("sess-log"));
+        assert_eq!(start.detail["kind"], "agent");
+        let end = records
+            .iter()
+            .find(|r| r.event == "task_end" && r.task_id.as_deref() == Some("log-task-1"))
+            .expect("task_end log");
+        assert_eq!(end.detail["status"], "completed");
+        assert!(end.detail.get("result_summary").is_some());
     }
 }

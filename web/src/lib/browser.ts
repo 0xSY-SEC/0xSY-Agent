@@ -149,12 +149,24 @@ export async function getBrowserStatus(
  * Normalize a same-origin relative image URL; returns null for external / dangerous URLs.
  * Protocol-relative (`//host/...`) and non-http schemes (`javascript:` etc.) are rejected.
  */
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function normalizeToolImageUrl(raw: string): string | null {
   let url = raw.trim();
   if (!url) return null;
   // Strip surrounding quotes / backticks / markdown angle brackets.
   url = url.replace(/^[`"'<]+/, "").replace(/[`"'<>]+$/, "");
-  if (!url || url.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) return null;
+  if (!url) return null;
+  // Backslashes (and ASCII control chars, which WHATWG URL strips) can turn a relative path into
+  // a cross-origin URL: `/\evil.com/x.png` resolves to `//evil.com/x.png`.
+  if (url.includes("\\") || hasControlChar(url)) return null;
+  if (url.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) return null;
   if (url.startsWith("/")) return url;
   const stripped = url.replace(/^\.?\//, "");
   if (!stripped || stripped.startsWith(".") || stripped.startsWith("/")) return null;

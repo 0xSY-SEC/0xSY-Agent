@@ -59,6 +59,10 @@ const INITIAL_LIMIT = TRAFFIC_RECENT_LIMIT;
 const DETAIL_REFRESH_DEBOUNCE_MS = 200;
 const DETAIL_CACHE_MAX = 50;
 const LIVE_EVENT_LOG_LIMIT = 2000;
+/** Max SSE frames buffered while paused (overflow triggers a snapshot resync on resume). */
+const MAX_PAUSED_EVENTS = 2000;
+/** Grace after the last list change before a selected entry missing from the resync is dropped. */
+const SELECTION_MISSING_GRACE_MS = 2500;
 
 interface LoggedTrafficEvent {
   seq: number;
@@ -169,8 +173,9 @@ export function TrafficPage() {
   const [knownOwners, setKnownOwners] = React.useState<Set<string>>(() => new Set());
   const [detailTab, setDetailTab] = React.useState<TrafficDetailTab>("request");
   const projectId = resolveProjectFilterId(projectFilter, activeProjectId);
-  const { items: vulnItems } = useTrafficVulns({
+  const { items: vulnItems, error: vulnError } = useTrafficVulns({
     projectId: isUnassignedFilter(projectFilter) ? "unassigned" : projectId,
+    sessionId: sessionFilter !== "all" ? sessionFilter : null,
   });
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
 
@@ -185,11 +190,18 @@ export function TrafficPage() {
   const lastUrlSessionRef = React.useRef(urlEntryId !== null ? "" : initialUrlSession);
   /** Last `?entry=` id applied to the selection (the address bar and `useSearchParams` may lag). */
   const entryHandledRef = React.useRef<number | null>(null);
+  /** Id of an out-of-list deep-linked entry temporarily prepended to `entries` (removed on close). */
+  const injectedDeepLinkRef = React.useRef<number | null>(null);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
+  const pendingOverflowRef = React.useRef(false);
+  const resyncRef = React.useRef<(() => void) | null>(null);
   const selectedIdRef = React.useRef<number | null>(null);
+  /** True when the current selection came from the loaded list (not an out-of-list deep link). */
+  const selectedFromListRef = React.useRef(false);
   const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
   const detailAbortRef = React.useRef<AbortController | null>(null);
   const detailSeqRef = React.useRef(0);
+  const detailInFlightRef = React.useRef<{ id: number; silent: boolean } | null>(null);
   const detailRefreshTimerRef = React.useRef<number | null>(null);
   const initialLoadedRef = React.useRef(false);
   const snapshotOkRef = React.useRef(false);
@@ -307,10 +319,17 @@ export function TrafficPage() {
   );
 
   const fetchDetailIntoState = React.useCallback(async (id: number, silent: boolean) => {
+    // Never let a background (silent) refresh abort the in-flight initial/non-silent load of the
+    // same entry: the initial response is authoritative and a silent failure keeps no error state.
+    const inFlight = detailInFlightRef.current;
+    if (silent && inFlight && !inFlight.silent && inFlight.id === id) {
+      return;
+    }
     detailAbortRef.current?.abort();
     const controller = new AbortController();
     detailAbortRef.current = controller;
     const seq = ++detailSeqRef.current;
+    detailInFlightRef.current = { id, silent };
 
     try {
       // Scope the detail request to the entry's own project/session (backend enforces ownership).
@@ -325,12 +344,21 @@ export function TrafficPage() {
       }
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted || seq !== detailSeqRef.current) return;
-      if (!silent && selectedIdRef.current === id) {
-        setDetail(null);
-        setDetailError(errorMessage(error));
+      if (selectedIdRef.current === id) {
+        if (!silent) {
+          setDetail(null);
+          setDetailError(errorMessage(error));
+        } else if (!detailCacheRef.current.has(id)) {
+          // Silent refresh failed and there is no detail to fall back to: surface the error
+          // instead of leaving a blank pane with a selected row.
+          setDetailError(errorMessage(error));
+        }
       }
     } finally {
-      if (seq === detailSeqRef.current && !controller.signal.aborted) setDetailLoading(false);
+      if (seq === detailSeqRef.current) {
+        detailInFlightRef.current = null;
+        if (!controller.signal.aborted) setDetailLoading(false);
+      }
     }
   }, []);
 
@@ -346,6 +374,8 @@ export function TrafficPage() {
   /** Clear the selected entry + detail pane (aborting in-flight detail work). */
   const clearSelectedDetail = React.useCallback((opts?: { clearCache?: boolean }) => {
     selectedIdRef.current = null;
+    selectedFromListRef.current = false;
+    detailInFlightRef.current = null;
     setSelectedId(null);
     setDetail(null);
     setDetailError(null);
@@ -427,6 +457,10 @@ export function TrafficPage() {
       const { clearAll, upserts } = collectStreamEvents(events, !opts?.alreadyLogged);
 
       if (clearAll) {
+        // A `clear` frame is also emitted for scoped deletes and lagged-stream resync (`clear`
+        // followed by per-entry `update` frames for the remaining snapshot). Treat it as a list
+        // reset only: keep the selection/detail/cache/?entry= so an in-scope selection survives
+        // the resync. A truly deleted entry is dropped by the delayed missing-selection check.
         setKnownSessions(new Set());
         setKnownOwners(new Set());
         setEntries(replaceTrafficSummaries(Array.from(upserts.values())));
@@ -435,8 +469,6 @@ export function TrafficPage() {
         setHasMoreServer(false);
         setLoadError(null);
         snapshotOkRef.current = true;
-        clearSelectedDetail({ clearCache: true });
-        syncEntryParam(null);
         return;
       }
 
@@ -455,7 +487,7 @@ export function TrafficPage() {
         }
       }
     },
-    [clearSelectedDetail, collectStreamEvents, scheduleSelectedDetailRefresh, syncEntryParam],
+    [collectStreamEvents, scheduleSelectedDetailRefresh],
   );
 
   // Supplement session filter options from browser pool instances (best-effort, once on mount).
@@ -475,6 +507,12 @@ export function TrafficPage() {
   // the server-side scope changes so the stream is rebuilt with the same filter params.
   React.useEffect(() => {
     setConnectionState("connecting");
+    // A fresh scope must not inherit the previous scope's snapshot/error state: otherwise a
+    // failing initial snapshot for the new scope would skip the next-open resync and keep a
+    // stale error banner forever.
+    snapshotOkRef.current = false;
+    pendingOverflowRef.current = false;
+    setLoadError(null);
     // New scope: drop any buffered replay frames from the previous scope.
     if (pendingEventsRef.current.length > 0) {
       pendingEventsRef.current = [];
@@ -482,6 +520,7 @@ export function TrafficPage() {
     }
     liveSeqRef.current = 0;
     liveLogRef.current = [];
+    const snapshotController = new AbortController();
     let disposed = false;
     let openedOnce = false;
     let sawError = false;
@@ -490,11 +529,17 @@ export function TrafficPage() {
       const scopeKey = currentScopeKey();
       const sinceSeq = liveSeqRef.current;
       try {
-        const data = await fetchTraffic({ limit: INITIAL_LIMIT, ...streamScopeParams });
-        if (disposed || currentScopeKey() !== scopeKey) return;
+        const data = await fetchTraffic({
+          limit: INITIAL_LIMIT,
+          ...streamScopeParams,
+          signal: snapshotController.signal,
+        });
+        if (disposed || snapshotController.signal.aborted || currentScopeKey() !== scopeKey) return;
         applySnapshotData(data, sinceSeq);
       } catch (error) {
-        if (disposed || isAbortError(error) || currentScopeKey() !== scopeKey) return;
+        if (disposed || snapshotController.signal.aborted || isAbortError(error) || currentScopeKey() !== scopeKey) {
+          return;
+        }
         setLoadError(errorMessage(error));
         if (!isResync) {
           toast.error("加载流量失败", { description: errorMessage(error) });
@@ -507,6 +552,10 @@ export function TrafficPage() {
       }
     };
 
+    const resync = () => {
+      void loadSnapshot(true);
+    };
+    resyncRef.current = resync;
     void loadSnapshot(false);
 
     const disposeStream = openTrafficStream(
@@ -529,10 +578,19 @@ export function TrafficPage() {
           if (pausedRef.current) {
             // Log the frame (scope-filtered) even though visible state stays frozen, so a
             // reconnect snapshot + replay supersedes it instead of letting a later resume
-            // resurrect entries cleared while disconnected.
+            // resurrect entries cleared while disconnected. The visible buffer is bounded;
+            // overflow marks the resume path to resync from a snapshot instead.
             collectStreamEvents([event], true);
-            pendingEventsRef.current.push(event);
-            setBufferedCount(pendingEventsRef.current.length);
+            if (!pendingOverflowRef.current) {
+              if (pendingEventsRef.current.length < MAX_PAUSED_EVENTS) {
+                pendingEventsRef.current.push(event);
+                setBufferedCount(pendingEventsRef.current.length);
+              } else {
+                pendingEventsRef.current = [];
+                pendingOverflowRef.current = true;
+                setBufferedCount(0);
+              }
+            }
             return;
           }
           applyStreamEvents([event]);
@@ -543,6 +601,8 @@ export function TrafficPage() {
 
     return () => {
       disposed = true;
+      snapshotController.abort();
+      if (resyncRef.current === resync) resyncRef.current = null;
       disposeStream();
     };
   }, [applySnapshotData, applyStreamEvents, collectStreamEvents, currentScopeKey, streamScopeParams]);
@@ -553,6 +613,7 @@ export function TrafficPage() {
     return () => {
       detailAbortRef.current?.abort();
       detailSeqRef.current += 1;
+      detailInFlightRef.current = null;
       if (detailRefreshTimerRef.current !== null) {
         window.clearTimeout(detailRefreshTimerRef.current);
         detailRefreshTimerRef.current = null;
@@ -560,9 +621,29 @@ export function TrafficPage() {
     };
   }, []);
 
+  // A `clear` SSE frame (and a scoped list resync) clears the list while per-entry `update`
+  // frames stream in afterwards. Drop a list-sourced selection only after it has stayed absent
+  // from the list for a grace period after the last update, so a transient empty list during
+  // resync never destroys the open detail / `?entry=` deep link. Selections injected from an
+  // out-of-list `?entry=` deep link are kept until explicitly closed.
+  React.useEffect(() => {
+    const id = selectedId;
+    if (id === null) return;
+    if (!selectedFromListRef.current) return;
+    if (entries.some((entry) => entry.id === id)) return;
+    const timer = window.setTimeout(() => {
+      if (selectedIdRef.current !== id || !selectedFromListRef.current) return;
+      if (entriesScopeRef.current.some((entry) => entry.id === id)) return;
+      clearSelectedDetail();
+      syncEntryParam(null);
+    }, SELECTION_MISSING_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [entries, selectedId, clearSelectedDetail, syncEntryParam]);
+
   const handleSelect = React.useCallback(
     (id: number) => {
       selectedIdRef.current = id;
+      selectedFromListRef.current = entriesScopeRef.current.some((entry) => entry.id === id);
       setSelectedId(id);
       if (detailRefreshTimerRef.current !== null) {
         window.clearTimeout(detailRefreshTimerRef.current);
@@ -595,10 +676,18 @@ export function TrafficPage() {
     } else {
       pausedRef.current = false;
       const buffered = pendingEventsRef.current.splice(0, pendingEventsRef.current.length);
+      const overflow = pendingOverflowRef.current;
+      pendingOverflowRef.current = false;
       setBufferedCount(0);
       setPaused(false);
-      // These frames were already recorded in the live log when they arrived while paused.
-      if (buffered.length > 0) applyStreamEvents(buffered, { alreadyLogged: true });
+      if (overflow) {
+        // The paused frame buffer overflowed: resync from a server snapshot instead of applying
+        // a partial frame list.
+        resyncRef.current?.();
+      } else if (buffered.length > 0) {
+        // These frames were already recorded in the live log when they arrived while paused.
+        applyStreamEvents(buffered, { alreadyLogged: true });
+      }
     }
   }, [applyStreamEvents]);
 
@@ -611,6 +700,7 @@ export function TrafficPage() {
       // Record the clear in the live log so an in-flight snapshot cannot resurrect cleared rows.
       logLiveEvent({ clear: true });
       pendingEventsRef.current = [];
+      pendingOverflowRef.current = false;
       setBufferedCount(0);
       setEntries([]);
       setSkippedCount(0);
@@ -747,13 +837,29 @@ export function TrafficPage() {
     handleSelect(urlEntryId);
   }, [urlEntryId, handleSelect]);
 
-  // Keep the deep-linked entry at the head of the list even when the server snapshot / active
-  // filters would otherwise drop it (e.g. related traffic from another session or an older page).
+  // Keep the deep-linked entry at the head of the list only while it is the active selection and
+  // absent from the server list. Closing the detail / clearing `?entry=` removes the injected row
+  // again; an entry outside the active project scope is hidden from the filtered list and count.
   React.useEffect(() => {
-    if (urlEntryId === null || !detail || detail.id !== urlEntryId) return;
-    if (entries.some((entry) => entry.id === detail.id)) return;
+    const shouldInject =
+      urlEntryId !== null && selectedId === urlEntryId && detail !== null && detail.id === urlEntryId;
+    const prevInjected = injectedDeepLinkRef.current;
+    if (!shouldInject) {
+      if (prevInjected !== null) {
+        injectedDeepLinkRef.current = null;
+        setEntries((list) =>
+          list.some((entry) => entry.id === prevInjected) ? list.filter((entry) => entry.id !== prevInjected) : list,
+        );
+      }
+      return;
+    }
+    if (entries.some((entry) => entry.id === detail.id)) {
+      injectedDeepLinkRef.current = null;
+      return;
+    }
+    injectedDeepLinkRef.current = detail.id;
     setEntries((prev) => (prev.some((entry) => entry.id === detail.id) ? prev : [detail, ...prev]));
-  }, [urlEntryId, detail, entries]);
+  }, [urlEntryId, selectedId, detail, entries]);
 
   const resetFilters = React.useCallback(() => {
     setQuery("");
@@ -797,9 +903,19 @@ export function TrafficPage() {
     });
   }, [entries, knownOwners, ownerFilter]);
 
+  const hiddenDeepLinkId = React.useMemo(() => {
+    const id = injectedDeepLinkRef.current;
+    if (id === null) return null;
+    const entry = entries.find((candidate) => candidate.id === id);
+    if (!entry) return null;
+    return projectFilterMatches(entry.project_id, projectFilter, activeProjectId) ? null : id;
+  }, [entries, projectFilter, activeProjectId]);
+  const listedTotalCount = entries.length - (hiddenDeepLinkId !== null ? 1 : 0);
+
   const filteredEntries = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = entries.filter((entry) => {
+      if (entry.id === hiddenDeepLinkId) return false;
       if (sessionFilter !== "all" && entry.session_id !== sessionFilter) return false;
       if (ownerFilter !== "all" && entry.owner !== ownerFilter) return false;
       if (sourceFilter !== "all" && normalizeTrafficSource(entry.source) !== sourceFilter) return false;
@@ -845,6 +961,7 @@ export function TrafficPage() {
     vulnsByTraffic,
     sortKey,
     sortDir,
+    hiddenDeepLinkId,
   ]);
 
   const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${projectFilter}\u0000${activeProjectId ?? ""}\u0000${ownerFilter}\u0000${sourceFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
@@ -863,7 +980,7 @@ export function TrafficPage() {
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col" data-testid="traffic-page">
       <TrafficToolbar
-        totalCount={entries.length}
+        totalCount={listedTotalCount}
         filteredCount={filteredEntries.length}
         connectionState={connectionState}
         paused={paused}
@@ -899,6 +1016,16 @@ export function TrafficPage() {
         onClear={() => setClearDialogOpen(true)}
       />
 
+      {vulnError ? (
+        <div
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
+          role="status"
+          data-testid="traffic-vuln-error"
+        >
+          漏洞标注加载失败：{vulnError}
+        </div>
+      ) : null}
+
       {loadError ? (
         <div
           className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
@@ -919,7 +1046,7 @@ export function TrafficPage() {
         >
           <TrafficTable
             entries={filteredEntries}
-            totalCount={entries.length}
+            totalCount={listedTotalCount}
             loading={initialLoading}
             selectedId={selectedId}
             sortKey={sortKey}

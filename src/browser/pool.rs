@@ -18,8 +18,13 @@ use crate::vulns::VulnStore;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
+
+/// Sweeper check cadence: each tick reads the current idle timeout from the pool so
+/// `PUT /api/config` changes apply without restarting the sweeper task.
+const IDLE_SWEEPER_TICK: Duration = Duration::from_millis(500);
 
 /// Escape `%` and `:` so pool-key components can never collide across the `/`-free separator
 /// (e.g. session `A` + `browser_session` `B:c` vs session `A:B` + `c`). Safe ids (`[A-Za-z0-9._-]`)
@@ -117,16 +122,20 @@ impl BrowserInstance {
 pub struct BrowserPool {
     instances: StdMutex<HashMap<String, Arc<BrowserInstance>>>,
     base_config: BrowserManagerConfig,
-    policy: BrowserPolicyConfig,
+    policy: RwLock<BrowserPolicyConfig>,
+    headless: AtomicBool,
     traffic: Arc<TrafficStore>,
     vulns: Arc<VulnStore>,
     profiles_root: PathBuf,
     screenshots_root: PathBuf,
     max_instances: usize,
-    idle_timeout_ms: u64,
+    idle_timeout_ms: AtomicU64,
     create_lock: tokio::sync::Mutex<()>,
     sitemap_config: crate::sitemap::SitemapConfig,
     sitemap_store: std::sync::OnceLock<Arc<crate::sitemap::SiteMapStore>>,
+    /// JSONL path used when lazily creating [`BrowserPool::assets_store`] (`None` = in-memory).
+    assets_persist_path: Option<PathBuf>,
+    assets_store: std::sync::OnceLock<Arc<crate::assets::AssetStore>>,
 }
 
 impl std::fmt::Debug for BrowserPool {
@@ -148,19 +157,23 @@ impl BrowserPool {
         let policy = base_config.policy.clone();
         let max_instances = base_config.pool_max_instances;
         let idle_timeout_ms = base_config.pool_idle_timeout_ms;
+        let headless = base_config.headless;
         Self {
             instances: StdMutex::new(HashMap::new()),
             base_config,
-            policy,
+            policy: RwLock::new(policy),
+            headless: AtomicBool::new(headless),
             traffic,
             vulns: Arc::new(VulnStore::new(None)),
             profiles_root,
             screenshots_root,
             max_instances,
-            idle_timeout_ms,
+            idle_timeout_ms: AtomicU64::new(idle_timeout_ms),
             create_lock: tokio::sync::Mutex::new(()),
             sitemap_config: crate::sitemap::SitemapConfig::default(),
             sitemap_store: std::sync::OnceLock::new(),
+            assets_persist_path: None,
+            assets_store: std::sync::OnceLock::new(),
         }
     }
 
@@ -177,6 +190,7 @@ impl BrowserPool {
             None
         }));
         pool.sitemap_config = crate::sitemap::SitemapConfig::from_config(cfg);
+        pool.assets_persist_path = Some(crate::assets::default_assets_persist_path());
         pool
     }
 
@@ -199,12 +213,75 @@ impl BrowserPool {
             .clone()
     }
 
+    /// Override the asset JSONL path used when the lazy asset store is first created.
+    pub fn with_assets_persist_path(mut self, path: Option<PathBuf>) -> Self {
+        self.assets_persist_path = path;
+        self
+    }
+
+    /// Shared asset data layer store (created lazily; persistent only when an asset JSONL path
+    /// is configured — production pools point at `<oxsy_home>/assets/assets.jsonl`).
+    pub fn assets_store(&self) -> Arc<crate::assets::AssetStore> {
+        self.assets_store
+            .get_or_init(|| {
+                let store = crate::assets::AssetStore::new(crate::assets::AssetStoreConfig::default());
+                match self.assets_persist_path.clone() {
+                    Some(path) => Arc::new(store.with_persist_path(path)),
+                    None => Arc::new(store),
+                }
+            })
+            .clone()
+    }
+
+    /// Install an explicit asset store before it is first accessed (tests / custom wiring).
+    /// Returns `false` when a store was already created.
+    pub fn install_assets_store(&self, store: Arc<crate::assets::AssetStore>) -> bool {
+        self.assets_store.set(store).is_ok()
+    }
+
     pub fn sitemap_config(&self) -> &crate::sitemap::SitemapConfig {
         &self.sitemap_config
     }
 
     pub fn policy_config(&self) -> BrowserPolicyConfig {
-        self.policy.clone()
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the live URL/SSRF policy (`PUT /api/config`): applies to subsequent policy
+    /// checks immediately and is forwarded to every existing browser instance (pushed to the
+    /// sidecar via `set_policy` before its next request) as well as new instances.
+    pub fn set_policy_config(&self, policy: BrowserPolicyConfig) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy.clone();
+        for inst in self.all_instances() {
+            inst.manager.set_policy_config(policy.clone());
+        }
+    }
+
+    /// Whether newly started browser instances run headless (already-running instances keep
+    /// the mode they were started with).
+    pub fn headless(&self) -> bool {
+        self.headless.load(Ordering::SeqCst)
+    }
+
+    /// Update the headless mode used by browser instances started from now on.
+    pub fn set_headless(&self, headless: bool) {
+        self.headless.store(headless, Ordering::SeqCst);
+    }
+
+    /// Current idle timeout in milliseconds (`0` disables idle sweeping).
+    pub fn idle_timeout_ms(&self) -> u64 {
+        self.idle_timeout_ms.load(Ordering::SeqCst)
+    }
+
+    /// Update the idle timeout read by the sweeper on every check.
+    pub fn set_idle_timeout_ms(&self, idle_timeout_ms: u64) {
+        self.idle_timeout_ms.store(idle_timeout_ms, Ordering::SeqCst);
     }
 
     pub fn base_config(&self) -> &BrowserManagerConfig {
@@ -266,7 +343,7 @@ impl BrowserPool {
             return Ok(existing);
         }
         if self.max_instances > 0 && self.len() >= self.max_instances {
-            self.sweep_idle(self.idle_timeout_ms).await;
+            self.sweep_idle(self.idle_timeout_ms()).await;
             if self.len() >= self.max_instances {
                 return Err("max browser instances reached, close idle instances first".to_string());
             }
@@ -300,12 +377,17 @@ impl BrowserPool {
         }
         let dir_name = safe_key_dirname(&key);
         let mut cfg = self.base_config.clone();
+        // New instances pick up the live headless mode / URL policy / idle timeout.
+        cfg.headless = self.headless();
+        cfg.policy = self.policy_config();
+        cfg.pool_idle_timeout_ms = self.idle_timeout_ms();
         cfg.screenshot_dir = self.screenshots_root.join(&dir_name);
         cfg.user_data_dir = if cfg.cdp_url.is_some() {
             None
         } else {
             Some(self.profiles_root.join(&dir_name))
         };
+        cfg.profiles_root = Some(self.profiles_root.clone());
         cfg.instance_key = Some(key.clone());
         cfg.session_id = session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         cfg.project_id = project_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -547,21 +629,21 @@ impl BrowserPool {
         stopped
     }
 
-    /// Spawn a background idle sweeper task on the current Tokio runtime (no-op when disabled).
-    pub fn spawn_idle_sweeper(self: &Arc<Self>, idle_timeout_ms: u64) {
-        if idle_timeout_ms == 0 {
-            return;
-        }
+    /// Spawn a background idle sweeper task on the current Tokio runtime. The task always
+    /// starts (even when idle sweeping is currently disabled) and reads the current timeout on
+    /// every tick, so changing `browser_idle_timeout_ms` takes effect without a restart.
+    pub fn spawn_idle_sweeper(self: &Arc<Self>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let pool = Arc::clone(self);
-        let interval_ms = (idle_timeout_ms / 4).clamp(1_000, 20_000);
         handle.spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::time::sleep(IDLE_SWEEPER_TICK).await;
+                let idle_timeout_ms = pool.idle_timeout_ms();
+                if idle_timeout_ms == 0 {
+                    continue;
+                }
                 pool.sweep_idle(idle_timeout_ms).await;
             }
         });
@@ -737,6 +819,61 @@ mod tests {
             .unwrap();
         assert_eq!(mine.session_id.as_deref(), Some("my-session"));
         assert_eq!(BrowserPool::replay_owner_for_caller(Some("sub-1")), "sub-1:replay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_settings_update_policy_headless_and_idle_sweeper_without_restart() {
+        let (pool, _fake, dir) = pool_with_fake("hot-settings");
+        assert!(!pool.policy_config().block_private);
+        assert!(pool.headless());
+        assert_eq!(pool.idle_timeout_ms(), crate::config::DEFAULT_BROWSER_IDLE_TIMEOUT_MS);
+
+        // Existing instance keeps its started headless mode but receives the live policy.
+        let existing = pool.get_or_create(Some("hot-existing"), None);
+        assert!(existing.manager.config().headless);
+        assert!(!existing.manager.policy_config().block_private);
+
+        pool.set_headless(false);
+        pool.set_policy_config(BrowserPolicyConfig {
+            block_private: true,
+            ..pool.policy_config()
+        });
+        pool.set_idle_timeout_ms(50);
+        assert!(!pool.headless());
+        assert!(pool.policy_config().block_private);
+        assert_eq!(pool.idle_timeout_ms(), 50);
+        assert!(
+            existing.manager.config().headless,
+            "already started instance keeps its headless mode"
+        );
+        assert!(
+            existing.manager.policy_config().block_private,
+            "existing instance receives the new URL/SSRF policy"
+        );
+
+        // New instance picks up the new headless mode and policy.
+        let fresh = pool.get_or_create(Some("hot-fresh"), None);
+        assert!(!fresh.manager.config().headless);
+        assert!(fresh.manager.policy_config().block_private);
+
+        // The sweeper reads the current timeout on every tick: it was spawned while sweeping was
+        // enabled and an instance created before the timeout change is evicted without restart.
+        pool.spawn_idle_sweeper();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if pool.find(Some("hot-existing"), None).is_none()
+                && pool.find(Some("hot-fresh"), None).is_none()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "idle sweeper did not apply the updated timeout: len={}",
+                pool.len()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,6 +33,8 @@
 | **HTTP 抓包与重放** | 浏览器、`web_fetch`、`bash` 的流量统一入库；SSE 实时流；Repeater 双引擎；批量路径探测；HAR / cURL / Python 导出 |
 | **漏洞库与证据沉淀** | AI 通过 `traffic_annotate` 自动写入类型、结论、Payload、**可直接粘贴到 Burp 重放的 PoC**，按项目隔离 |
 | **JS 路径路线图与攻击面测绘** | 自动从打包 JS 提取隐藏接口；`js_analyze` 提取端点、框架指纹、掩码凭据与配置；`recon` 子 Agent 五阶段测绘 |
+| **资产收集与测绘平台** | 域名收集、域名爆破、HOST 碰撞、端口扫描、企业信息查询、一键全量收集与尽调报告；支持 FOFA / Quake / 鹰图 / Shodan 与风鸟 Key，资产按项目/会话隔离入库 |
+| **日志中心与审计** | 资产收集、渗透测试、模型调用、系统运行四类日志统一落盘，敏感信息自动遮盖，支持筛选、实时流与 JSONL 导出 |
 | **护栏与可干预** | 项目授权范围硬门、SRC 非破坏红线、权限确认卡片、危险操作确认（删除/移动/覆盖等）、人机接管、Token 用量账本 |
 
 ## 核心能力
@@ -90,6 +92,15 @@
 - **JS 情报**：`js_analyze` 识别框架指纹、掩码凭据、配置对象与子域名，并自动补抓 webpack / Vite 的懒加载 chunk。
 - **三视图工作台**：路径图面板提供「网站路径 / 网络拓扑 / JS 情报」三个视图，可拖动、可停靠。
 
+### 资产收集与测绘
+
+- **多源资产入库**：`domain_collect` / `domain_brute` / `host_collide` / `port_scan` / `company_query` / `due_diligence` 与 `asset_query` 覆盖域名、子域名、IP、端口服务、证书、企业、人员、接口、虚拟主机与尽调报告，资产按项目/会话归属隔离。
+- **测绘平台 Key**：在 `/settings/` 的「测绘平台」面板或 `PUT /api/config` 配置 FOFA、360 Quake、鹰图（Hunter）、Shodan 与风鸟 API Key，保存后立即生效；风鸟也可通过 `FN_API_KEY` 提供，`/assets/` 页面提供一键全量收集、单任务入口、字典管理与任务取消。
+
+### 日志中心
+
+- **四类日志**：资产收集、渗透测试、模型调用、系统运行日志写入 `<OXSY_HOME>/logs/`，`/logs/` 支持条件筛选、事件详情、SSE 实时流与 JSONL 导出；写入前自动遮盖请求头、敏感参数与令牌，默认保留 30 天（`log_retention_days`）。
+
 ### 平台闭环
 
 - **上下文工程**：自动压缩阈值按模型窗口计算；压缩前原文归档，可精确回读；上下文占用实时可视化。
@@ -98,7 +109,7 @@
 - **多源搜索与抓取**：`web_search` 聚合 6 个源（3 个免 Key），带熔断与域名防截胡；`web_fetch` 多级抓取瀑布，含 GitHub / X / arXiv / 公众号专用解析。
 - **MCP**：stdio 与 Streamable HTTP 双传输，支持 Tools / Resources / Prompts，工具列表变更自动热更新。
 - **Token 用量账本**：按模型、项目、会话、Agent、来源逐次记录，`/usage/` 看板与 CSV 导出。
-- **项目化工作区**：会话、漏洞、流量、站点地图、任务与记忆按项目隔离。
+- **项目化工作区**：会话、流量、资产、漏洞、站点地图、任务、日志与记忆按项目隔离。
 
 ## 界面预览
 
@@ -129,7 +140,7 @@ flowchart LR
     S --> L["Agent 循环<br/>规划 · 工具编排 · 权限"]
     L <--> P["模型层<br/>Anthropic 兼容 · OpenAI 兼容"]
     L <--> X["上下文<br/>提示词 · 压缩 · 记忆 · Skill"]
-    L <--> T["工具层<br/>25 个内置工具 · MCP"]
+    L <--> T["工具层<br/>32 个内置工具 · MCP"]
     T --> B["浏览器池 → Python Sidecar → Chrome 多标签页"]
     T --> R["流量库 → 站点地图 → 漏洞库"]
     L <--> N["子 Agent 运行时"]
@@ -142,6 +153,8 @@ flowchart LR
 3. **隔离靠机制不靠约定**：浏览器按调用方绑定标签页，项目用 `project_id` 贯穿会话、流量、漏洞、站点、任务与记忆。
 
 全部内置工具的参数细节见 [内置工具参考](./docs/参考/内置工具参考.md)，HTTP 接口见 [API 参考](./docs/参考/API参考.md)。
+
+当前 32 个内置工具（固定顺序，新增只追加末尾）：`bash`、`read`、`write`、`edit`、`glob`、`grep`、`agent`、`skill`、`task_output`、`task_stop`、`send_message`、`browser`、`traffic_query`、`traffic_get`、`traffic_replay`、`memory`、`web_search`、`web_fetch`、`site_map`、`traffic_annotate`、`update_plan`、`update_topology`、`blackboard`、`coverage`、`js_analyze`、`asset_query`、`domain_collect`、`company_query`、`domain_brute`、`host_collide`、`port_scan`、`due_diligence`。
 
 ## 快速上手
 
@@ -213,7 +226,7 @@ flowchart LR
     D --> E["结论自动入库<br/>漏洞库 · 拓扑 · 报告"]
 ```
 
-1. **先项目后对话**：在 `/projects/` 创建项目，可配置授权域名、CIDR、端口与排除域名。
+1. **先项目后对话**：在 `/projects/` 创建项目，可配置授权域名、排除域名、单个 IP、CIDR、端口与裸 IP 开关。
 2. **新建会话**：选择红队或 SRC 模式，描述你的测试任务。
 3. **过程中可随时干预**：人机接管处理登录与验证码；运行中可以插话（排队或打断）；需要确认的操作会弹出确认卡片。
 4. **结论自动沉淀**：测试结论写入漏洞库，主机与攻击路径写入拓扑，最终由主 Agent 汇总报告。
@@ -240,20 +253,22 @@ flowchart LR
 | `/` | 概览 | 当前项目范围、会话、任务与用量摘要 |
 | `/chat/` | 对话 | 思维链、工具调用链、子 Agent、内嵌流量面板、上下文占用、路径路线图浮窗、权限确认与危险操作确认卡片 |
 | `/traffic/` | 流量 | 抓包表格与实时流、Repeater、HAR / cURL / Python 导出、WebSocket 帧、发给 Agent 分析 |
+| `/assets/` | 资产 | 域名 / 子域名 / IP / 证书 / 企业 / 接口等资产看板、一键全量收集、域名收集 / 爆破 / HOST 碰撞 / 端口扫描 / 尽调任务与爆破字典管理 |
 | `/vulns/` | 漏洞库 | 实时看板、分面计数、证据与 PoC 详情、关联流量跳转 |
-| `/projects/` | 项目 | 项目管理与授权范围编辑器 |
+| `/projects/` | 项目 | 项目管理与授权范围编辑器（域名、排除域名、单个 IP、CIDR、端口） |
 | `/files/` | 文件 | 项目工作目录只读浏览与预览 |
 | `/tasks/` | 任务 | 跨会话的子 Agent 与后台命令看板、实时日志 |
 | `/usage/` | 用量 | Token 用量 KPI、每日趋势、多维分组、CSV 导出 |
 | `/mcp/` | MCP | MCP 服务器管理与重连 |
 | `/agents/` `/skills/` `/tools/` | 定义 | 查看子 Agent、Skill 与已注册工具 |
-| `/settings/` | 设置 | 模型、推理、权限、压缩、浏览器等运行参数 |
+| `/logs/` | 日志 | 资产 / 渗透 / 模型 / 系统四类日志的筛选、详情、实时流与导出 |
+| `/settings/` | 设置 | 模型、推理、权限、压缩、浏览器与测绘平台 Key 等运行参数 |
 
 ## 安全边界与护栏
 
 渗透测试工具天然具有攻击性。本项目在默认配置下提供多层护栏，**请勿在未授权目标上关闭这些护栏**。
 
-- **授权范围硬门**：项目可配置域名、排除域名、CIDR、端口与裸 IP 开关。启用后，`browser`、`web_fetch`、`traffic_replay`、`bash`、`js_analyze` 的每一次出网（含重定向的每一跳）都要先过范围校验，越界一律拒绝；子 Agent 自动继承，模型无法篡改。
+- **授权范围硬门**：项目可配置域名、排除域名、单个 IP、CIDR、端口与裸 IP 开关。启用后，`browser`、`web_fetch`、`traffic_replay`、`bash`、`js_analyze` 的每一次出网（含重定向的每一跳）都要先过范围校验，越界一律拒绝；子 Agent 自动继承，模型无法篡改。
 - **SRC 非破坏红线**：SRC 模式下，写型命令、写型浏览器动作需要人工确认，非安全方法的请求重放被直接拒绝。这条红线优先于权限模式和放行规则。
 - **权限确认**：AI 执行页面脚本、提交表单、上传文件等操作，以及带工具权限声明的 Skill 时，会弹出确认卡片等待人工放行；超时未处理按拒绝处理。
 - **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径、`rmdir`/`unlink`/`shred`/`trash-put`/`git rm` 等）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/`DELETE`/无 WHERE 的 `UPDATE`、非安全方法的请求重放、清空拓扑图等操作会先弹出确认卡片，**默认的 `bypassPermissions` 模式下同样生效**，`allow` 规则与 Skill 的 `allowed-tools` 不能跳过。**删除类操作在任何 `level` 和 `exempt_paths` 下都会弹窗**（`level = "high"` 或把路径加入豁免都不会放行删除）；`exempt_paths` 只对移动 / 覆盖生效。确认卡片上的「本会话允许」只记住这一次操作的目标（例如 `/work/project/build`），不会放开整类命令。可用 `settings.json` 的 `risk_gate`（`enabled` / `level` / `exempt_paths`）或环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整或关闭；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   fetchUsageFilters,
   fetchUsageOverview,
@@ -133,6 +134,22 @@ export function useUsage({ input, offset, limit, enabled = true, onOffsetRollbac
     const query = resolveUsageQuery(inputRef.current, currentFilters?.agents ?? [], Date.now(), {
       agentsKnown: currentFilters !== null,
     });
+    const requestedScope = {
+      projectId: query.project_id ?? null,
+      sessionId: query.session_id ?? null,
+      unassigned: query.unassigned === true,
+    };
+    const currentScope = () => {
+      const latest = resolveUsageQuery(inputRef.current, filtersRef.current?.agents ?? [], Date.now(), {
+        agentsKnown: filtersRef.current !== null,
+      });
+      return {
+        projectId: latest.project_id ?? null,
+        sessionId: latest.session_id ?? null,
+        unassigned: latest.unassigned === true,
+      };
+    };
+    const isStaleUsageError = (err: unknown): boolean => isStaleScopeError(err, requestedScope, currentScope());
     const requestOffset = offsetRef.current;
     const requestLimit = limitRef.current;
     if (mode === "initial" || mode === "query") {
@@ -156,6 +173,8 @@ export function useUsage({ input, offset, limit, enabled = true, onOffsetRollbac
         if (!mountedRef.current || seq !== overviewSeqRef.current || controller.signal.aborted || isAbortError(err)) {
           return null;
         }
+        // 403 from a superseded project/session scope: discard silently.
+        if (isStaleUsageError(err)) return null;
         return errorMessage(err);
       }
     };
@@ -182,6 +201,8 @@ export function useUsage({ input, offset, limit, enabled = true, onOffsetRollbac
         if (!mountedRef.current || seq !== recordsSeqRef.current || controller.signal.aborted || isAbortError(err)) {
           return null;
         }
+        // 403 from a superseded project/session scope: discard silently.
+        if (isStaleUsageError(err)) return null;
         if (rollbackOnFailure) {
           // Keep the page that was actually rendered: roll back the offset the user just moved to.
           const lastGood = lastGoodRecordsOffsetRef.current ?? 0;

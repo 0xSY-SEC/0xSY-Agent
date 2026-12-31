@@ -17,6 +17,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { type SessionSearchResult, searchSessions } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { formatRelativeTime } from "@/lib/format";
 import { NAV_ITEMS } from "@/lib/nav";
 import { errorMessage, isAbortError } from "@/lib/utils";
@@ -35,6 +36,8 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   const [searchError, setSearchError] = React.useState<string | null>(null);
   const searchAbortRef = React.useRef<AbortController | null>(null);
   const searchSeqRef = React.useRef(0);
+  const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
 
   const searchQuery = query.trim();
 
@@ -50,8 +53,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
     setSearchError(null);
   }, [open]);
 
-  // Cross-project full-text session search (no project_id → backend searches every project).
-  // `retryNonce` re-runs the same query after a failure when the user activates the retry row.
+  // Full-text session search scoped to the active project (`project_id`), so results stay
+  // inside the caller's project. `retryNonce` re-runs the same query after a failure when the
+  // user activates the retry row.
   // biome-ignore lint/correctness/useExhaustiveDependencies: retryNonce intentionally re-runs the same query after a failure
   React.useEffect(() => {
     const q = query.trim();
@@ -64,19 +68,25 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       return;
     }
     setSearchLoading(true);
+    const requestedProjectId = activeProjectId;
     const timer = window.setTimeout(() => {
       const controller = new AbortController();
       searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
-      searchSessions(q, 20, controller.signal)
+      searchSessions(q, 20, controller.signal, requestedProjectId)
         .then((results) => {
           if (controller.signal.aborted || seq !== searchSeqRef.current) return;
+          if (activeProjectIdRef.current !== requestedProjectId) return;
           setSearchResults(results);
           setSearchError(null);
           setSearchLoading(false);
         })
         .catch((err: unknown) => {
           if (controller.signal.aborted || isAbortError(err) || seq !== searchSeqRef.current) return;
+          // A 403 for a project the user already left is stale: discard it silently.
+          if (isStaleScopeError(err, { projectId: requestedProjectId }, { projectId: activeProjectIdRef.current })) {
+            return;
+          }
           setSearchResults([]);
           setSearchError(errorMessage(err));
           setSearchLoading(false);
@@ -86,7 +96,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       window.clearTimeout(timer);
       searchAbortRef.current?.abort();
     };
-  }, [query, retryNonce]);
+  }, [query, retryNonce, activeProjectId]);
 
   const go = React.useCallback(
     (href: string) => {
@@ -140,7 +150,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       open={open}
       onOpenChange={onOpenChange}
       title="命令面板"
-      description="搜索页面、跨项目会话，或执行快捷操作"
+      description="搜索页面、会话，或执行快捷操作"
       showCloseButton={false}
       className="sm:max-w-lg"
     >
@@ -223,7 +233,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
         {searchQuery ? (
           <>
             <CommandSeparator />
-            <CommandGroup heading="会话搜索（跨项目）">
+            <CommandGroup heading={activeProjectId ? "会话搜索（当前项目）" : "会话搜索"}>
               {searchLoading && searchResults.length === 0 ? (
                 <CommandItem value={`${searchQuery} searching`} disabled>
                   <Loader2 className="animate-spin" />

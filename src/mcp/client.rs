@@ -318,6 +318,9 @@ impl StdioTransport {
 
         let mut cmd = Command::new(command);
         cmd.args(&config.args);
+        if let Some(cwd) = config.cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()) {
+            cmd.current_dir(cwd);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.kill_on_drop(true);
         #[cfg(unix)]

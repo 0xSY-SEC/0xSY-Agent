@@ -21,6 +21,7 @@ import { Card } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   fetchTasks,
   isTaskActive,
@@ -31,6 +32,7 @@ import {
   type TaskItem,
   type TaskKind,
   type TaskStatus,
+  taskScopeForTask,
 } from "@/lib/tasks";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
 
@@ -103,6 +105,8 @@ export function TasksPage() {
       options?.projectId !== undefined
         ? options.projectId
         : resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
+    const requestedScope = { projectId: scope ?? null };
+    const currentProjectId = () => resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
     // Only the newest request may commit; superseded requests are aborted and ignored by seq.
     const seq = ++loadSeqRef.current;
     loadAbortRef.current?.abort();
@@ -113,6 +117,8 @@ export function TasksPage() {
     try {
       const list = await fetchTasks(scope ? { project_id: scope } : undefined, controller.signal);
       if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted) return;
+      // A response for a project the user already left must never overwrite the new scope.
+      if (currentProjectId() !== requestedScope.projectId) return;
       setTasks((prev) => reconcileTaskList(prev, list));
       setLoadError(null);
       unsupportedRef.current = false;
@@ -122,6 +128,8 @@ export function TasksPage() {
       if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted || isAbortError(error)) {
         return;
       }
+      // A 403 for a superseded project scope is expected after a project switch: drop silently.
+      if (isStaleScopeError(error, requestedScope, { projectId: currentProjectId() })) return;
       const status = error instanceof TaskApiError ? error.status : 0;
       if (status === 404) unsupportedRef.current = true;
       setLoadError({ status, message: errorMessage(error) });
@@ -190,7 +198,7 @@ export function TasksPage() {
       if (!isTaskActive(task.status)) return;
       setStoppingIds((prev) => ({ ...prev, [task.id]: true }));
       try {
-        const res = await stopTaskById(task.id);
+        const res = await stopTaskById(task.id, taskScopeForTask(task));
         toast.success(res.was_running ? "已发送停止指令" : "任务已不在运行中", {
           description: task.kind === "bash" ? "正在终止后台进程，列表即将刷新" : "正在终止子 Agent 任务，列表即将刷新",
         });

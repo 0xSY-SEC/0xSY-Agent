@@ -99,7 +99,7 @@ function finishTokenLogin(ok: boolean): void {
   const resolve = pendingResolve;
   pendingResolve = null;
   loginPromise = null;
-  setState({ ...state, open: false });
+  setState({ ...state, open: false, tokenRequired: ok ? false : state.tokenRequired });
   resolve?.(ok);
 }
 
@@ -180,14 +180,17 @@ export function installWebAuthInterceptor(): () => void {
     };
 
     const effectiveInit = buildInit();
-    const response = await originalFetch(input, effectiveInit);
+    // Clone a Request before the first fetch so its body is still available for the 401 retry.
+    const primaryInput = input instanceof Request ? input.clone() : input;
+    const response = await originalFetch(primaryInput, effectiveInit);
     if (response.status !== 401) return response;
 
     // Backend returns 401 exclusively from the web access-token middleware.
     const loggedIn = await requestTokenLogin("后端启用了 Web 访问令牌（401），请输入令牌后继续");
     if (!loggedIn) return response;
     try {
-      return await originalFetch(input, buildInit());
+      const retryInput = input instanceof Request ? input.clone() : input;
+      return await originalFetch(retryInput, buildInit());
     } catch {
       return response;
     }

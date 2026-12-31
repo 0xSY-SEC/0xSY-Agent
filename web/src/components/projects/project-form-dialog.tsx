@@ -1,8 +1,9 @@
 "use client";
 
-import { ChevronDown, Loader2, ShieldCheck, X } from "lucide-react";
+import { ChevronDown, CircleAlert, Loader2, Server, ShieldCheck, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,7 +21,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeScopePolicy, PROJECT_COLOR_TOKENS, projectColorHex } from "@/lib/projects";
+import { getProjectEnvRuntimeStatus, type ProjectEnvRuntimeStatus } from "@/lib/config";
+import { normalizeScopePolicy, PROJECT_COLOR_TOKENS, projectColorHex, SCOPE_IPS_FIELD } from "@/lib/projects";
 import type { ProjectInput, ProjectSummary, ScopePolicy, UpdateProjectInput } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
@@ -84,6 +86,14 @@ function validateCidrEntry(entry: string): string | null {
   return null;
 }
 
+function validateSingleIpEntry(entry: string): string | null {
+  const trimmed = entry.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("/")) return `单个 IP 不支持 CIDR 前缀：${trimmed}（请填到「IP 段」或仅填写 IP）`;
+  if (isValidIpv4(trimmed) || isValidIpv6(trimmed)) return null;
+  return `无效的 IP：${trimmed}（示例：10.0.0.5 或 2001:db8::1）`;
+}
+
 /** Parse comma/whitespace separated port list; empty means unrestricted. */
 function parseScopePorts(raw: string): { ports: number[]; error: string | null } {
   const trimmed = raw.trim();
@@ -114,6 +124,7 @@ const ACCEPT_ANY_ENTRY = () => null;
 interface ScopeFormState {
   domains: string[];
   excludeDomains: string[];
+  ips: string[];
   cidrs: string[];
   portsText: string;
   allowIpDirect: boolean;
@@ -125,16 +136,18 @@ interface FormState {
   color: string;
   cwd: string;
   scope: ScopeFormState;
+  envEnabled: boolean;
 }
 
 function initialScopeFormState(scope?: ScopePolicy | null): ScopeFormState {
   const normalized = normalizeScopePolicy(scope);
   if (!normalized) {
-    return { domains: [], excludeDomains: [], cidrs: [], portsText: "", allowIpDirect: false };
+    return { domains: [], excludeDomains: [], ips: [], cidrs: [], portsText: "", allowIpDirect: false };
   }
   return {
     domains: normalized.domains,
     excludeDomains: normalized.exclude_domains,
+    ips: normalized[SCOPE_IPS_FIELD] ?? [],
     cidrs: normalized.cidrs,
     portsText: normalized.ports.join(", "),
     allowIpDirect: normalized.allow_ip_direct,
@@ -145,6 +158,7 @@ function hasScopeFormContent(scope: ScopeFormState): boolean {
   return (
     scope.domains.length > 0 ||
     scope.excludeDomains.length > 0 ||
+    scope.ips.length > 0 ||
     scope.cidrs.length > 0 ||
     scope.portsText.trim() !== "" ||
     scope.allowIpDirect
@@ -155,10 +169,12 @@ function hasScopeFormContent(scope: ScopeFormState): boolean {
 function buildScopePolicy(scope: ScopeFormState, ports: number[]): ScopePolicy | null {
   const domains = scope.domains.map((entry) => entry.trim()).filter(Boolean);
   const excludeDomains = scope.excludeDomains.map((entry) => entry.trim()).filter(Boolean);
+  const ips = scope.ips.map((entry) => entry.trim()).filter(Boolean);
   const cidrs = scope.cidrs.map((entry) => entry.trim()).filter(Boolean);
   if (
     domains.length === 0 &&
     excludeDomains.length === 0 &&
+    ips.length === 0 &&
     cidrs.length === 0 &&
     ports.length === 0 &&
     !scope.allowIpDirect
@@ -168,6 +184,7 @@ function buildScopePolicy(scope: ScopeFormState, ports: number[]): ScopePolicy |
   return {
     domains,
     exclude_domains: excludeDomains,
+    [SCOPE_IPS_FIELD]: ips,
     cidrs,
     ports,
     allow_ip_direct: scope.allowIpDirect,
@@ -182,9 +199,17 @@ function initialFormState(mode: "create" | "edit", project?: ProjectSummary | nu
       color: project.color?.trim() || DEFAULT_COLOR_VALUE,
       cwd: project.cwd,
       scope: initialScopeFormState(project.scope),
+      envEnabled: false,
     };
   }
-  return { name: "", description: "", color: DEFAULT_COLOR_VALUE, cwd: "", scope: initialScopeFormState(null) };
+  return {
+    name: "",
+    description: "",
+    color: DEFAULT_COLOR_VALUE,
+    cwd: "",
+    scope: initialScopeFormState(null),
+    envEnabled: true,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -375,12 +400,21 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
   const { createProject, updateProject } = useAppStore();
   const [state, setState] = React.useState<FormState>(() => initialFormState(mode, project));
   const [scopeOpen, setScopeOpen] = React.useState(() => hasScopeFormContent(initialFormState(mode, project).scope));
-  const [scopeErrors, setScopeErrors] = React.useState<{ domains: string | null; cidrs: string | null }>({
+  const [scopeErrors, setScopeErrors] = React.useState<{
+    domains: string | null;
+    ips: string | null;
+    cidrs: string | null;
+  }>({
     domains: null,
+    ips: null,
     cidrs: null,
   });
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [envStatus, setEnvStatus] = React.useState<ProjectEnvRuntimeStatus | null>(null);
+  const [envStatusLoading, setEnvStatusLoading] = React.useState(false);
+  const [envStatusError, setEnvStatusError] = React.useState<string | null>(null);
+  const [envStatusNonce, setEnvStatusNonce] = React.useState(0);
   const projectId = project?.id ?? null;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only reset the form when the dialog opens or the target project changes
@@ -389,9 +423,42 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
     const next = initialFormState(mode, project);
     setState(next);
     setScopeOpen(hasScopeFormContent(next.scope));
-    setScopeErrors({ domains: null, cidrs: null });
+    setScopeErrors({ domains: null, ips: null, cidrs: null });
     setError(null);
+    setEnvStatus(null);
+    setEnvStatusError(null);
   }, [open, mode, projectId]);
+
+  const isEdit = mode === "edit" && Boolean(project);
+
+  // New-project form: check Docker/image readiness so the env switch reflects availability.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: envStatusNonce is a deliberate retry trigger
+  React.useEffect(() => {
+    if (!open || isEdit) {
+      setEnvStatusLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    let disposed = false;
+    setEnvStatusLoading(true);
+    setEnvStatusError(null);
+    getProjectEnvRuntimeStatus(controller.signal)
+      .then((status) => {
+        if (disposed || controller.signal.aborted) return;
+        setEnvStatus(status);
+        setEnvStatusLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (disposed || controller.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        setEnvStatusError(errorMessage(err));
+        setEnvStatusLoading(false);
+      });
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [open, isEdit, envStatusNonce]);
 
   const colorTrimmed = state.color.trim();
   const isCustomColor =
@@ -399,18 +466,24 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
     colorTrimmed !== DEFAULT_COLOR_VALUE &&
     !PROJECT_COLOR_TOKENS.some((token) => token.value === colorTrimmed);
   const editTarget = mode === "edit" ? project : null;
-  const isEdit = Boolean(editTarget);
   const trimmedName = state.name.trim();
+  const envAvailable = Boolean(envStatus?.docker_available && envStatus?.image_built);
+  const envEffective = envAvailable && state.envEnabled;
 
   const portsParsed = React.useMemo(() => parseScopePorts(state.scope.portsText), [state.scope.portsText]);
   const scopeInvalid =
     Boolean(scopeErrors.domains) ||
+    Boolean(scopeErrors.ips) ||
     Boolean(scopeErrors.cidrs) ||
     Boolean(portsParsed.error) ||
     state.scope.domains.length > MAX_SCOPE_DOMAINS;
 
   const handleDomainsError = React.useCallback((message: string | null) => {
     setScopeErrors((prev) => (prev.domains === message ? prev : { ...prev, domains: message }));
+  }, []);
+
+  const handleIpsError = React.useCallback((message: string | null) => {
+    setScopeErrors((prev) => (prev.ips === message ? prev : { ...prev, ips: message }));
   }, []);
 
   const handleCidrsError = React.useCallback((message: string | null) => {
@@ -423,6 +496,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
 
   const scopeSummaryParts: string[] = [];
   if (state.scope.domains.length > 0) scopeSummaryParts.push(`${state.scope.domains.length} 域`);
+  if (state.scope.ips.length > 0) scopeSummaryParts.push(`${state.scope.ips.length} IP`);
   if (state.scope.cidrs.length > 0) scopeSummaryParts.push(`${state.scope.cidrs.length} CIDR`);
   if (state.scope.excludeDomains.length > 0) scopeSummaryParts.push(`${state.scope.excludeDomains.length} 排除`);
   if (state.scope.portsText.trim()) scopeSummaryParts.push("端口限制");
@@ -451,6 +525,15 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
       }
       if (state.scope.domains.length > MAX_SCOPE_DOMAINS) {
         setError(`授权域名最多 ${MAX_SCOPE_DOMAINS} 条`);
+        return;
+      }
+      if (scopeErrors.ips) {
+        setError(scopeErrors.ips);
+        return;
+      }
+      const invalidIp = state.scope.ips.find((entry) => validateSingleIpEntry(entry) !== null);
+      if (invalidIp) {
+        setError(validateSingleIpEntry(invalidIp) ?? "IP 格式无效");
         return;
       }
       if (scopeErrors.cidrs) {
@@ -489,6 +572,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               ...(color ? { color } : {}),
               ...(cwd ? { cwd } : {}),
               scope,
+              ...(envStatus ? { env_enabled: envAvailable && state.envEnabled } : {}),
             } satisfies ProjectInput);
         toast.success(isEdit ? "项目已更新" : "项目已创建", { description: saved.name });
         onOpenChange(false);
@@ -508,8 +592,11 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
       onSaved,
       portsParsed,
       scopeErrors,
+      envAvailable,
+      envStatus,
       state.cwd,
       state.description,
+      state.envEnabled,
       state.scope,
       submitting,
       trimmedName,
@@ -653,13 +740,90 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
             </p>
           </div>
 
+          {!isEdit ? (
+            <div
+              className="space-y-3 rounded-lg border border-border/70 bg-muted/20 p-3"
+              data-testid="project-env-section"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 space-y-1">
+                  <Label htmlFor="project-env-enabled" className="flex items-center gap-2 text-sm font-medium">
+                    <Server className="size-icon text-muted-foreground" aria-hidden="true" />
+                    启用独立环境
+                  </Label>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Agent 的命令会在该项目的独立容器里执行。
+                  </p>
+                </div>
+                <Switch
+                  id="project-env-enabled"
+                  checked={envEffective}
+                  disabled={envStatusLoading || !envAvailable}
+                  onCheckedChange={(checked) => setState((prev) => ({ ...prev, envEnabled: checked }))}
+                  aria-label="启用独立环境"
+                  data-testid="project-env-enabled-switch"
+                  className="shrink-0"
+                />
+              </div>
+              {envStatusLoading ? (
+                <p className="flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+                  <Loader2 className="size-icon animate-spin" aria-hidden="true" />
+                  正在检查基础镜像状态…
+                </p>
+              ) : envStatusError ? (
+                <div
+                  className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-destructive"
+                  role="alert"
+                  data-testid="project-env-status-error"
+                >
+                  <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 break-words">无法检查基础镜像状态：{envStatusError}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setEnvStatusNonce((value) => value + 1)}
+                    className="h-control-xs px-2 text-[11px]"
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : envStatus && !envAvailable ? (
+                <div
+                  className="flex flex-wrap items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                  data-testid="project-env-unavailable-hint"
+                >
+                  <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p>
+                      {!envStatus.docker_available
+                        ? `Docker 不可用${envStatus.reason ? `：${envStatus.reason}` : ""}，暂时无法启用独立环境。`
+                        : "基础镜像尚未构建，暂时无法启用独立环境。"}
+                    </p>
+                    <AppLink
+                      href="/settings#project-env"
+                      data-testid="project-env-build-progress-link"
+                      className="inline-flex font-medium text-primary hover:underline"
+                    >
+                      查看构建进度
+                    </AppLink>
+                  </div>
+                </div>
+              ) : envStatus && envAvailable ? (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  独立环境将挂载项目工作目录，容器空闲时自动暂停，再次使用时自动恢复。
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
           <Collapsible
             open={scopeOpen}
             onOpenChange={(next) => {
               setScopeOpen(next);
               // Collapsing discards any un-committed invalid draft (the fields unmount), so clear
               // the shared error flags to avoid an invisible save-blocking state.
-              if (!next) setScopeErrors({ domains: null, cidrs: null });
+              if (!next) setScopeErrors({ domains: null, ips: null, cidrs: null });
             }}
             data-testid="project-scope-section"
           >
@@ -685,7 +849,14 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               <CollapsibleContent className="border-t border-border/60 px-3 pt-3 pb-3">
                 <div key={projectId ?? "new"} className="min-w-0 space-y-4">
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    配置授权域名 / IP 网段后启用 Scope 硬拦截；全部留空表示不限制。排除域名优先级高于授权域名。
+                    配置授权域名 / 单个 IP / IP 网段后启用 Scope
+                    硬拦截；全部留空表示不限制。排除域名优先级高于授权域名。
+                  </p>
+                  <p
+                    className="rounded-md border border-sky-500/25 bg-sky-500/[0.07] px-3 py-2 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200"
+                    data-testid="project-scope-collection-hint"
+                  >
+                    这里填写的域名、单个 IP、IP 段会作为该项目的资产收集起点，也会用于授权范围检查。
                   </p>
 
                   <ScopeChipField
@@ -715,14 +886,26 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
 
                   <ScopeChipField
                     id="project-scope-cidrs"
-                    label="授权 CIDR / IP"
+                    label="IP 段（CIDR）"
                     values={state.scope.cidrs}
                     onChange={(cidrs) => updateScope({ cidrs })}
-                    placeholder="192.168.1.0/24 或 10.0.0.5"
+                    placeholder="192.168.1.0/24 或 2001:db8::/32"
                     validateEntry={validateCidrEntry}
                     onErrorChange={handleCidrsError}
-                    hint="回车或逗号添加；支持 IPv4 / IPv6 与 CIDR 前缀（如 ::1/128）。"
+                    hint="回车或逗号添加；支持 IPv4 / IPv6 与 CIDR 前缀（如 ::1/128），作为项目资产收集起点。"
                     testId="project-scope-cidrs-input"
+                  />
+
+                  <ScopeChipField
+                    id="project-scope-ips"
+                    label="单个 IP"
+                    values={state.scope.ips}
+                    onChange={(ips) => updateScope({ ips })}
+                    placeholder="10.0.0.5 或 2001:db8::1"
+                    validateEntry={validateSingleIpEntry}
+                    onErrorChange={handleIpsError}
+                    hint="回车或逗号添加，支持一次填写多个（仅单个 IP，不带 CIDR 前缀）；与域名、IP 段一起作为项目资产收集起点。"
+                    testId="project-scope-ips-input"
                   />
 
                   <div className="min-w-0 space-y-2">

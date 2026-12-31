@@ -26,6 +26,25 @@ function isImageBlock(block: Record<string, unknown>): boolean {
   return block.type === "image" || block.type === "image_url";
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Same-origin absolute-path URL check. Rejects scheme-relative (`//host`), backslashes (WHATWG URL
+ * treats `\` as `/`, so `/\host` resolves like `//host`) and ASCII control chars (stripped by the
+ * URL parser, so `/\t/host` also becomes `//host`).
+ */
+function isSafeRelativeUrl(raw: string): boolean {
+  if (!raw.startsWith("/") || raw.startsWith("//")) return false;
+  if (raw.includes("\\") || hasControlChar(raw)) return false;
+  return true;
+}
+
 /**
  * Convert an Anthropic / MCP `image` content block into a safe renderable image URL
  * (data URI with an allowlisted image MIME, or a safe URL). Returns null when the block
@@ -39,7 +58,7 @@ export function imageBlockToSrc(block: Record<string, unknown>): string | null {
       const mime = url.slice(5, url.indexOf(";")).toLowerCase();
       return IMAGE_MEDIA_TYPE_RE.test(mime) ? url : null;
     }
-    if (url.startsWith("/") && !url.startsWith("//")) return url;
+    if (isSafeRelativeUrl(url)) return url;
     return null;
   }
   if (block.type !== "image") return null;
@@ -56,7 +75,7 @@ export function imageBlockToSrc(block: Record<string, unknown>): string | null {
     }
     if (source.type === "url" && typeof source.url === "string") {
       const u = source.url.trim();
-      if ((u.startsWith("/") && !u.startsWith("//")) || u.startsWith("https://")) return u;
+      if (isSafeRelativeUrl(u) || u.startsWith("https://")) return u;
       return null;
     }
   }

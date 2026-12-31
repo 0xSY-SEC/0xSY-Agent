@@ -3,11 +3,13 @@
 import * as React from "react";
 import { toast } from "sonner";
 import { abortSession, stopTask } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import type { SubagentEntry } from "@/lib/subagent";
 import { errorMessage } from "@/lib/utils";
 
 export interface UseChatRunControlParams {
   activeIdRef: React.RefObject<string | null>;
+  activeSessionProjectRef: React.RefObject<string | null>;
   userStopRef: React.RefObject<string | null>;
   resumedRunSessionRef: React.RefObject<string | null>;
   interruptedSigRef: React.RefObject<string | null>;
@@ -23,6 +25,7 @@ export interface UseChatRunControlParams {
 
 export function useChatRunControl({
   activeIdRef,
+  activeSessionProjectRef,
   userStopRef,
   resumedRunSessionRef,
   interruptedSigRef,
@@ -49,8 +52,9 @@ export function useChatRunControl({
     setAutoContinue(null);
     stoppingRef.current = true;
     setStopping(true);
+    const requestedProjectId = activeSessionProjectRef.current;
     try {
-      const res = await abortSession(id);
+      const res = await abortSession(id, requestedProjectId);
       // Abort cancels every pending approval waiter for this session on the backend.
       clearPendingPermissions(id);
       if (activeIdRef.current !== id) return;
@@ -64,6 +68,16 @@ export function useChatRunControl({
       if (activeIdRef.current !== id) return;
       stoppingRef.current = false;
       setStopping(false);
+      // 403 for a superseded project scope is expected after a project switch: drop silently.
+      if (
+        isStaleScopeError(
+          error,
+          { projectId: requestedProjectId, sessionId: id },
+          { projectId: activeSessionProjectRef.current, sessionId: id },
+        )
+      ) {
+        return;
+      }
       toast.error("停止失败", { description: errorMessage(error) });
     }
   }, [clearPendingPermissions]);

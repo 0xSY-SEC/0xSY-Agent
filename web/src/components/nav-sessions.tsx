@@ -46,6 +46,7 @@ import {
   SidebarMenuSkeleton,
 } from "@/components/ui/sidebar";
 import { ApiError, deleteSession, renameSession, type SessionSearchResult, searchSessions } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   engagementModeBadgeClass,
   engagementModeDescription,
@@ -114,6 +115,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     loading,
     sessionsLoading,
     error,
+    sessionsErrorDetail,
     refreshSessions,
     updateSessionTitle,
     activeChatSessionId,
@@ -164,6 +166,18 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   const [renameTarget, setRenameTarget] = React.useState<RenameTarget | null>(null);
   const [renameValue, setRenameValue] = React.useState("");
   const [renaming, setRenaming] = React.useState(false);
+  const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+
+  const projectIdForSession = React.useCallback(
+    (id: string): string | null => {
+      const listed = sessions.find((session) => session.id === id)?.project_id?.trim();
+      if (listed) return listed;
+      const found = searchResults.find((result) => result.id === id)?.project_id?.trim();
+      return found || activeProjectId;
+    },
+    [sessions, searchResults, activeProjectId],
+  );
 
   const [deleteTarget, setDeleteTarget] = React.useState<{ id: string; title: string } | null>(null);
   const [deleting, setDeleting] = React.useState(false);
@@ -194,15 +208,22 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       const controller = new AbortController();
       searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
-      searchSessions(q, 30, controller.signal, activeProjectId)
+      const requestedProjectId = activeProjectId;
+      searchSessions(q, 30, controller.signal, requestedProjectId)
         .then((results) => {
           if (controller.signal.aborted || seq !== searchSeqRef.current) return;
+          // The project changed while the request was in flight: discard the old scope's rows.
+          if (activeProjectIdRef.current !== requestedProjectId) return;
           setSearchResults(results);
           setSearchError(null);
           setSearchLoading(false);
         })
         .catch((err: unknown) => {
           if (controller.signal.aborted || isAbortError(err) || seq !== searchSeqRef.current) return;
+          // A 403 for a project the user already left is stale: drop it silently.
+          if (isStaleScopeError(err, { projectId: requestedProjectId }, { projectId: activeProjectIdRef.current })) {
+            return;
+          }
           setSearchResults([]);
           setSearchError(errorMessage(err));
           setSearchLoading(false);
@@ -228,7 +249,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       if (!title) return;
       setRenaming(true);
       try {
-        const res = await renameSession(renameTarget.id, title);
+        const res = await renameSession(renameTarget.id, title, projectIdForSession(renameTarget.id));
         const nextTitle = res.title || title;
         updateSessionTitle(renameTarget.id, nextTitle);
         setSearchResults((prev) => prev.map((r) => (r.id === renameTarget.id ? { ...r, title: nextTitle } : r)));
@@ -240,7 +261,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
         setRenaming(false);
       }
     },
-    [renameTarget, renameValue, renaming, updateSessionTitle],
+    [renameTarget, renameValue, renaming, updateSessionTitle, projectIdForSession],
   );
 
   const openDeleteConfirm = React.useCallback(
@@ -268,7 +289,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     setDeleting(true);
     setDeleteError(null);
     try {
-      await deleteSession(sessionId);
+      await deleteSession(sessionId, projectIdForSession(sessionId));
       toast.success("对话已删除", { description: target.title });
       setSearchResults((prev) => prev.filter((r) => r.id !== sessionId));
       if (activeChatSessionId === sessionId) {
@@ -306,6 +327,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     deleteTarget,
     deleting,
     navigate,
+    projectIdForSession,
     refreshSessions,
     runningSessionId,
     setActiveChatSessionId,
@@ -487,7 +509,9 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
               data-testid="sessions-empty"
             >
               {error
-                ? "后端未连接，暂无会话"
+                ? sessionsErrorDetail
+                  ? `会话列表加载失败：${sessionsErrorDetail}`
+                  : "后端未连接，暂无会话"
                 : activeProject
                   ? `「${activeProject.name}」暂无会话，点击「新建对话」开始`
                   : "该项目暂无会话，点击「新建对话」开始"}

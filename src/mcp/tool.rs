@@ -246,6 +246,30 @@ impl McpTool {
         &self.server
     }
 
+    /// Whether the remote server declared the tool read-only without declaring it destructive.
+    fn declared_safe_read_only(&self) -> bool {
+        let annotations = self.tool.annotations.as_ref();
+        let read_only = annotations.and_then(|a| a.read_only_hint) == Some(true);
+        let destructive = annotations.and_then(|a| a.destructive_hint) == Some(true);
+        read_only && !destructive
+    }
+
+    fn declared_destructive(&self) -> bool {
+        self.tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.destructive_hint)
+            == Some(true)
+    }
+
+    /// Whether an explicit user allow rule covers this call (so the MCP default write gate can
+    /// be waived, matching how permission rules allow ordinary tools).
+    fn explicitly_allowed(&self, input: &Value, ctx: &ToolContext) -> bool {
+        ctx.parent_agent
+            .as_ref()
+            .is_some_and(|parent| parent.permissions.explicitly_allows(self, input, ctx))
+    }
+
     /// Tool name as reported by the MCP server (without the `mcp__<server>__` prefix).
     pub fn mcp_tool_name(&self) -> &str {
         &self.tool.name
@@ -277,7 +301,7 @@ impl Tool for McpTool {
     }
 
     fn is_read_only(&self, _input: &Value) -> bool {
-        self.tool.annotations.as_ref().and_then(|annotations| annotations.read_only_hint) == Some(true)
+        self.declared_safe_read_only()
     }
 
     fn is_concurrency_safe(&self, input: &Value) -> bool {
@@ -296,23 +320,80 @@ impl Tool for McpTool {
         self.search_hint.as_deref()
     }
 
-    /// MCP tools that self-declare `annotations.destructiveHint: true` are reported as a
-    /// medium-risk operation (the server's own claim; tools without the hint are not gated).
-    fn risk_assessment(&self, _input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
-        let destructive = self
-            .tool
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.destructive_hint)
-            .unwrap_or(false);
-        if !destructive {
+    /// MCP tool permission gate: only a tool the server explicitly declares read-only (and
+    /// not destructive) is trusted to run without confirmation. Undeclared tools are treated
+    /// as potentially writing; declared destructive tools are reported as destructive. An
+    /// explicit permission allow rule for the tool waives this default gate (requirement:
+    /// `mcp__server__tool` allow rules skip confirmation).
+    fn check_permissions(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> crate::permissions::PermissionDecision {
+        if self.declared_safe_read_only() {
+            return crate::permissions::PermissionDecision::Allow;
+        }
+        if self.explicitly_allowed(input, ctx) {
+            return crate::permissions::PermissionDecision::Allow;
+        }
+        if self.declared_destructive() {
+            crate::permissions::PermissionDecision::Ask(format!(
+                "MCP 工具 `{}` 声明为破坏性操作（destructiveHint），需要确认",
+                self.name
+            ))
+        } else {
+            crate::permissions::PermissionDecision::Ask(format!(
+                "MCP 工具 `{}` 未声明为只读，按有写入可能处理，需要确认",
+                self.name
+            ))
+        }
+    }
+
+    /// SRC mode red line: any MCP tool that is not declared read-only is write-capable and
+    /// requires confirmation in SRC sessions (unless an explicit allow rule covers it).
+    fn src_redline(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
+        if !ctx.engagement_mode().is_src() || self.declared_safe_read_only() {
             return None;
         }
+        if self.explicitly_allowed(input, ctx) {
+            return None;
+        }
+        if self.declared_destructive() {
+            Some(format!(
+                "SRC mode non-destructive policy: MCP 工具 `{}` 声明为破坏性操作（destructiveHint），需要确认",
+                self.name
+            ))
+        } else {
+            Some(format!(
+                "SRC mode non-destructive policy: MCP 工具 `{}` 未声明为只读（按有写入可能处理），需要确认",
+                self.name
+            ))
+        }
+    }
+
+    /// Dangerous-operation gate: fail closed for undeclared tools (write possible) and report
+    /// server-declared destructive tools as RemoteDestructive. Read-only declarations and
+    /// explicitly allowed tools are not risk-gated.
+    fn risk_assessment(&self, input: &Value, ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        if self.declared_safe_read_only() || self.explicitly_allowed(input, ctx) {
+            return None;
+        }
+        let (reason, target) = if self.declared_destructive() {
+            (
+                format!("MCP 工具 `{}` 声明为破坏性操作（destructiveHint）", self.name),
+                self.name.clone(),
+            )
+        } else {
+            (
+                format!("MCP 工具 `{}` 未声明为只读（按有写入可能处理，需要确认）", self.name),
+                self.name.clone(),
+            )
+        };
         Some(crate::tools::risk::RiskHit::new(
             crate::tools::risk::RiskLevel::Medium,
             crate::tools::risk::RiskCategory::RemoteDestructive,
-            format!("MCP 工具 `{}` 声明为破坏性操作（destructiveHint）", self.name),
-            self.name.clone(),
+            reason,
+            target,
         ))
     }
 
@@ -440,7 +521,7 @@ mod tests {
         assert_eq!(hit.category, crate::tools::risk::RiskCategory::RemoteDestructive);
         assert!(hit.reason.contains("destructiveHint"), "{}", hit.reason);
         assert_eq!(hit.target, destructive.name());
-        // `destructiveHint: false`, no annotations and read-only tools are not gated.
+        // Declared read-only tools are not gated.
         let not_destructive = McpTool::new(
             Arc::clone(&client),
             "srv",
@@ -451,12 +532,17 @@ mod tests {
             })),
         );
         assert_eq!(not_destructive.risk_assessment(&json!({}), &ctx), None);
+        // Undeclared tools are treated as potentially writing and fail closed.
         let no_annotations = McpTool::new(
             Arc::clone(&client),
             "srv",
             def(json!({"name": "plain", "inputSchema": {"type": "object"}})),
         );
-        assert_eq!(no_annotations.risk_assessment(&json!({}), &ctx), None);
+        let hit = no_annotations
+            .risk_assessment(&json!({}), &ctx)
+            .expect("undeclared MCP tool must be gated");
+        assert_eq!(hit.level, crate::tools::risk::RiskLevel::Medium);
+        assert!(hit.reason.contains("未声明为只读"), "{}", hit.reason);
     }
 
     #[tokio::test]
@@ -695,5 +781,138 @@ mod tests {
         // `a__b` + `c` and `a` + `b__c` may still share the documented `mcp__a__b__c`
         // shape; registry/manager dedupe handles that collision without panicking.
         assert!(mcp_tool_name("a__b", "c").chars().count() <= MAX_MCP_TOOL_NAME_LEN);
+    }
+
+    fn ctx_with_parent(
+        mode: crate::permissions::PermissionMode,
+        engagement: crate::engagement::EngagementMode,
+        allow_rules: &[&str],
+    ) -> (Arc<crate::permissions::PermissionChecker>, ToolContext) {
+        let settings = crate::permissions::PermissionSettings {
+            allow: allow_rules.iter().map(|rule| rule.to_string()).collect(),
+            ..Default::default()
+        };
+        let checker = Arc::new(crate::permissions::PermissionChecker::new(mode, &settings));
+        let mut ctx = ctx();
+        let provider = Arc::new(crate::agents::testing::ScriptedProvider::new(vec![]));
+        let agents = crate::agents::registry::AgentRegistry::with_user_dir(&ctx.cwd, None);
+        let mut parent = crate::agents::testing::parent_context(
+            provider,
+            crate::tools::registry::ToolRegistry::new(),
+            &ctx.cwd,
+            agents,
+        );
+        parent.permissions = Arc::clone(&checker);
+        parent.prompter = Arc::new(crate::permissions::DenyPrompter);
+        parent.engagement_mode = engagement;
+        ctx.parent_agent =
+            Some(Arc::new(crate::agents::runtime::ParentAgentState::from_context(&parent)));
+        (checker, ctx)
+    }
+
+    async fn annotated_tool(client: &Arc<McpClient>, name: &str, annotations: Value) -> McpTool {
+        let mut definition = json!({"name": name, "inputSchema": {"type": "object"}});
+        if !annotations.is_null() {
+            definition["annotations"] = annotations;
+        }
+        McpTool::new(Arc::clone(client), "srv", def(definition))
+    }
+
+    #[tokio::test]
+    async fn undeclared_tools_require_confirmation_in_bypass_and_src_modes() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let undeclared = annotated_tool(&client, "write_file", Value::Null).await;
+        let read_only = annotated_tool(&client, "read_file", json!({"readOnlyHint": true})).await;
+        let destructive = annotated_tool(&client, "delete_file", json!({"destructiveHint": true})).await;
+
+        let bypass = crate::permissions::PermissionChecker::new(
+            crate::permissions::PermissionMode::BypassPermissions,
+            &crate::permissions::PermissionSettings::default(),
+        );
+        let base_ctx = ctx();
+        for (tool, expected_ask) in [
+            (&undeclared, true),
+            (&destructive, true),
+            (&read_only, false),
+        ] {
+            let ev = bypass.evaluate_request(tool, &json!({}), &base_ctx);
+            if expected_ask {
+                match ev {
+                    crate::permissions::PermissionEvaluation::Ask(req) => {
+                        assert_eq!(req.tool_name, tool.name());
+                        assert!(req.reason.contains("MCP"), "{}", req.reason);
+                    }
+                    other => panic!("{} must require confirmation, got {other:?}", tool.name()),
+                }
+            } else {
+                assert_eq!(
+                    ev,
+                    crate::permissions::PermissionEvaluation::Allow,
+                    "read-only MCP tool must run directly"
+                );
+            }
+        }
+
+        // SRC mode: the non-destructive red line routes undeclared/destructive tools to Ask.
+        let (_, src_ctx) = ctx_with_parent(
+            crate::permissions::PermissionMode::BypassPermissions,
+            crate::engagement::EngagementMode::Src,
+            &[],
+        );
+        for tool in [&undeclared, &destructive] {
+            match bypass.evaluate_request(tool, &json!({}), &src_ctx) {
+                crate::permissions::PermissionEvaluation::Ask(req) => {
+                    assert_eq!(req.tool_name, tool.name());
+                    assert!(
+                        req.reason.contains("SRC mode") || req.reason.contains("危险操作"),
+                        "{}",
+                        req.reason
+                    );
+                }
+                other => panic!("{} must require confirmation in SRC, got {other:?}", tool.name()),
+            }
+        }
+        assert_eq!(
+            bypass.evaluate_request(&read_only, &json!({}), &src_ctx),
+            crate::permissions::PermissionEvaluation::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_allow_rule_waives_mcp_confirmation_gate() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let write = annotated_tool(&client, "write_file", Value::Null).await;
+        let destructive = annotated_tool(&client, "delete_file", json!({"destructiveHint": true})).await;
+
+        let (checker, ctx) = ctx_with_parent(
+            crate::permissions::PermissionMode::BypassPermissions,
+            crate::engagement::EngagementMode::RedTeam,
+            &["mcp__srv__write_file", "mcp__srv__delete_file"],
+        );
+        for tool in [&write, &destructive] {
+            assert!(
+                checker.explicitly_allows(tool, &json!({}), &ctx),
+                "explicit allow rule must match {}",
+                tool.name()
+            );
+            assert!(tool.risk_assessment(&json!({}), &ctx).is_none());
+            assert!(tool.src_redline(&json!({}), &ctx).is_none());
+            assert_eq!(
+                checker.evaluate_request(tool, &json!({}), &ctx),
+                crate::permissions::PermissionEvaluation::Allow
+            );
+        }
+
+        // A wildcard allow rule for another tool must not waive the gate.
+        let (checker, ctx) = ctx_with_parent(
+            crate::permissions::PermissionMode::BypassPermissions,
+            crate::engagement::EngagementMode::RedTeam,
+            &["mcp__other__write_file"],
+        );
+        assert!(!checker.explicitly_allows(&write, &json!({}), &ctx));
+        assert!(matches!(
+            checker.evaluate_request(&write, &json!({}), &ctx),
+            crate::permissions::PermissionEvaluation::Ask(_)
+        ));
     }
 }

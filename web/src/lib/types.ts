@@ -1,5 +1,6 @@
 // Shared types for the 0xSY Agent Web UI. Mirrors the `oxsy web` backend contract.
 
+import type { ProjectEnvState } from "./projects";
 import type { SessionTopology } from "./topology";
 
 // ---------------------------------------------------------------------------
@@ -74,6 +75,8 @@ export interface ScopePolicy {
   domains: string[];
   /** Excluded domains (higher priority than `domains`), e.g. third-party CDNs. */
   exclude_domains: string[];
+  /** Single IP entries (field name centrally defined as `SCOPE_IPS_FIELD` in `lib/projects.ts`). */
+  ips: string[];
   /** Authorized IPs / CIDRs, e.g. `192.168.111.0/24`, `10.0.0.5`, `::1/128`. */
   cidrs: string[];
   /** Allowed ports (empty = unrestricted). */
@@ -101,6 +104,8 @@ export interface ProjectSummary {
   session_count: number;
   vuln_count: number;
   traffic_count: number;
+  /** Project container environment state (optional on older backends / legacy data). */
+  env?: ProjectEnvState | null;
 }
 
 export interface ProjectInput {
@@ -110,6 +115,8 @@ export interface ProjectInput {
   cwd?: string;
   /** Authorization scope policy; null / empty means unrestricted. */
   scope?: ScopePolicy | null;
+  /** Whether the new project should get an independent container environment. */
+  env_enabled?: boolean;
 }
 
 export interface UpdateProjectInput {

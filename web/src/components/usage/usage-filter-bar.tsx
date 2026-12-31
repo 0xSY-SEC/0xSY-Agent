@@ -3,6 +3,7 @@
 import { CircleAlert, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useAppStore } from "@/components/app-store";
 import {
+  PROJECT_FILTER_ACTIVE,
   PROJECT_FILTER_ALL,
   PROJECT_FILTER_UNASSIGNED,
   projectFilterToken,
@@ -70,7 +71,7 @@ export function UsageFilterBar({
   showReset,
   onReset,
 }: UsageFilterBarProps) {
-  const { projects } = useAppStore();
+  const { projects, activeProjectId, activeProject } = useAppStore();
   const keywordDisabled = !keywordReady;
   const keywordPlaceholder = keywordDisabled
     ? filtersLoading
@@ -160,6 +161,9 @@ export function UsageFilterBar({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
+          <SelectItem value={PROJECT_FILTER_ACTIVE} data-testid="usage-project-filter-active">
+            {activeProject ? `当前项目（${activeProject.name}）` : activeProjectId ? "当前项目" : "当前项目（全部）"}
+          </SelectItem>
           <SelectItem value={PROJECT_FILTER_ALL} data-testid="usage-project-filter-all">
             全部项目
           </SelectItem>

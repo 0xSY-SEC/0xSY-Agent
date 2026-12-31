@@ -4,7 +4,10 @@
 //!   everything else is forced to `attachment` + `application/octet-stream`);
 //! - `GET /api/sessions/{id}/attachments` — list a session's attachments.
 
-use super::api::{session_operation_lock, session_slot_deleted};
+use super::api::{
+    query_project_id, session_operation_lock, session_slot_deleted,
+    validate_session_project_scope,
+};
 use crate::attachments::{self, MAX_ATTACHMENT_BYTES};
 use crate::session;
 use crate::session_meta;
@@ -18,6 +21,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Attachment routes (`Arc<WebState>` is supplied by the caller / merged into the app router).
@@ -36,6 +40,8 @@ pub fn router() -> Router<Arc<WebState>> {
 pub struct UploadQuery {
     pub filename: Option<String>,
     pub media_type: Option<String>,
+    /// Optional project ownership scope (400 unknown project, 403 foreign project).
+    pub project_id: Option<String>,
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -75,6 +81,11 @@ async fn upload(
 ) -> Response {
     if let Err(e) = session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &session_id, q.project_id.as_deref())
+    {
+        return response;
     }
     // Serialize with session deletion: either upload wins (then deletion removes the
     // attachment directory after us) or deletion wins (then we observe the removed session /
@@ -137,9 +148,18 @@ async fn upload(
     }
 }
 
-async fn download(Path((session_id, file_id)): Path<(String, String)>) -> Response {
+async fn download(
+    State(state): State<Arc<WebState>>,
+    Path((session_id, file_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(e) = session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &session_id, query_project_id(&query).as_deref())
+    {
+        return response;
     }
     if !attachments::is_valid_file_id(file_id.as_str()) {
         return json_error(StatusCode::BAD_REQUEST, "invalid file_id");
@@ -203,9 +223,18 @@ async fn download(Path((session_id, file_id)): Path<(String, String)>) -> Respon
     }
 }
 
-async fn list_session_attachments(Path(session_id): Path<String>) -> Response {
+async fn list_session_attachments(
+    State(state): State<Arc<WebState>>,
+    Path(session_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(e) = session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &session_id, query_project_id(&query).as_deref())
+    {
+        return response;
     }
     match attachments::list_session_attachments(&attachments::attachments_root(), &session_id) {
         Ok(items) => {
@@ -246,6 +275,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
@@ -312,6 +342,7 @@ mod tests {
     #[tokio::test]
     async fn upload_download_list_and_validation_flow() {
         let tmp = TempDir::new("att-api");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("att-api").await;
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-{}", Uuid::new_v4().simple());
         seed_session(&tmp, &sid);
@@ -495,6 +526,7 @@ mod tests {
     #[tokio::test]
     async fn upload_over_20mb_returns_413_json() {
         let tmp = TempDir::new("att-api-big");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("att-api").await;
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-big-{}", Uuid::new_v4().simple());
         seed_session(&tmp, &sid);
@@ -525,6 +557,7 @@ mod tests {
     #[tokio::test]
     async fn upload_requires_existing_session_and_rejects_dangerous_types() {
         let tmp = TempDir::new("att-api-sec");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("att-api").await;
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-sec-{}", Uuid::new_v4().simple());
         let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
@@ -582,6 +615,7 @@ mod tests {
     #[tokio::test]
     async fn upload_after_delete_or_tombstone_does_not_recreate_directory() {
         let tmp = TempDir::new("att-api-delete-race");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("att-api").await;
         let state = make_state(&tmp);
         let app = crate::web::router(Arc::clone(&state));
         let sid = format!("w1bc-att-del-{}", Uuid::new_v4().simple());
@@ -663,6 +697,7 @@ mod tests {
     #[tokio::test]
     async fn raster_images_are_inline_legacy_active_types_force_attachment() {
         let tmp = TempDir::new("att-api-inline");
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("att-api").await;
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-inl-{}", Uuid::new_v4().simple());
         seed_session(&tmp, &sid);

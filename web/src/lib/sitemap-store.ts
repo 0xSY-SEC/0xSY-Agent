@@ -2,7 +2,13 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { fetchSitemapDetail, SITEMAP_AI_PROMPT, type SitemapNode, type SitemapNodeDetail } from "./sitemap";
+import {
+  fetchSitemapDetail,
+  SITEMAP_AI_PROMPT,
+  type SitemapDetailScope,
+  type SitemapNode,
+  type SitemapNodeDetail,
+} from "./sitemap";
 import { buildNodeReferenceMarkdown, sitemapRefFileName } from "./sitemap-layout";
 import { copyText } from "./utils";
 
@@ -328,6 +334,7 @@ export async function sendSitemapNodesToAi(
   nodes: SitemapNode[],
   presetDetail?: { nodeId: string; detail: SitemapNodeDetail } | null,
   signal?: AbortSignal,
+  scope?: SitemapDetailScope,
 ): Promise<"handoff" | "clipboard"> {
   const usable = nodes.filter((n) => Boolean(n?.id));
   const list = usable.length > 0 ? usable.slice(0, 20) : [];
@@ -336,7 +343,7 @@ export async function sendSitemapNodesToAi(
   const details = await Promise.all(
     list.slice(0, 12).map((node) => {
       if (presetDetail && presetDetail.nodeId === node.id) return Promise.resolve(presetDetail.detail);
-      return fetchSitemapDetail(node.id, signal).catch(() => null);
+      return fetchSitemapDetail(node.id, signal, scope).catch(() => null);
     }),
   );
   const aligned: Array<SitemapNodeDetail | null> = list.map((_, i) => details[i] ?? null);

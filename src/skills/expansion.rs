@@ -144,6 +144,17 @@ impl EmbeddedShellPolicy {
         })
     }
 
+    /// Build the policy from explicit parts (used by CLI slash expansion, whose confirmation
+    /// channel is deliberately fail-closed instead of the interactive tool prompter).
+    pub fn from_parts(
+        permissions: Arc<PermissionChecker>,
+        prompter: Arc<dyn PermissionPrompter>,
+        hooks: Arc<HookRunner>,
+        tool_ctx: ToolContext,
+    ) -> Self {
+        Self { permissions, prompter, hooks, tool_ctx }
+    }
+
     async fn authorize(&self, command: &str) -> Result<(), String> {
         let bash = crate::tools::bash::BashTool::new();
         let input = serde_json::json!({ "command": command });
@@ -253,6 +264,19 @@ pub async fn expand_slash_command_with_traffic(
     input: &str,
     traffic: Option<&ShellTraffic>,
 ) -> Option<String> {
+    expand_slash_command_guarded(skills, cwd, input, traffic, None).await
+}
+
+/// Like [`expand_slash_command_with_traffic`] but authorizes embedded shell commands through
+/// `policy` (bash permission rules, hooks, SRC red line, dangerous-operation gate and the
+/// caller's confirmation prompter), matching the model-invoked `skill` tool path.
+pub async fn expand_slash_command_guarded(
+    skills: &SkillRegistry,
+    cwd: &Path,
+    input: &str,
+    traffic: Option<&ShellTraffic>,
+    policy: Option<&EmbeddedShellPolicy>,
+) -> Option<String> {
     if let Some((name, args)) = parse_slash_invocation(input)
         && let Some(skill) = skills.get(name)
         && skill.user_invocable
@@ -264,7 +288,7 @@ pub async fn expand_slash_command_with_traffic(
             return Some(fork_slash_notice(skill, args));
         }
         let args = (!args.is_empty()).then_some(args);
-        let mut expanded = expand_skill_with_shell_with_traffic(skill, args, cwd, traffic).await;
+        let mut expanded = expand_skill_with_shell_guarded(skill, args, cwd, traffic, policy).await;
         if skill.context == SkillContext::Inline
             && let Some(note) = invalid_effort_note(skill)
         {
@@ -276,6 +300,32 @@ pub async fn expand_slash_command_with_traffic(
         return crate::mcp::slash::try_expand(input).await;
     }
     None
+}
+
+/// Expand a CLI user slash invocation with the same permission/hook/SRC/scope checks as a
+/// model `skill` call. The CLI has no interactive approval channel for slash commands, so any
+/// embedded command that would require confirmation is denied with the prompter's reason.
+pub async fn expand_cli_slash_command(ctx: &AgentContext, input: &str) -> Option<String> {
+    if !input.trim_start().starts_with('/') {
+        return None;
+    }
+    let env = ctx.execution_env();
+    let traffic = crate::tools::bash::shell_traffic_from_ctx(&env.tool_ctx);
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(crate::permissions::DenyPrompter);
+    let policy = EmbeddedShellPolicy::from_parts(
+        Arc::clone(&env.permissions),
+        prompter,
+        Arc::clone(&env.hooks),
+        env.tool_ctx.clone(),
+    );
+    expand_slash_command_guarded(
+        &ctx.skills,
+        &ctx.cwd,
+        input,
+        traffic.as_ref(),
+        Some(&policy),
+    )
+    .await
 }
 
 /// Notice returned instead of an inline expansion when a slash command names a
@@ -798,6 +848,35 @@ async fn run_shell_embedding(
     {
         return format!("[shell command blocked: {reason}]");
     }
+    // Match the bash tool: when a policy carries a ToolContext with an enforced scope,
+    // make sure the embedded command still gets a scope-enforcing proxy handle (and thus the
+    // real injected port). If the caller passed a handle without the scope, attach it; if
+    // no handle was passed at all, build one from the policy's ToolContext.
+    let owned_traffic = match (traffic, policy) {
+        (None, Some(policy))
+            if policy
+                .tool_ctx
+                .scope()
+                .is_some_and(|scope| scope.is_enforced()) =>
+        {
+            crate::tools::bash::shell_traffic_from_ctx(&policy.tool_ctx)
+        }
+        (Some(t), Some(policy))
+            if !t.config.scope.as_ref().is_some_and(|scope| scope.is_enforced()) =>
+        {
+            policy
+                .tool_ctx
+                .scope()
+                .filter(|scope| scope.is_enforced())
+                .map(|scope| {
+                    let mut scoped = t.clone();
+                    scoped.config.scope = Some(scope);
+                    scoped
+                })
+        }
+        _ => None,
+    };
+    let traffic = owned_traffic.as_ref().or(traffic);
     match run_embedded_shell_with_args(command, cwd, timeout, args, traffic).await {
         Ok(stdout) => {
             let mut output = stdout;
@@ -861,6 +940,20 @@ async fn run_embedded_shell(
     run_embedded_shell_with_args(command, cwd, timeout, None, None).await
 }
 
+async fn start_embedded_proxy(traffic: Option<&ShellTraffic>) -> Result<Option<TrafficProxy>, String> {
+    match traffic {
+        Some(t) => match t.start_proxy().await {
+            Some(p) => Ok(Some(p)),
+            None if crate::tools::bash::scope_proxy_required(traffic) => Err(
+                "[shell command blocked: blocked by project scope: scope-enforcing proxy failed to start; refusing to run command unproxied]"
+                    .to_string(),
+            ),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
 async fn run_embedded_shell_with_args(
     command: &str,
     cwd: &Path,
@@ -868,29 +961,33 @@ async fn run_embedded_shell_with_args(
     args: Option<&str>,
     traffic: Option<&ShellTraffic>,
 ) -> Result<String, String> {
-    // Align with `src/tools/bash.rs`:
-    // 1. Project scope hard gate on the command text (URLs, schemeless targets, proxy
-    //    stripping) before anything is spawned.
-    if let Some(scope) = traffic.and_then(|t| t.config.scope.as_ref()).filter(|s| s.is_enforced())
-        && let Err(e) = scope.check_bash_command(command)
+    // Align with `src/tools/bash.rs`: start the per-command proxy BEFORE the scope check so
+    // the checker receives the exact loopback port injected into the child, then pass the
+    // project working directory so relative targets are resolved like a direct bash call.
+    let proxy = start_embedded_proxy(traffic).await?;
+    run_embedded_shell_with_proxy(command, cwd, timeout, args, traffic, proxy).await
+}
+
+async fn run_embedded_shell_with_proxy(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    args: Option<&str>,
+    traffic: Option<&ShellTraffic>,
+    proxy: Option<TrafficProxy>,
+) -> Result<String, String> {
+    if let Some(scope) = traffic
+        .and_then(|t| t.config.scope.as_ref())
+        .filter(|s| s.is_enforced())
     {
-        return Err(format!("[shell command blocked: blocked by project scope: {e}]"));
-    }
-    // 2. When the scope-enforcing proxy is mandatory it must start; never run the command
-    //    unproxied (fail closed), exactly like the `bash` tool.
-    let proxy = match traffic {
-        Some(t) => match t.start_proxy().await {
-            Some(p) => Some(p),
-            None if crate::tools::bash::scope_proxy_required(traffic) => {
-                return Err(
-                    "[shell command blocked: blocked by project scope: scope-enforcing proxy failed to start; refusing to run command unproxied]"
-                        .to_string(),
-                );
+        let proxy_port = proxy.as_ref().map(|p| p.addr().port());
+        if let Err(e) = scope.check_bash_command_with_context(command, proxy_port, Some(cwd)) {
+            if let Some(p) = proxy {
+                p.shutdown().await;
             }
-            None => None,
-        },
-        None => None,
-    };
+            return Err(format!("[shell command blocked: blocked by project scope: {e}]"));
+        }
+    }
     let mut cmd = shell_command(command, cwd, args, proxy.as_ref());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -1524,4 +1621,133 @@ api[!`printenv ANTHROPIC_API_KEY || true`]",
         assert_eq!(s.url, format!("http://{upstream}/from-skill"));
         assert_eq!(s.status, Some(200));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_embed_scope_uses_project_cwd_for_relative_targets() {
+        use crate::scope::ScopePolicy;
+        use crate::traffic::proxy::ShellTraffic;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let dir = TempDir::new("skill-scope-cwd");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("wget");
+        std::fs::write(&stub, "#!/bin/sh\necho stub-wget-ok\n").unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+        std::fs::write(dir.path().join("targets.txt"), "https://example.com/\n").unwrap();
+        std::fs::write(dir.path().join("evil.txt"), "https://evil.test/\n").unwrap();
+
+        let scope = Arc::new(ScopePolicy {
+            domains: vec!["example.com".to_string()],
+            ..ScopePolicy::default()
+        });
+        let traffic = ShellTraffic::from_scope(Arc::clone(&scope), Some("main"), Some("s"), Some("p"));
+
+        // Sanity: without the project cwd the relative target-list file cannot be verified.
+        assert!(
+            scope.check_bash_command("./bin/wget -i targets.txt").is_err(),
+            "old context-less check must reject relative target list"
+        );
+
+        // With the project cwd supplied, the in-scope relative list is read and allowed.
+        let ok = skill_with("Out: !`./bin/wget -i targets.txt`");
+        let expanded =
+            expand_skill_with_shell_with_traffic(&ok, None, dir.path(), Some(&traffic)).await;
+        assert_eq!(expanded, "Out: stub-wget-ok");
+
+        // A relative list inside the project cwd containing an out-of-scope URL is rejected.
+        let bad = skill_with("Out: !`./bin/wget -i evil.txt`");
+        let expanded =
+            expand_skill_with_shell_with_traffic(&bad, None, dir.path(), Some(&traffic)).await;
+        assert!(expanded.contains("blocked by project scope"), "{expanded}");
+
+        // Same check via the slash-command guarded path used by CLI/Web.
+        let mut skill = skill_with("Slash: !`./bin/wget -i targets.txt`");
+        skill.name = "scoped".into();
+        let registry = SkillRegistry::from_skills(vec![skill]);
+        let expanded = expand_slash_command_guarded(
+            &registry,
+            dir.path(),
+            "/scoped",
+            Some(&traffic),
+            None,
+        )
+        .await
+        .expect("slash expansion");
+        assert!(expanded.contains("Slash: stub-wget-ok"), "{expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_embed_scope_uses_injected_proxy_port() {
+        use crate::scope::ScopePolicy;
+        use crate::traffic::proxy::ShellTraffic;
+        use std::sync::Arc;
+
+        let dir = TempDir::new("skill-scope-port");
+        let scope = Arc::new(ScopePolicy {
+            domains: vec!["example.com".to_string()],
+            ..ScopePolicy::default()
+        });
+        let traffic = ShellTraffic::from_scope(Arc::clone(&scope), Some("main"), Some("s"), Some("p"));
+
+        // The started per-command proxy's real port is the only loopback proxy port allowed.
+        let proxy = start_embedded_proxy(Some(&traffic))
+            .await
+            .expect("proxy start must not fail")
+            .expect("scope-only traffic starts a proxy");
+        let port = proxy.addr().port();
+        let command = format!(
+            "export http_proxy=http://127.0.0.1:{port}; echo proxy-port-ok"
+        );
+        assert!(
+            scope.check_bash_command(&command).is_err(),
+            "without the injected port this command must be rejected"
+        );
+        let output = run_embedded_shell_with_proxy(
+            &command,
+            dir.path(),
+            Duration::from_secs(5),
+            None,
+            Some(&traffic),
+            Some(proxy),
+        )
+        .await
+        .expect("matching injected proxy port must be allowed");
+        assert_eq!(output, "proxy-port-ok");
+
+        // A different loopback port (e.g. another local proxy) is rejected before execution.
+        let proxy2 = start_embedded_proxy(Some(&traffic))
+            .await
+            .expect("proxy start must not fail")
+            .expect("scope-only traffic starts a proxy");
+        let port2 = proxy2.addr().port();
+        let wrong = if port2 == u16::MAX { port2 - 1 } else { port2 + 1 };
+        let bad_command = format!(
+            "export http_proxy=http://127.0.0.1:{wrong}; touch pwned-proxy-port; echo should-not-run"
+        );
+        let err = run_embedded_shell_with_proxy(
+            &bad_command,
+            dir.path(),
+            Duration::from_secs(5),
+            None,
+            Some(&traffic),
+            Some(proxy2),
+        )
+        .await
+        .expect_err("non-injected loopback port must be rejected");
+        assert!(err.contains("blocked by project scope"), "{err}");
+        assert!(!dir.path().join("pwned-proxy-port").exists());
+
+        // Normal in-scope commands through the public expansion path are not blocked.
+        let normal = skill_with("Out: !`echo embedded-normal`");
+        let expanded =
+            expand_skill_with_shell_with_traffic(&normal, None, dir.path(), Some(&traffic)).await;
+        assert_eq!(expanded, "Out: embedded-normal");
+    }
+
 }

@@ -164,8 +164,26 @@ async fn list_tasks(
 
     let kind_filter = query.get("kind").map(|s| s.trim()).filter(|s| !s.is_empty());
     let status_filter = query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
-    let session_filter = query.get("session_id").map(|s| s.trim()).filter(|s| !s.is_empty());
-    let project_filter = query.get("project_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let raw_session_filter = query
+        .get("session_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw_project_filter = query
+        .get("project_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Unknown project / malformed session -> 400; a session that does not belong to the named
+    // project -> 403 (instead of silently returning an empty list).
+    let (project_filter, session_filter) = match super::api::validate_scope_filter(
+        &state,
+        raw_project_filter.as_deref(),
+        raw_session_filter.as_deref(),
+    ) {
+        Ok((project, session)) => (project, session),
+        Err(response) => return response,
+    };
+    let session_filter = session_filter.as_deref();
+    let project_filter = project_filter.as_deref();
 
     let tasks: Vec<Value> = rows
         .into_iter()
@@ -268,6 +286,76 @@ pub(crate) fn session_owner_matches(task: &TaskState, requested_session: Option<
     }
 }
 
+/// Optional ownership scope for the global task routes (`?project_id=` / `?session_id=`).
+/// Both filters are optional; when given the task must belong to that session / effective
+/// project (the same attribution shown by `GET /api/tasks`), otherwise the route answers
+/// `404 task not found` just like the session-scoped routes.
+#[derive(Debug, Default)]
+struct TaskOwnerScope {
+    session_id: Option<String>,
+    project_id: Option<String>,
+    unassigned: bool,
+}
+
+fn parse_task_owner_scope(
+    state: &WebState,
+    query: &HashMap<String, String>,
+    path_session: Option<&str>,
+) -> Result<TaskOwnerScope, Response> {
+    let raw_session = query
+        .get("session_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let raw_project = query
+        .get("project_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (project_id, session_id) = super::api::validate_scope_filter(
+        state,
+        raw_project.as_deref(),
+        raw_session.as_deref(),
+    )?;
+    let unassigned = match parse_query_bool(query, "unassigned") {
+        Ok(value) => value,
+        Err(message) => return Err(json_error(StatusCode::BAD_REQUEST, message)),
+    };
+    if let (Some(sid), Some(pid)) = (path_session, project_id.as_deref())
+        && let Err(response) = super::api::validate_session_project_scope(state, sid, Some(pid))
+    {
+        return Err(response);
+    }
+    if project_id.is_none() && session_id.is_none() && path_session.is_none() && !unassigned {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "project_id or session_id is required",
+        ));
+    }
+    Ok(TaskOwnerScope {
+        session_id,
+        project_id,
+        unassigned,
+    })
+}
+
+fn task_owner_matches(state: &WebState, task: &TaskState, scope: &TaskOwnerScope) -> bool {
+    if let Some(session_id) = scope.session_id.as_deref()
+        && !session_owner_matches(task, Some(session_id))
+    {
+        return false;
+    }
+    let effective = task_project_id(state, task, task.session_id.as_deref());
+    if scope.unassigned {
+        if effective.is_some() {
+            return false;
+        }
+    } else if let Some(project_id) = scope.project_id.as_deref()
+        && effective.as_deref() != Some(project_id)
+    {
+        return false;
+    }
+    true
+}
+
 fn parse_offset(query: &HashMap<String, String>) -> Result<u64, String> {
     match query.get("offset").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => Ok(0),
@@ -309,8 +397,15 @@ async fn task_output_response(
         Ok(offset) => offset,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
+    let scope = match parse_task_owner_scope(state, query, requested_session) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let owned = |task: &TaskState| {
+        session_owner_matches(task, requested_session) && task_owner_matches(state, task, &scope)
+    };
     if let Some(found) = find_task_in_slots(state, task_id) {
-        if !session_owner_matches(&found.task, requested_session) {
+        if !owned(&found.task) {
             return json_error(StatusCode::NOT_FOUND, "task not found");
         }
         if found.task.kind == TaskKind::Bash {
@@ -345,7 +440,7 @@ async fn task_output_response(
     let Some(task) = find_historical_task(task_id) else {
         return json_error(StatusCode::NOT_FOUND, "task not found");
     };
-    if !session_owner_matches(&task, requested_session) {
+    if !owned(&task) {
         return json_error(StatusCode::NOT_FOUND, "task not found");
     }
     let slice = read_bash_log_once(&task, offset, DEFAULT_BASH_LIMIT_BYTES);
@@ -361,17 +456,28 @@ async fn task_output_response(
 async fn stop_task(
     State(state): State<Arc<WebState>>,
     Path(task_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !is_valid_task_id(&task_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid task id");
     }
+    let scope = match parse_task_owner_scope(&state, &query, None) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
     let Some(found) = find_task_in_slots(&state, &task_id) else {
-        if find_historical_task(&task_id).is_some() {
+        if let Some(task) = find_historical_task(&task_id) {
+            if !task_owner_matches(&state, &task, &scope) {
+                return json_error(StatusCode::NOT_FOUND, "task not found");
+            }
             // Persisted-only tasks have no live monitor/process in this server process.
             return json_error(StatusCode::CONFLICT, "task is not running");
         }
         return json_error(StatusCode::NOT_FOUND, "task not found");
     };
+    if !task_owner_matches(&state, &found.task, &scope) {
+        return json_error(StatusCode::NOT_FOUND, "task not found");
+    }
     let was_running = !found.task.status.is_terminal();
     if let Some(flag) = &found.task.cancel_flag {
         flag.store(true, Ordering::SeqCst);
@@ -407,16 +513,21 @@ mod tests {
         state: Arc<WebState>,
         app: Router,
         bash_ids: Vec<String>,
+        /// Isolates `$OXSY_HOME` (`bash_tasks_dir()`) per test. Declared last so `Drop`
+        /// (which reads `bash_tasks_dir()`) runs while the isolated home is still active.
+        _home: crate::config::test_support::IsolatedOxsyHome,
     }
 
     impl TestEnv {
-        fn new() -> Self {
+        async fn new() -> Self {
+            let home = crate::config::test_support::IsolatedOxsyHome::new("tasks-api").await;
             let dir = TempDir::new("tasks-api");
             let cfg = Config {
                 model: "test-model".into(),
                 cwd: dir.path().to_path_buf(),
                 session_dir: Some(dir.path().join("sessions")),
                 traffic_persist: false,
+                sitemap_persist: false,
                 wait_background_on_end: false,
                 ..Config::default()
             };
@@ -428,7 +539,7 @@ mod tests {
                 None,
             ));
             let app = crate::web::router(Arc::clone(&state));
-            Self { dir, state, app, bash_ids: Vec::new() }
+            Self { dir, state, app, bash_ids: Vec::new(), _home: home }
         }
 
         fn track_bash(&mut self, id: &str) {
@@ -516,8 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_tasks_aggregates_slots_and_filters_kind_status_session() {
-        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
-        let mut env = TestEnv::new();
+        let mut env = TestEnv::new().await;
         let slot_a = insert_slot(&env.state, "sess-alpha");
         let slot_b = insert_slot(&env.state, "sess-beta");
 
@@ -629,8 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn output_and_stop_endpoints_behave_across_slots() {
-        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
-        let mut env = TestEnv::new();
+        let mut env = TestEnv::new().await;
         let slot_a = insert_slot(&env.state, "sess-out-a");
         let slot_b = insert_slot(&env.state, "sess-out-b");
 
@@ -638,12 +747,14 @@ mod tests {
         let mut agent = TaskState::new_agent("ag-out-agent", "agent out", "explore", "m", env.dir.path().join("ag.jsonl"));
         agent.status = TaskStatus::Completed;
         agent.result = Some("final report text".to_string());
+        agent.session_id = Some("sess-out-b".to_string());
         let flag = Arc::new(AtomicBool::new(false));
         slot_b.tasks.register(agent);
 
         let mut running_agent = TaskState::new_agent("ag-out-live", "agent live", "explore", "m", env.dir.path().join("ag2.jsonl"));
         running_agent.status = TaskStatus::Running;
         running_agent.cancel_flag = Some(Arc::clone(&flag));
+        running_agent.session_id = Some("sess-out-b".to_string());
         slot_b.tasks.register(running_agent);
 
         // Bash task in slot A with a real UTF-8 log file.
@@ -656,8 +767,10 @@ mod tests {
         slot_a.tasks.register(bt);
         env.track_bash("b-out-bash");
 
-        // Agent output.
-        let (status, body) = env.send("GET", "/api/tasks/ag-out-agent/output?offset=0").await;
+        // Agent output (global route requires an ownership scope).
+        let (status, body) = env
+            .send("GET", "/api/tasks/ag-out-agent/output?offset=0&session_id=sess-out-b")
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["text"], "final report text");
         assert_eq!(body["next_offset"], 0);
@@ -667,7 +780,9 @@ mod tests {
         // Bash output full then incremental from offset (alias route too).
         let first_line_len = "first line\n".len() as u64;
         let total_len = content.len() as u64;
-        let (status, full) = env.send("GET", "/api/tasks/b-out-bash/output?offset=0").await;
+        let (status, full) = env
+            .send("GET", "/api/tasks/b-out-bash/output?offset=0&session_id=sess-out-a")
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(full["text"], content);
         assert_eq!(full["next_offset"].as_u64().unwrap(), total_len);
@@ -684,38 +799,61 @@ mod tests {
         assert_eq!(inc["next_offset"].as_u64().unwrap(), total_len);
         assert_eq!(inc["eof"], true);
 
-        // Errors: 404, invalid offset 400, invalid task_id 400, invalid session_id 400.
+        // Errors: missing scope 400, 404, invalid offset 400, invalid task_id 400, invalid session_id 400.
         let (status, body) = env.send("GET", "/api/tasks/b-missing99/output").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = env
+            .send("GET", "/api/tasks/b-missing99/output?session_id=sess-out-a")
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, json!({"error": "task not found"}));
 
-        let (status, body) = env.send("GET", "/api/tasks/b-out-bash/output?offset=notanumber").await;
+        let (status, body) = env
+            .send(
+                "GET",
+                "/api/tasks/b-out-bash/output?offset=notanumber&session_id=sess-out-a",
+            )
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].is_string());
 
-        let (status, _) = env.send("GET", "/api/tasks/bad!id/output").await;
+        let (status, _) = env
+            .send("GET", "/api/tasks/bad!id/output?session_id=sess-out-a")
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, _) = env.send("GET", "/api/sessions/bad%24id/tasks/b-out-bash/output").await;
+        let (status, _) = env
+            .send("GET", "/api/sessions/bad%24id/tasks/b-out-bash/output")
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Agent stop via global endpoint.
-        let (status, body) = env.send("POST", "/api/tasks/ag-out-live/stop").await;
+        let (status, body) = env
+            .send("POST", "/api/tasks/ag-out-live/stop?session_id=sess-out-b")
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"ok": true, "was_running": true}));
         assert!(flag.load(Ordering::SeqCst));
         assert_eq!(slot_b.tasks.get("ag-out-live").unwrap().status, TaskStatus::Killed);
 
         // Second stop -> was_running false, still 200.
-        let (status, body) = env.send("POST", "/api/tasks/ag-out-live/stop").await;
+        let (status, body) = env
+            .send("POST", "/api/tasks/ag-out-live/stop?session_id=sess-out-b")
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"ok": true, "was_running": false}));
 
-        // Stop errors: unknown -> 404, bad task_id -> 400.
-        let (status, body) = env.send("POST", "/api/tasks/b-unknown-404/stop").await;
+        // Stop errors: unknown -> 404 (with scope); missing scope / bad task_id -> 400.
+        let (status, body) = env
+            .send("POST", "/api/tasks/b-unknown-404/stop?session_id=sess-out-a")
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, json!({"error": "task not found"}));
-        let (status, _) = env.send("POST", "/api/tasks/bad%24id/stop").await;
+        let (status, _) = env.send("POST", "/api/tasks/b-unknown-404/stop").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = env
+            .send("POST", "/api/tasks/bad%24id/stop?session_id=sess-out-a")
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Real background process in slot B stopped via global stop endpoint kills the OS process.
@@ -750,7 +888,9 @@ mod tests {
         env.track_bash(&real_id);
         let pid = slot_b.tasks.get(&real_id).unwrap().pid.unwrap();
 
-        let (status, body) = env.send("POST", &format!("/api/tasks/{real_id}/stop")).await;
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{real_id}/stop?session_id=sess-out-b"))
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"ok": true, "was_running": true}));
         assert_eq!(slot_b.tasks.get(&real_id).unwrap().status, TaskStatus::Killed);
@@ -783,6 +923,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             wait_background_on_end: false,
             ..Config::default()
         };
@@ -832,8 +973,7 @@ mod tests {
 
     #[tokio::test]
     async fn historical_task_output_and_stop_use_persisted_manifest_and_log() {
-        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
-        let mut env = TestEnv::new();
+        let mut env = TestEnv::new().await;
         let tasks_dir = crate::tasks::bash_tasks_dir();
         std::fs::create_dir_all(&tasks_dir).unwrap();
 
@@ -867,7 +1007,9 @@ mod tests {
         )
         .unwrap();
 
-        let (status, body) = env.send("GET", &format!("/api/tasks/{hist_id}/output?offset=0")).await;
+        let (status, body) = env
+            .send("GET", &format!("/api/tasks/{hist_id}/output?offset=0&session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["text"], "historical output\n中文第二行\n");
         assert_eq!(body["status"], "completed");
@@ -893,7 +1035,9 @@ mod tests {
         assert!(!other["tasks"].as_array().unwrap().iter().any(|r| r["id"] == hist_id));
 
         // Stopping a historical (non-running) task -> 409 "task is not running", not 404.
-        let (status, body) = env.send("POST", &format!("/api/tasks/{hist_id}/stop")).await;
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{hist_id}/stop?session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body, json!({"error": "task is not running"}));
 
@@ -909,10 +1053,13 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        // 2. Log file without manifest: still readable globally (200), never via a session route.
+        // 2. Log file without manifest: still readable globally via unassigned=true (200),
+        // never via a session route.
         let log_only_path = tasks_dir.join(format!("{log_id}.log"));
         std::fs::write(&log_only_path, "log only output\n").unwrap();
-        let (status, body) = env.send("GET", &format!("/api/tasks/{log_id}/output")).await;
+        let (status, body) = env
+            .send("GET", &format!("/api/tasks/{log_id}/output?unassigned=true"))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["text"], "log only output\n");
         assert_eq!(body["eof"], true);
@@ -920,7 +1067,9 @@ mod tests {
             .send("GET", &format!("/api/sessions/sess-hist/tasks/{log_id}/output"))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "task without session_id is global-only");
-        let (status, body) = env.send("POST", &format!("/api/tasks/{log_id}/stop")).await;
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{log_id}/stop?unassigned=true"))
+            .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body, json!({"error": "task is not running"}));
 
@@ -940,25 +1089,32 @@ mod tests {
             serde_json::to_vec(&running_manifest).unwrap(),
         )
         .unwrap();
-        let (status, body) = env.send("GET", &format!("/api/tasks/{running_id}/output")).await;
+        let (status, body) = env
+            .send("GET", &format!("/api/tasks/{running_id}/output?session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["text"], "partial\n");
         assert_eq!(body["status"], "failed");
         assert_eq!(body["eof"], true);
-        let (status, _) = env.send("POST", &format!("/api/tasks/{running_id}/stop")).await;
+        let (status, _) = env
+            .send("POST", &format!("/api/tasks/{running_id}/stop?session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::CONFLICT);
 
         // Unknown task still 404s on both routes.
-        let (status, _) = env.send("GET", &format!("/api/tasks/b-missing-{suffix}/output")).await;
+        let (status, _) = env
+            .send("GET", &format!("/api/tasks/b-missing-{suffix}/output?session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = env.send("POST", &format!("/api/tasks/b-missing-{suffix}/stop")).await;
+        let (status, _) = env
+            .send("POST", &format!("/api/tasks/b-missing-{suffix}/stop?session_id=sess-hist"))
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn session_scoped_output_requires_matching_task_session_id() {
-        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
-        let env = TestEnv::new();
+        let env = TestEnv::new().await;
         let slot_a = insert_slot(&env.state, "sess-owner-a");
         let log_path = env.dir.path().join("scoped.log");
         std::fs::write(&log_path, b"scoped output\n").unwrap();
@@ -984,15 +1140,19 @@ mod tests {
         let (status, _) = env
             .send("GET", "/api/tasks/b-scoped-owned/output")
             .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "global output route requires a scope");
+        let (status, _) = env
+            .send("GET", &format!("/api/tasks/b-scoped-owned/output?session_id=sess-owner-a"))
+            .await;
         assert_eq!(status, StatusCode::OK);
 
-        // Task without a session_id is readable only through the global route.
+        // Task without a session_id is readable only through the global route (as unassigned).
         let (status, _) = env
             .send("GET", "/api/sessions/sess-owner-a/tasks/b-scoped-orphan/output")
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, body) = env
-            .send("GET", "/api/tasks/b-scoped-orphan/output")
+            .send("GET", "/api/tasks/b-scoped-orphan/output?unassigned=true")
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["text"], "scoped output\n");
@@ -1000,7 +1160,7 @@ mod tests {
 
     #[tokio::test]
     async fn tasks_unassigned_filter_and_dangling_project_attribution() {
-        let env = TestEnv::new();
+        let env = TestEnv::new().await;
         let cwd = env.dir.path().to_string_lossy().into_owned();
         let project_a = env
             .state
@@ -1145,5 +1305,256 @@ mod tests {
             body["error"].as_str().is_some_and(|err| err.contains("unassigned")),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn global_task_routes_enforce_optional_session_and_project_scope() {
+        let env = TestEnv::new().await;
+        let cwd = env.dir.path().to_string_lossy().into_owned();
+        let project_a = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task Scope A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let project_b = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task Scope B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let save_meta = |id: &str, project_id: &str| {
+            let mut meta = crate::session_meta::SessionMeta::fresh(id, id, cwd.clone());
+            meta.project_id = Some(project_id.to_string());
+            crate::session_meta::save(&env.state.session_dir, &meta).unwrap();
+        };
+        save_meta("sess-scope-a", &project_a);
+        save_meta("sess-scope-b", &project_b);
+
+        let slot_a = insert_slot(&env.state, "sess-scope-a");
+        let slot_b = insert_slot(&env.state, "sess-scope-b");
+        let mut done = TaskState::new_agent(
+            "ag-scope-a",
+            "done task",
+            "explore",
+            "test-model",
+            env.dir.path().join("ag-scope-a.jsonl"),
+        );
+        done.session_id = Some("sess-scope-a".to_string());
+        done.status = TaskStatus::Completed;
+        done.result = Some("alpha output".to_string());
+        slot_a.tasks.register(done);
+        let flag_b = Arc::new(AtomicBool::new(false));
+        let mut live = TaskState::new_agent(
+            "ag-scope-b",
+            "live task",
+            "explore",
+            "test-model",
+            env.dir.path().join("ag-scope-b.jsonl"),
+        );
+        live.session_id = Some("sess-scope-b".to_string());
+        live.status = TaskStatus::Running;
+        live.cancel_flag = Some(Arc::clone(&flag_b));
+        slot_b.tasks.register(live);
+
+        // Output: matching scope (session, project, or both) is allowed.
+        for query in [
+            "session_id=sess-scope-a".to_string(),
+            format!("project_id={project_a}"),
+            format!("session_id=sess-scope-a&project_id={project_a}"),
+        ] {
+            let (status, body) = env
+                .send("GET", &format!("/api/tasks/ag-scope-a/output?{query}"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["text"], "alpha output", "{query}: {body}");
+        }
+        // Mismatched (but well-formed and existing) scope for a valid task answers 404
+        // `task not found` like the session routes.
+        for query in [
+            "session_id=sess-scope-b".to_string(),
+            format!("project_id={project_b}"),
+        ] {
+            let (status, body) = env
+                .send("GET", &format!("/api/tasks/ag-scope-a/output?{query}"))
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{query}: {body}");
+            assert_eq!(body["error"], "task not found", "{query}: {body}");
+        }
+        // Invalid identifiers are request errors: unknown project -> 400, conflicting
+        // session/project pair -> 403, missing scope -> 400.
+        let (status, body) = env
+            .send("GET", "/api/tasks/ag-scope-a/output?project_id=no-such-project")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = env
+            .send(
+                "GET",
+                &format!("/api/tasks/ag-scope-a/output?session_id=sess-scope-a&project_id={project_b}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = env.send("GET", "/api/tasks/ag-scope-a/output").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = env
+            .send("POST", "/api/tasks/ag-scope-b/stop")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // Invalid session_id filter -> 400.
+        let (status, _) = env
+            .send("GET", "/api/tasks/ag-scope-a/output?session_id=bad%24id")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Stop: mismatched scope -> 404 and the task is untouched.
+        let (status, body) = env
+            .send("POST", "/api/tasks/ag-scope-b/stop?session_id=sess-scope-a")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "task not found", "{body}");
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/ag-scope-b/stop?project_id={project_a}"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!flag_b.load(Ordering::SeqCst));
+        assert_eq!(slot_b.tasks.get("ag-scope-b").unwrap().status, TaskStatus::Running);
+        // Matching scope stops the task.
+        let (status, body) = env
+            .send(
+                "POST",
+                &format!("/api/tasks/ag-scope-b/stop?session_id=sess-scope-b&project_id={project_b}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true, "was_running": true}));
+        assert!(flag_b.load(Ordering::SeqCst));
+        assert_eq!(slot_b.tasks.get("ag-scope-b").unwrap().status, TaskStatus::Killed);
+        let (status, _) = env
+            .send("POST", "/api/tasks/ag-scope-b/stop?session_id=bad%24id")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Historical manifest: the same optional scope applies (project derived from session meta).
+        let tasks_dir = crate::tasks::bash_tasks_dir();
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let hist_id = format!("b-scope-hist-{suffix}");
+        std::fs::write(tasks_dir.join(format!("{hist_id}.log")), "hist scope output\n").unwrap();
+        let manifest = json!({
+            "id": hist_id,
+            "command": "echo hist",
+            "cwd": env.dir.path(),
+            "description": "hist",
+            "session_id": "sess-scope-a",
+            "project_id": null,
+            "start_time": 1_000u64,
+            "end_time": 2_000u64,
+            "duration_ms": 1_000u64,
+            "status": "completed",
+            "exit_code": 0
+        });
+        std::fs::write(
+            tasks_dir.join(format!("{hist_id}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let (status, body) = env
+            .send("GET", &format!("/api/tasks/{hist_id}/output?project_id={project_a}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "hist scope output\n");
+        let (status, _) = env
+            .send("GET", &format!("/api/tasks/{hist_id}/output?project_id={project_b}"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = env
+            .send("GET", &format!("/api/tasks/{hist_id}/output?session_id=sess-scope-b"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{hist_id}/stop?session_id=sess-scope-a"))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{hist_id}/stop?session_id=sess-scope-b"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = env
+            .send("POST", &format!("/api/tasks/{hist_id}/stop?project_id={project_b}"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "task not found", "{body}");
+    }
+
+    #[tokio::test]
+    async fn list_tasks_rejects_invalid_and_conflicting_scope_identifiers() {
+        let env = TestEnv::new().await;
+        let cwd = env.dir.path().to_string_lossy().into_owned();
+        let project_a = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task List A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        let project_b = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task List B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd),
+                scope: None,
+            })
+            .unwrap()
+            .id;
+        for (sid, pid) in [("sess-la", project_a.as_str()), ("sess-lb", project_b.as_str())] {
+            let mut meta = crate::session_meta::SessionMeta::fresh(
+                sid,
+                "task list scope session",
+                env.state.session_dir.to_string_lossy().into_owned(),
+            );
+            meta.project_id = Some(pid.to_string());
+            crate::session_meta::save(&env.state.session_dir, &meta).unwrap();
+        }
+
+        for (uri, expected) in [
+            ("/api/tasks?project_id=../evil".to_string(), StatusCode::BAD_REQUEST),
+            ("/api/tasks?project_id=no-such-project".to_string(), StatusCode::BAD_REQUEST),
+            ("/api/tasks?session_id=bad%24id".to_string(), StatusCode::BAD_REQUEST),
+            (
+                format!("/api/tasks?project_id={project_a}&session_id=sess-lb"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (status, body) = env.send("GET", &uri).await;
+            assert_eq!(status, expected, "{uri}: {body}");
+        }
+        for uri in [
+            format!("/api/tasks?project_id={project_a}"),
+            format!("/api/tasks?session_id=sess-lb"),
+            format!("/api/tasks?project_id={project_a}&session_id=sess-la"),
+        ] {
+            let (status, body) = env.send("GET", &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
     }
 }

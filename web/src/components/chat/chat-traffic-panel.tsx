@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ChatTrafficConnState } from "@/hooks/use-chat-traffic";
 import { useTrafficVulns } from "@/hooks/use-vulns";
 import { ApiError } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import {
   fetchTrafficDetail,
   formatBytes,
@@ -32,6 +33,7 @@ import {
   type TrafficSourceFilter,
   type TrafficSummary,
   trafficBodyBytes,
+  trafficEntryScope,
   trafficOwnerDotClass,
   trafficSourceBadgeClass,
   trafficSourceLabel,
@@ -45,12 +47,21 @@ import { groupVulnsByTraffic, type VulnRecord } from "@/lib/vulns";
 const DETAIL_CACHE_MAX = 50;
 /** Rows per page (matches TrafficTable) so 2000-entry captures stay light in the DOM. */
 const CHAT_TRAFFIC_PAGE_SIZE = 100;
+/** Grace after the last list change before a list-sourced selection missing from a resync is dropped. */
+const SELECTION_MISSING_GRACE_MS = 2500;
 
 export interface ChatTrafficPanelProps {
   sessionId: string | null;
+  /** Owning project of the active session (scopes vuln annotations + detail fetches). */
+  projectId?: string | null;
   entries: TrafficSummary[];
   connState: ChatTrafficConnState;
+  /** Backend error from the scoped traffic snapshot request (400/403 etc.). */
+  listError?: string | null;
   onClose: () => void;
+  /** Panel list scope: current session only, or all sessions in the active project. */
+  scope?: "session" | "all";
+  onScopeChange?: (scope: "session" | "all") => void;
   /** Add traffic packet report (+ safe full image) files and prefill composer draft; never auto-sends. */
   onSendToAgent?: (files: File[], draftPrompt: string) => void;
 }
@@ -184,8 +195,30 @@ const TrafficRow = React.memo(function TrafficRow({
   );
 });
 
-export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSendToAgent }: ChatTrafficPanelProps) {
-  const [scope, setScope] = React.useState<"session" | "all">("session");
+export function ChatTrafficPanel({
+  sessionId,
+  projectId = null,
+  entries,
+  connState,
+  listError = null,
+  onClose,
+  scope: scopeProp,
+  onScopeChange,
+  onSendToAgent,
+}: ChatTrafficPanelProps) {
+  const [scopeState, setScopeState] = React.useState<"session" | "all">("session");
+  const scope = scopeProp ?? scopeState;
+  const setScope = React.useCallback(
+    (next: "session" | "all") => {
+      if (onScopeChange) onScopeChange(next);
+      else setScopeState(next);
+    },
+    [onScopeChange],
+  );
+  const entriesRef = React.useRef(entries);
+  entriesRef.current = entries;
+  const projectIdRef = React.useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
   const [ownerFilter, setOwnerFilter] = React.useState("all");
   const [sourceFilter, setSourceFilter] = React.useState<TrafficSourceFilter>("all");
   const [query, setQuery] = React.useState("");
@@ -202,6 +235,9 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
 
   const detailAbortRef = React.useRef<AbortController | null>(null);
   const detailSeqRef = React.useRef(0);
+  const detailInFlightRef = React.useRef<{ id: number; silent: boolean } | null>(null);
+  /** True when the current selection came from the loaded list (not an out-of-list related link). */
+  const selectedFromListRef = React.useRef(false);
   const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
   const replaySeqRef = React.useRef(0);
 
@@ -220,6 +256,8 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     detailSeqRef.current += 1;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    detailInFlightRef.current = null;
+    selectedFromListRef.current = false;
     replaySeqRef.current += 1;
     setSelectedId(null);
     setDetail(null);
@@ -239,67 +277,114 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     resetSelection();
   }, [sessionId, resetSelection]);
 
-  const { items: vulnItems } = useTrafficVulns();
+  const { items: vulnItems, error: vulnError } = useTrafficVulns({
+    projectId,
+    sessionId: scope === "session" ? sessionId : null,
+  });
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
   const selectedVulns = selectedId !== null ? vulnsByTraffic.get(selectedId) : undefined;
 
   const loadDetail = React.useCallback(
     async (id: number, silent: boolean) => {
+      // Never let a background (silent) refresh abort the in-flight initial/non-silent load of the
+      // same entry; the initial response is authoritative and a silent failure keeps no error.
+      const inFlight = detailInFlightRef.current;
+      if (silent && inFlight && !inFlight.silent && inFlight.id === id) {
+        return;
+      }
       detailAbortRef.current?.abort();
       const controller = new AbortController();
       detailAbortRef.current = controller;
       const seq = ++detailSeqRef.current;
+      detailInFlightRef.current = { id, silent };
       if (!silent) {
         setDetailLoading(true);
         setDetailError(null);
       }
+      const summary = entriesRef.current.find((entry) => entry.id === id);
+      const requestedScope = summary
+        ? trafficEntryScope(summary)
+        : projectId
+          ? { project_id: projectId }
+          : sessionId
+            ? { session_id: sessionId }
+            : undefined;
+      const scopeForGuard = {
+        projectId: requestedScope?.project_id ?? null,
+        sessionId: requestedScope?.session_id ?? (summary ? null : sessionId),
+      };
       try {
-        const data = await fetchTrafficDetail(id, controller.signal);
+        const data = await fetchTrafficDetail(id, controller.signal, requestedScope);
         if (seq !== detailSeqRef.current || controller.signal.aborted) return;
         cacheDetail(data);
         setDetail(data);
         setDetailError(null);
       } catch (error) {
         if (controller.signal.aborted || seq !== detailSeqRef.current) return;
+        if (
+          isStaleScopeError(error, scopeForGuard, {
+            projectId: projectIdRef.current,
+            sessionId: scopeForGuard.sessionId,
+          })
+        ) {
+          return;
+        }
         if (!silent) {
           setDetail(null);
           setDetailError(errorMessage(error));
+        } else if (!detailCacheRef.current.has(id)) {
+          // Silent refresh failed with no cached fallback: surface the error instead of a blank pane.
+          setDetailError(errorMessage(error));
         }
       } finally {
-        if (seq === detailSeqRef.current && !controller.signal.aborted) setDetailLoading(false);
+        if (seq === detailSeqRef.current) {
+          detailInFlightRef.current = null;
+          if (!controller.signal.aborted) setDetailLoading(false);
+        }
       }
     },
-    [cacheDetail],
+    [cacheDetail, projectId, sessionId],
   );
 
   React.useEffect(() => {
     return () => {
       detailSeqRef.current += 1;
       detailAbortRef.current?.abort();
+      detailInFlightRef.current = null;
     };
   }, []);
-
-  // If the traffic list is cleared (e.g. SSE clear), clear the selection.
-  React.useEffect(() => {
-    if (selectedId !== null && entries.length === 0) {
-      resetSelection();
-    }
-  }, [entries, selectedId, resetSelection]);
 
   const selectedSummary = React.useMemo(
     () => (selectedId !== null ? (entries.find((e) => e.id === selectedId) ?? null) : null),
     [entries, selectedId],
   );
 
-  // If the selected row falls out of the current scope/filter, drop the stale detail pane.
+  // A `clear` SSE frame is also used for scoped deletes and lagged-stream resync (`clear` + a
+  // stream of per-entry `update` frames), so an empty/partial list is transient. Drop a
+  // list-sourced selection only after the selected entry stays absent for a grace period after
+  // the last list change. Out-of-list selections (related-traffic links) are kept until closed.
   React.useEffect(() => {
     if (selectedId === null) return;
     const inScope = entries.some(
       (e) => e.id === selectedId && (scope === "all" || !sessionId || e.session_id === sessionId),
     );
     if (inScope) return;
-    if (entries.length === 0) return;
-    resetSelection();
+    if (!selectedFromListRef.current) return;
+    if (entries.some((e) => e.id === selectedId)) {
+      // Present in the list but outside the active scope/filter: drop immediately.
+      resetSelection();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!selectedFromListRef.current) return;
+      const current = entriesRef.current;
+      const stillInScope = current.some(
+        (e) => e.id === selectedId && (scope === "all" || !sessionId || e.session_id === sessionId),
+      );
+      if (stillInScope || current.some((e) => e.id === selectedId)) return;
+      resetSelection();
+    }, SELECTION_MISSING_GRACE_MS);
+    return () => window.clearTimeout(timer);
   }, [entries, selectedId, sessionId, scope, resetSelection]);
   const prevSelectedKeyRef = React.useRef<string | null>(null);
   const selectedSignal = selectedSummary
@@ -322,6 +407,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     (id: number) => {
       replaySeqRef.current += 1;
       setReplaying(false);
+      selectedFromListRef.current = entriesRef.current.some((entry) => entry.id === id);
       setSelectedId(id);
       setReplayInfo(null);
       setTab("request");
@@ -344,7 +430,14 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     setReplaying(true);
     setReplayInfo(null);
     try {
-      const res = await replayTraffic({ id: detail.id, via: "reqwest" });
+      const projectId = detail.project_id?.trim();
+      const sessionId = detail.session_id?.trim();
+      const res = await replayTraffic({
+        id: detail.id,
+        via: "reqwest",
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      });
       if (token !== replaySeqRef.current) return;
       const ms = res.response.duration_ms !== null ? `${Math.round(res.response.duration_ms)} ms` : "—";
       const text = `重放 ${res.response.status} ${res.response.status_text || ""} · ${ms}`.trim();
@@ -576,6 +669,26 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           </div>
         </div>
       </div>
+
+      {listError ? (
+        <div
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          role="status"
+          data-testid="chat-traffic-list-error"
+        >
+          加载流量失败：{listError}
+        </div>
+      ) : null}
+
+      {vulnError ? (
+        <div
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          role="status"
+          data-testid="chat-traffic-vuln-error"
+        >
+          漏洞标注加载失败：{vulnError}
+        </div>
+      ) : null}
 
       <div
         className={cn("flex min-h-0 flex-col", selectedId !== null ? "h-[38%] shrink-0 border-b" : "min-h-0 flex-1")}

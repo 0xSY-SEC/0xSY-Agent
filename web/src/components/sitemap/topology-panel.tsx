@@ -143,7 +143,11 @@ function parseTopologyHello(raw: unknown): TopologyHello | null {
  * chat page's `useSessionEvents`) is registered for the session, its `topology` events feed the
  * store and no second SSE is opened here.
  */
-export function useSessionTopology(sessionId: string | null, live = true): UseSessionTopologyResult {
+export function useSessionTopology(
+  sessionId: string | null,
+  live = true,
+  projectId?: string | null,
+): UseSessionTopologyResult {
   const subscribe = React.useCallback((listener: () => void) => subscribeSessionTopologyStore(listener), []);
   const getSnapshot = React.useCallback(() => getSessionTopologySnapshot(sessionId), [sessionId]);
   const getServerSnapshot = React.useCallback(() => getSessionTopologySnapshot(null), []);
@@ -157,13 +161,13 @@ export function useSessionTopology(sessionId: string | null, live = true): UseSe
   // when `live` toggles or the SSE reconnects; `refresh()` forces an explicit reload.
   React.useEffect(() => {
     if (!sessionId) return;
-    void ensureSessionTopology(sessionId);
-  }, [sessionId]);
+    void ensureSessionTopology(sessionId, { projectId });
+  }, [sessionId, projectId]);
 
   const refresh = React.useCallback(() => {
     if (!sessionId) return;
-    void ensureSessionTopology(sessionId, { force: true });
-  }, [sessionId]);
+    void ensureSessionTopology(sessionId, { force: true, projectId });
+  }, [sessionId, projectId]);
 
   const providerCount = snapshot.providerCount;
 
@@ -195,6 +199,7 @@ export function useSessionTopology(sessionId: string | null, live = true): UseSe
         let reconnectImmediately = false;
         try {
           await openSessionEvents(activeSessionId, {
+            projectId,
             since: cursor.cursor,
             epoch: cursor.epoch,
             signal: controller.signal,
@@ -217,7 +222,7 @@ export function useSessionTopology(sessionId: string | null, live = true): UseSe
                   cursor.cursor = hello.lastSeq ?? 0;
                   cursor.cursorEpoch = hello.epoch ?? cursor.epoch;
                   resetTopologyEventSeq(activeSessionId);
-                  void ensureSessionTopology(activeSessionId, { force: true });
+                  void ensureSessionTopology(activeSessionId, { force: true, projectId });
                   reconnectImmediately = true;
                 } else {
                   if (cursor.cursorEpoch === null) cursor.cursorEpoch = hello.epoch ?? cursor.epoch;
@@ -270,7 +275,7 @@ export function useSessionTopology(sessionId: string | null, live = true): UseSe
       cancelled = true;
       controller.abort();
     };
-  }, [sessionId, live, providerCount]);
+  }, [sessionId, live, providerCount, projectId]);
 
   const loading = snapshot.loading || (sessionId !== null && !snapshot.loaded && !snapshot.error);
   const connected =
@@ -676,6 +681,7 @@ export function TopologyPanel({
     setManualPositions(EMPTY_MANUAL_POSITIONS);
     setSelectedNodeId(null);
     setFitSignal((signal) => signal + 1);
+    setFlowFitSignal((signal) => signal + 1);
     setFlowResetSignal((signal) => signal + 1);
   }, []);
 
@@ -707,6 +713,7 @@ export function TopologyPanel({
     setSelectedNodeId(null);
     setLegendOpen(false);
     setFitSignal((signal) => signal + 1);
+    setFlowFitSignal((signal) => signal + 1);
     setFlowResetSignal((signal) => signal + 1);
   }, [sessionId]);
 
@@ -749,6 +756,7 @@ export function TopologyPanel({
     prevFitKeyRef.current = key;
     if (!topology || nodeCount === 0) return;
     setFitSignal((signal) => signal + 1);
+    setFlowFitSignal((signal) => signal + 1);
     setFlowResetSignal((signal) => signal + 1);
   }, [sessionId, topology]);
 
@@ -968,6 +976,7 @@ export function TopologyPanel({
       // Old coordinates belong to the previous view's node set: clear them and refit the new layout.
       setManualPositions(EMPTY_MANUAL_POSITIONS);
       setFitSignal((signal) => signal + 1);
+      if (next === "flow") setFlowFitSignal((signal) => signal + 1);
       setFlowResetSignal((signal) => signal + 1);
     },
     [viewMode],
@@ -977,6 +986,7 @@ export function TopologyPanel({
     // Manual positions are stored per direction: toggling re-lays out only nodes the user has not
     // manually positioned in the target direction.
     setFitSignal((signal) => signal + 1);
+    setFlowFitSignal((signal) => signal + 1);
     setFlowResetSignal((signal) => signal + 1);
   }, []);
   const handleFitView = React.useCallback(() => {
@@ -986,6 +996,7 @@ export function TopologyPanel({
   const handleResetLayout = React.useCallback(() => {
     setManualPositions(EMPTY_MANUAL_POSITIONS);
     setFitSignal((signal) => signal + 1);
+    setFlowFitSignal((signal) => signal + 1);
     setFlowResetSignal((signal) => signal + 1);
   }, []);
 
@@ -1106,6 +1117,15 @@ export function TopologyPanel({
             className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-background/90 px-4 py-3 text-center text-xs text-muted-foreground shadow-sm"
           >
             当前类型筛选已隐藏全部节点
+          </div>
+        ) : null}
+        {state.error ? (
+          <div
+            data-testid="topology-refresh-error"
+            role="status"
+            className="pointer-events-none absolute top-3 left-1/2 z-10 w-[min(90%,28rem)] -translate-x-1/2 rounded-lg border border-destructive/30 bg-background/95 px-3 py-2 text-center text-[11px] break-all text-destructive shadow-sm"
+          >
+            拓扑刷新失败：{state.error}
           </div>
         ) : null}
       </>

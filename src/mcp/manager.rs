@@ -220,7 +220,12 @@ impl ManagerCore {
     /// Reconnect one server and update cached state. Returns `true` when connected, `false`
     /// when connection failed (entry `status` / `last_error` already updated). Does not touch
     /// `enabled`. Caller manages the `reconnecting` flag.
-    async fn reconnect_inner(&self, name: &str, config: &McpServerConfig) -> bool {
+    async fn reconnect_inner(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        manager_cwd: &std::path::Path,
+    ) -> bool {
         let old_client = {
             let mut servers = self.write_servers();
             match servers.iter_mut().find(|entry| entry.name == name) {
@@ -239,7 +244,7 @@ impl ManagerCore {
             old.close().await;
         }
 
-        match connect_data(name, config, self.timeout_ms).await {
+        match connect_data(name, config, self.timeout_ms, manager_cwd).await {
             Ok(data) => {
                 {
                     let mut servers = self.write_servers();
@@ -306,10 +311,23 @@ enum ConnectAttempt {
     Done(Result<ConnectedData, McpError>),
 }
 
-async fn connect_data(name: &str, config: &McpServerConfig, timeout_ms: u64) -> Result<ConnectedData, McpError> {
+fn fill_default_cwd(config: &mut McpServerConfig, manager_cwd: &std::path::Path) {
+    if config.cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()).is_none() {
+        config.cwd = Some(manager_cwd.to_string_lossy().into_owned());
+    }
+}
+
+async fn connect_data(
+    name: &str,
+    config: &McpServerConfig,
+    timeout_ms: u64,
+    manager_cwd: &std::path::Path,
+) -> Result<ConnectedData, McpError> {
     let started = Instant::now();
+    let mut effective = config.clone();
+    fill_default_cwd(&mut effective, manager_cwd);
     let work = async {
-        let client = Arc::new(McpClient::connect_config(config, timeout_ms).await?);
+        let client = Arc::new(McpClient::connect_config(&effective, timeout_ms).await?);
         let defs = client.list_tools().await?;
         let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(defs.len());
         let mut tool_infos = Vec::with_capacity(defs.len());
@@ -460,16 +478,26 @@ impl McpManager {
                 }
             })
             .collect();
+        let manager_cwd = cwd.clone().unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        });
+        let mut entries = entries;
+        for (_, config) in entries.iter_mut() {
+            fill_default_cwd(config, &manager_cwd);
+        }
         let futures: Vec<_> = entries
             .iter()
             .map(|(name, config)| {
                 let name = name.clone();
                 let config = config.clone();
+                let manager_cwd = manager_cwd.clone();
                 async move {
                     if config.disabled {
                         ConnectAttempt::Disabled
                     } else {
-                        ConnectAttempt::Done(connect_data(&name, &config, timeout_ms).await)
+                        ConnectAttempt::Done(
+                            connect_data(&name, &config, timeout_ms, &manager_cwd).await,
+                        )
                     }
                 }
             })
@@ -561,7 +589,7 @@ impl McpManager {
                 registry: Mutex::new(None),
                 last_probe_started: Mutex::new(None),
             }),
-            cwd: RwLock::new(cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))),
+            cwd: RwLock::new(manager_cwd),
         }
     }
 
@@ -848,7 +876,8 @@ impl McpManager {
         if reconnect_flag.swap(true, Ordering::SeqCst) {
             return self.status_info_for(name).await;
         }
-        self.core.reconnect_inner(name, &config).await;
+        let manager_cwd = self.cwd();
+        self.core.reconnect_inner(name, &config, &manager_cwd).await;
         reconnect_flag.store(false, Ordering::SeqCst);
         self.core.sync_server_tools(name, registry);
         self.status_info_for(name).await
@@ -906,7 +935,8 @@ impl McpManager {
             return self.status_info_for(name).await;
         }
 
-        match connect_data(name, &config, self.core.timeout_ms).await {
+        let manager_cwd = self.cwd();
+        match connect_data(name, &config, self.core.timeout_ms, &manager_cwd).await {
             Ok(data) => {
                 {
                     let mut servers = self.write_servers();
@@ -1037,9 +1067,11 @@ impl McpManager {
     async fn apply_config_to_server(
         &self,
         name: &str,
-        config: McpServerConfig,
+        mut config: McpServerConfig,
         registry: &ToolRegistry,
     ) -> Result<(), String> {
+        let manager_cwd = self.cwd();
+        fill_default_cwd(&mut config, &manager_cwd);
         let (old_client, enabled) = {
             let mut servers = self.write_servers();
             let entry = servers
@@ -1069,7 +1101,7 @@ impl McpManager {
             return Ok(());
         }
 
-        match connect_data(name, &config, self.core.timeout_ms).await {
+        match connect_data(name, &config, self.core.timeout_ms, &manager_cwd).await {
             Ok(data) => {
                 let applied = {
                     let mut servers = self.write_servers();
@@ -1344,7 +1376,7 @@ async fn run_periodic_probes(core: &Arc<ManagerCore>, force: bool) {
                     };
                     refresh_flag.store(false, Ordering::SeqCst);
                     if should_try_reconnect && !reconnect_flag.swap(true, Ordering::SeqCst) {
-                        core.reconnect_inner(&name, &config).await;
+                        core.reconnect_inner(&name, &config, std::path::Path::new(".")).await;
                         core.sync_server_tools(&name, None);
                         reconnect_flag.store(false, Ordering::SeqCst);
                     }

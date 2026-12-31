@@ -217,6 +217,18 @@ function TaskActions({
         <ScrollText className="size-icon" aria-hidden="true" />
         日志/详情
       </Button>
+      <Link
+        href={`/logs?task_id=${encodeURIComponent(task.id)}&task_name=${encodeURIComponent(taskPrimaryText(task))}`}
+        prefetch={false}
+        onClick={(event) => event.stopPropagation()}
+        title="在日志中心查看该任务日志"
+        aria-label="在日志中心查看该任务日志"
+        data-testid={`task-log-center-link-${task.id}`}
+        className="inline-flex h-control-sm shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      >
+        <ExternalLink className="size-icon" aria-hidden="true" />
+        任务日志
+      </Link>
       <Button
         type="button"
         variant="ghost"

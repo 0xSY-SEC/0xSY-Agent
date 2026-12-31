@@ -3,7 +3,7 @@
 import { Loader2, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
-import { KeyValueEditor, type KeyValuePair, pairsToRecord, recordToPairs } from "@/components/mcp/key-value-editor";
+import { KeyValueEditor, type KeyValuePair, makeKeyValuePair } from "@/components/mcp/key-value-editor";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -20,12 +20,16 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError } from "@/lib/api";
 import {
+  buildMcpSecretCreate,
+  buildMcpSecretPatch,
   createMcpServer,
+  formatMcpError,
   getMcpServerConfig,
   type McpServerConfigPatch,
   type McpServerConfigPayload,
   type McpServerInfo,
   type McpServerStoredConfig,
+  mcpSecretRowsError,
   updateMcpServer,
 } from "@/lib/mcp-admin";
 import { errorMessage, isAbortError } from "@/lib/utils";
@@ -53,13 +57,6 @@ function parseArgsText(text: string): string[] {
     .filter(Boolean);
 }
 
-function sameRecord(a: Record<string, string>, b: Record<string, string>): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
-}
-
 function sameList(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
@@ -70,6 +67,7 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
   const [command, setCommand] = React.useState("");
   const [argsText, setArgsText] = React.useState("");
   const [url, setUrl] = React.useState("");
+  const [cwd, setCwd] = React.useState("");
   const [envPairs, setEnvPairs] = React.useState<KeyValuePair[]>([]);
   const [headerPairs, setHeaderPairs] = React.useState<KeyValuePair[]>([]);
   const [enabled, setEnabled] = React.useState(true);
@@ -94,6 +92,7 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
     setCommand("");
     setArgsText("");
     setUrl("");
+    setCwd("");
     setEnvPairs([]);
     setHeaderPairs([]);
     setEnabled(true);
@@ -118,8 +117,11 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
         setCommand(cfg.command);
         setArgsText(cfg.args.join("\n"));
         setUrl(cfg.url);
-        setEnvPairs(recordToPairs(cfg.env));
-        setHeaderPairs(recordToPairs(cfg.headers));
+        setCwd(cfg.cwd);
+        setEnvPairs(cfg.env.map((entry) => makeKeyValuePair(entry.name, "", { existing: true, isSet: entry.is_set })));
+        setHeaderPairs(
+          cfg.headers.map((entry) => makeKeyValuePair(entry.name, "", { existing: true, isSet: entry.is_set })),
+        );
         setEnabled(!cfg.disabled);
         setOriginal(cfg);
         setLoadingConfig(false);
@@ -144,10 +146,10 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
         errors.name = "名称需为 1–64 位字母、数字、_ 或 -，且不能包含连续 __";
       }
     }
-    const env = pairsToRecord(envPairs);
-    const headers = pairsToRecord(headerPairs);
-    if (env === null) errors.env = "环境变量存在未填写键名的行";
-    if (headers === null) errors.headers = "请求头存在未填写键名的行";
+    const envError = mcpSecretRowsError(envPairs);
+    const headersError = mcpSecretRowsError(headerPairs);
+    if (envError) errors.env = envError;
+    if (headersError) errors.headers = headersError;
 
     if (transport === "stdio") {
       if (!command.trim()) errors.command = "stdio 模式需填写启动命令";
@@ -166,6 +168,9 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
     try {
       const args = parseArgsText(argsText);
       const disabled = !enabled;
+      const trimmedCwd = cwd.trim();
+      const envCreate = buildMcpSecretCreate(envPairs);
+      const headersCreate = buildMcpSecretCreate(headerPairs);
       if (mode === "create") {
         const payload: McpServerConfigPayload =
           transport === "stdio"
@@ -174,14 +179,16 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
                 transport: "stdio",
                 command: command.trim(),
                 args,
-                ...(env && Object.keys(env).length > 0 ? { env } : {}),
+                ...(trimmedCwd ? { cwd: trimmedCwd } : {}),
+                ...(envCreate ? { env: envCreate } : {}),
                 disabled,
               }
             : {
                 name: trimmedName,
                 transport: "streamable-http",
                 url: url.trim(),
-                ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+                ...(trimmedCwd ? { cwd: trimmedCwd } : {}),
+                ...(headersCreate ? { headers: headersCreate } : {}),
                 disabled,
               };
         const created = await createMcpServer(payload);
@@ -194,18 +201,29 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
         const patch: McpServerConfigPatch = {};
         if (transport !== origTransport) patch.transport = transport;
         if (disabled !== original.disabled) patch.disabled = disabled;
+        if (trimmedCwd !== original.cwd.trim()) patch.cwd = trimmedCwd || null;
 
         if (transport === "stdio") {
           if (command.trim() !== original.command.trim()) patch.command = command.trim();
           if (!sameList(args, original.args)) patch.args = args;
-          if (env && !sameRecord(env, original.env)) patch.env = env;
-          if (origTransport !== "stdio" && original.url) patch.url = null;
+          const envPatch = buildMcpSecretPatch(original.env, envPairs);
+          if (envPatch !== undefined) patch.env = envPatch;
+          if (origTransport !== "stdio") {
+            if (original.url) patch.url = null;
+            // Drop HTTP-only fields (possibly containing secrets) from the stored config.
+            if (original.headers.length > 0) patch.headers = null;
+          }
         } else {
           if (url.trim() !== original.url.trim()) patch.url = url.trim();
-          if (headers && !sameRecord(headers, original.headers)) patch.headers = headers;
-          if (origTransport !== "streamable-http" && original.command) {
-            patch.command = null;
-            if (original.args.length > 0) patch.args = [];
+          const headersPatch = buildMcpSecretPatch(original.headers, headerPairs);
+          if (headersPatch !== undefined) patch.headers = headersPatch;
+          if (origTransport !== "streamable-http") {
+            if (original.command) {
+              patch.command = null;
+              if (original.args.length > 0) patch.args = [];
+            }
+            // Drop stdio-only env vars from the stored config.
+            if (original.env.length > 0) patch.env = null;
           }
         }
 
@@ -226,7 +244,7 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
       onOpenChange(false);
       await onSaved();
     } catch (error) {
-      const message = errorMessage(error);
+      const message = formatMcpError(error);
       setSubmitError(message);
       if (error instanceof ApiError && error.status === 409) {
         setFieldErrors((prev) => ({ ...prev, name: message }));
@@ -250,9 +268,7 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl" data-testid="mcp-server-form-dialog">
         <DialogHeader>
           <DialogTitle>{mode === "create" ? "新增 MCP 服务器" : "编辑 MCP 服务器"}</DialogTitle>
-          <DialogDescription>
-            保存后写入 settings.json 的 <code className="font-mono">mcp_servers</code> 并立即应用到当前服务，无需重启。
-          </DialogDescription>
+          <DialogDescription>保存后立即应用到当前服务，无需重启。</DialogDescription>
         </DialogHeader>
 
         {mode === "edit" && loadingConfig ? (
@@ -321,6 +337,22 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
               </Select>
             </div>
 
+            <div className="space-y-2">
+              <Label htmlFor="mcp-form-cwd">工作目录（cwd，可选）</Label>
+              <Input
+                id="mcp-form-cwd"
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                placeholder="留空使用平台工作目录"
+                disabled={formBusy}
+                className="font-mono"
+                data-testid="mcp-form-cwd"
+              />
+              <p className="text-xs text-muted-foreground">
+                启动该 MCP 服务器时使用的工作目录；不填写时使用平台的工作目录。
+              </p>
+            </div>
+
             {transport === "stdio" ? (
               <>
                 <div className="space-y-2">
@@ -361,8 +393,8 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
                   label="环境变量（env，可选）"
                   pairs={envPairs}
                   keyPlaceholder="KEY（例如 API_TOKEN）"
-                  valuePlaceholder="VALUE 或 ${ENV_NAME}"
-                  hint="支持 ${ENV_NAME} 引用进程环境变量；保存时会原样写入 settings.json。"
+                  valuePlaceholder="输入值"
+                  hint="已设置的值只显示「已设置」，留空保持不变，输入新值则覆盖，删除该行会清除。"
                   error={fieldErrors.env}
                   disabled={formBusy}
                   onChange={setEnvPairs}
@@ -395,8 +427,8 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
                   label="HTTP 请求头（headers，可选）"
                   pairs={headerPairs}
                   keyPlaceholder="Header 名，如 Authorization"
-                  valuePlaceholder={`Bearer \${MCP_TOKEN}`}
-                  hint={`Token 建议写成 \${ENV_NAME} 环境变量引用，避免明文落盘。`}
+                  valuePlaceholder="输入请求头值"
+                  hint="已设置的值只显示「已设置」，留空保持不变，输入新值则覆盖，删除该行会清除。"
                   error={fieldErrors.headers}
                   disabled={formBusy}
                   onChange={setHeaderPairs}

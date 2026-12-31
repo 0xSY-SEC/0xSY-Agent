@@ -134,6 +134,9 @@ pub struct ParentAgentState {
     pub agent_type: Option<String>,
     /// Web run id inherited by derived child contexts.
     pub run_id: Option<String>,
+    /// Background task id of the parent agent run (`None` for the main/synchronous agent);
+    /// carried into log records for tool calls, model calls and approvals.
+    pub task_id: Option<String>,
     /// Project display name inherited by derived child contexts (usage attribution).
     pub project_name: Option<String>,
     /// Session title inherited by derived child contexts (usage attribution).
@@ -194,6 +197,7 @@ impl ParentAgentState {
             usage_store: ctx.usage_store.clone(),
             agent_type: ctx.agent_type.clone(),
             run_id: ctx.run_id.clone(),
+            task_id: ctx.task_id.clone(),
             project_name: ctx.project_name.clone(),
             session_title: ctx.session_title.clone(),
             caller_id: Some(ctx.caller_id.clone()).filter(|id| !id.trim().is_empty()),
@@ -532,10 +536,11 @@ pub fn resolve_isolation(options: &SubagentOptions, def: &AgentDefinition) -> Op
 ///   optional model override.
 /// * **fork** — the parent's exact message history (plus placeholder `tool_result` blocks and
 ///   a fork directive, see [`build_fork_messages`]), the parent's system prompt
-///   byte-for-byte and the parent's exact tool array (an independent activation snapshot so
-///   `tool_search` state does not leak between parent and fork) so the request prefix
-///   matches the parent and shares its prompt cache. Model / provider always inherit the
-///   parent; the definition's tool filtering and model override are ignored.
+///   byte-for-byte and the parent's tool array filtered by the definition's `tools` /
+///   `disallowed_tools` (order preserved; independent activation snapshot so `tool_search`
+///   state does not leak between parent and fork). For definitions that allow every tool
+///   this equals the parent's exact array and shares its prompt cache. Model / provider
+///   always inherit the parent; the definition's model override is ignored.
 /// * **worktree** — `cwd` and `tool_ctx.cwd` point at the worktree and the system prompt
 ///   gains a short notice naming the worktree path and branch.
 #[allow(clippy::too_many_arguments)]
@@ -582,7 +587,7 @@ fn derive_child_context_for_run_inner(
         .unwrap_or_else(|| parent.cwd.clone());
     match context_mode {
         SubagentContextMode::Fork => {
-            derive_fork_child_context(parent, def, prompt, agent_id, cwd, worktree)
+            derive_fork_child_context(parent, def, prompt, agent_id, allowed_tools, cwd, worktree)
         }
         SubagentContextMode::Fresh => derive_fresh_child_context(
             parent,
@@ -611,19 +616,34 @@ fn derive_fresh_child_context(
     let model_limits = resolve_child_model_limits(parent, &model);
     // Child-only mid-run channel to the parent (ZCode `RespondToCoordinator` equivalent):
     // appended after the allowlist filter so every fresh child can send an update or answer
-    // a coordinator message without ending its task. Fork children intentionally keep the
-    // parent's exact tool array for prompt-cache identity.
+    // a coordinator message without ending its task. Fork children use the parent's tool
+    // array filtered by the agent definition (see `filter_parent_tools_for_fork`).
     let mut child_registry = filter_tools_for_agent_with_allowlist(&parent.tools, def, allowed_tools);
-    let agent_memory_root = def
+    // Only definitions whose tool set actually permits `memory` (an allowlist containing it,
+    // or `tools: All` without disallowing it) get the scoped agent-memory tool; a restricted
+    // profile that omits `memory` must not have it added implicitly.
+    let agent_memory_targets = def
         .memory
-        .filter(|_| !def.disallowed_tools.iter().any(|name| name == crate::tools::memory::MEMORY_TOOL_NAME))
-        .map(|scope| crate::memory::agent_memory_dir(scope.as_str(), &parent.cwd, &def.name));
-    if let Some(root) = &agent_memory_root {
-        // Custom-agent persistent memory is isolated to this profile's directory; replace
-        // the global user/project `memory` tool with the scoped variant (added even when the
-        // profile's tool allowlist omitted `memory`, matching ZCode's memory tool augmentation).
+        .filter(|_| def.allows_tool(crate::tools::memory::MEMORY_TOOL_NAME))
+        .map(|scope| {
+            let root = crate::memory::agent_memory_dir_for(
+                scope.as_str(),
+                &parent.cwd,
+                parent.tool_ctx.project_id.as_deref(),
+                &def.name,
+            );
+            let legacy = crate::memory::agent_memory_legacy_dir(scope.as_str(), &parent.cwd, &def.name);
+            let legacy = (legacy != root).then_some(legacy);
+            (root, legacy)
+        });
+    if let Some((root, legacy)) = &agent_memory_targets {
+        // Custom-agent persistent memory is isolated to this profile's project-scoped
+        // directory; replace the global user/project `memory` tool with the scoped variant.
         child_registry.remove(crate::tools::memory::MEMORY_TOOL_NAME);
-        child_registry.register(Arc::new(crate::tools::memory::AgentMemoryTool::new(root.clone())));
+        child_registry.register(Arc::new(crate::tools::memory::AgentMemoryTool::with_legacy(
+            root.clone(),
+            legacy.clone(),
+        )));
     }
     child_registry.register(Arc::new(crate::tools::RespondToParentTool::new()));
     let tools = Arc::new(child_registry);
@@ -648,8 +668,8 @@ fn derive_fresh_child_context(
     if let Some(worktree) = worktree {
         system_prompt.push_dynamic(worktree_notice(worktree));
     }
-    if let Some(root) = &agent_memory_root {
-        system_prompt.push_dynamic(crate::memory::agent_memory_prompt(root));
+    if let Some((root, legacy)) = &agent_memory_targets {
+        system_prompt.push_dynamic(crate::memory::agent_memory_prompt_for(root, legacy.as_deref()));
     }
     // A child whose filtered pool has `tool_search` (e.g. general-purpose) also learns which
     // deferred tools it can load.
@@ -741,18 +761,49 @@ fn derive_fresh_child_context(
 /// Derive a fork subagent: clone the parent's history, system prompt and exact tool
 /// registry, inherit model/provider/user context, and share permissions/hooks/compact
 /// settings (design doc §2.8).
+/// Build the fork child's tool registry: the parent's exact tool order, filtered by the
+/// agent definition's `tools` / `disallowed_tools` (and an optional skill allowlist). Order
+/// is preserved and the parent's deferred-tool activation state is carried over for kept
+/// tools, so the prompt-cache prefix stays stable for forks whose definition allows every
+/// tool (e.g. `general-purpose`). `agent` stays in the pool for such definitions and is
+/// still rejected by the depth guard in the `agent` tool (no nested agents).
+fn filter_parent_tools_for_fork(
+    parent_tools: &ToolRegistry,
+    def: &AgentDefinition,
+    allowed_tools: Option<&[String]>,
+) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    for tool in parent_tools.tools() {
+        let name = tool.name();
+        if !def.allows_tool(name) {
+            continue;
+        }
+        if let Some(allowlist) = allowed_tools
+            && !allowlist_allows(allowlist, name)
+        {
+            continue;
+        }
+        registry.register(Arc::clone(&tool));
+        if parent_tools.is_activated(name) {
+            registry.activate(name);
+        }
+    }
+    registry
+}
+
 fn derive_fork_child_context(
     parent: &ParentAgentState,
     def: &AgentDefinition,
     prompt: &str,
     agent_id: &str,
+    allowed_tools: Option<&[String]>,
     cwd: PathBuf,
     worktree: Option<&WorktreeIsolation>,
 ) -> AgentContext {
-    // Same tools in the same order and initial activation state keep the tool definitions
-    // prefix byte-identical to the parent's; a fresh registry with its own activation set
-    // keeps `tool_search` in the fork and the parent from leaking into each other.
-    let tools = Arc::new(parent.tools.clone_with_independent_activation());
+    // Same tools in the same order kept from the parent, minus tools the definition forbids;
+    // an independent activation set keeps `tool_search` state from leaking between parent
+    // and fork.
+    let tools = Arc::new(filter_parent_tools_for_fork(&parent.tools, def, allowed_tools));
     // Byte-for-byte parent system prompt; a fork role override is appended as a dynamic
     // section (the static cacheable prefix stays identical) and a worktree notice is only
     // appended when isolated.
@@ -1160,6 +1211,9 @@ struct LiveTranscriptWriter {
     tasks: Arc<TaskRegistry>,
     agent_id: String,
     generation: u64,
+    /// Owning chat session (dir + id) used to drop writes once the session was deleted.
+    session_dir: PathBuf,
+    session_id: String,
 }
 
 impl LiveTranscriptWriter {
@@ -1169,19 +1223,29 @@ impl LiveTranscriptWriter {
         tasks: Arc<TaskRegistry>,
         agent_id: &str,
         generation: u64,
+        session_dir: &Path,
+        session_id: &str,
     ) -> Self {
         let writer = Self {
             path,
             tasks,
             agent_id: agent_id.to_string(),
             generation,
+            session_dir: session_dir.to_path_buf(),
+            session_id: session_id.to_string(),
         };
         writer.write_full(initial);
         writer
     }
 
+    /// Whether the owning session has been deleted; late writes must not resurrect files.
+    fn session_deleted(&self) -> bool {
+        let sid = self.session_id.trim();
+        !sid.is_empty() && crate::session::session_looks_deleted(&self.session_dir, sid)
+    }
+
     fn write_full(&self, messages: &[MessageParam]) {
-        if !self.tasks.is_current_generation(&self.agent_id, self.generation) {
+        if !self.tasks.is_current_generation(&self.agent_id, self.generation) || self.session_deleted() {
             return;
         }
         if let Err(err) = write_transcript_jsonl(&self.path, messages) {
@@ -1198,7 +1262,7 @@ impl LiveTranscriptWriter {
     }
 
     fn append(&self, message: &MessageParam) {
-        if !self.tasks.is_current_generation(&self.agent_id, self.generation) {
+        if !self.tasks.is_current_generation(&self.agent_id, self.generation) || self.session_deleted() {
             return;
         }
         let mut line = match serde_json::to_string(message) {
@@ -2405,22 +2469,25 @@ async fn run_background_subagent(
 
         // Persist before the terminal transition: when the task becomes visible as
         // completed/failed/killed its transcript is already resumable. Guarded so a
-        // superseded runner never overwrites a newer run's files.
-        let _ = tasks.with_current_generation(&agent_id, generation, |_task| {
-            persist_transcript(
-                options.transcript_dir.as_deref(),
-                &agent_id,
-                &def,
-                &options,
-                &child,
-                &prompt,
-                status,
-                total_turns,
-                total_usage,
-                duration_ms,
-                kept_worktree.as_ref(),
-            )
-        });
+        // superseded runner never overwrites a newer run's files, and so a runner whose
+        // session was deleted while it was being cancelled cannot resurrect the transcript.
+        if !child_session_deleted(&child) {
+            let _ = tasks.with_current_generation(&agent_id, generation, |_task| {
+                persist_transcript(
+                    options.transcript_dir.as_deref(),
+                    &agent_id,
+                    &def,
+                    &options,
+                    &child,
+                    &prompt,
+                    status,
+                    total_turns,
+                    total_usage,
+                    duration_ms,
+                    kept_worktree.as_ref(),
+                )
+            });
+        }
 
         match tasks.finalize_agent_run(&agent_id, generation, terminal.clone(), !cancelled) {
             FinalizeOutcome::Applied(_) => {
@@ -2447,21 +2514,23 @@ async fn run_background_subagent(
                     tracing::warn!(task_id = %agent_id, "finishing with undrained messages preserved in the transcript");
                     // The messages just delivered must already be in the transcript when the
                     // task turns terminal, so persist once more before finishing.
-                    let _ = tasks.with_current_generation(&agent_id, generation, |_task| {
-                        persist_transcript(
-                            options.transcript_dir.as_deref(),
-                            &agent_id,
-                            &def,
-                            &options,
-                            &child,
-                            &prompt,
-                            status,
-                            total_turns,
-                            total_usage,
-                            duration_ms,
-                            kept_worktree.as_ref(),
-                        )
-                    });
+                    if !child_session_deleted(&child) {
+                        let _ = tasks.with_current_generation(&agent_id, generation, |_task| {
+                            persist_transcript(
+                                options.transcript_dir.as_deref(),
+                                &agent_id,
+                                &def,
+                                &options,
+                                &child,
+                                &prompt,
+                                status,
+                                total_turns,
+                                total_usage,
+                                duration_ms,
+                                kept_worktree.as_ref(),
+                            )
+                        });
+                    }
                     let _ = tasks.finalize_agent_run(&agent_id, generation, terminal, false);
                     return;
                 }
@@ -2563,6 +2632,8 @@ async fn execute_background_round(
         Arc::clone(ctx.tasks),
         ctx.agent_id,
         ctx.generation,
+        &child.session_dir,
+        &child.session_id,
     );
     let live_images: LiveToolImageMap = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let live_notify = Arc::new(Notify::new());
@@ -2735,9 +2806,16 @@ fn persist_transcript(
     Some(jsonl_path)
 }
 
+/// Whether the launching chat session of `child` no longer exists (deleted while this
+/// background runner was finishing). Late transcript/live writes must be dropped so a deleted
+/// session's files are never resurrected.
+fn child_session_deleted(child: &AgentContext) -> bool {
+    let sid = child.session_id.trim();
+    !sid.is_empty() && crate::session::session_looks_deleted(&child.session_dir, sid)
+}
+
 /// `Some(value)` as JSON for a non-blank string, otherwise JSON `null`.
-fn non_blank_json(value: Option<&str>) -> serde_json::Value {
-    value
+fn non_blank_json(value: Option<&str>) -> serde_json::Value {    value
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map_or(serde_json::Value::Null, |value| serde_json::Value::String(value.to_string()))
@@ -4301,20 +4379,31 @@ mod tests {
         );
         let snap = snapshot(&parent);
         let def = parse_agent_markdown(
-            "---\nname: memo-worker\nmemory: project\ntools: read\n---\nRemember project facts.\n",
+            "---\nname: memo-worker\nmemory: project\ntools: read, memory\n---\nRemember project facts.\n",
         )
         .unwrap();
         assert_eq!(def.memory, Some(AgentMemoryScope::Project));
         let child = derive_child_context(&snap, &def, "work", "a-mem");
         let names = tool_names(&child);
         assert_eq!(names, vec!["read", "memory", "respond_to_parent"], "{names:?}");
-        let expected_root = crate::memory::agent_memory_dir("project", dir.path(), "memo-worker");
+        let expected_root = crate::memory::agent_memory_dir_for("project", dir.path(), None, "memo-worker");
+        assert_eq!(expected_root, crate::memory::agent_memory_dir("project", dir.path(), "memo-worker"));
         assert_eq!(child.tool_ctx.cwd, dir.path());
         let rendered = child.system_prompt.render();
         assert!(rendered.contains("# Persistent Agent Memory"), "{rendered}");
         assert!(rendered.contains(&expected_root.display().to_string()), "{rendered}");
         assert!(rendered.contains("Use the `memory` tool"), "{rendered}");
         assert!(rendered.contains("Remember project facts."), "{rendered}");
+
+        // `memory:` frontmatter alone does not add the memory tool when the definition's
+        // `tools` allowlist omits `memory`.
+        let without_tool = parse_agent_markdown(
+            "---\nname: memo-worker\nmemory: project\ntools: read\n---\nBody.\n",
+        )
+        .unwrap();
+        let child_without = derive_child_context(&snap, &without_tool, "work", "a-mem0");
+        assert!(!tool_names(&child_without).contains(&"memory".to_string()));
+        assert!(!child_without.system_prompt.render().contains("# Persistent Agent Memory"));
 
         // Explicitly disallowing `memory` suppresses both the scoped tool and its prompt.
         let denied = parse_agent_markdown(
@@ -4324,6 +4413,190 @@ mod tests {
         let child_denied = derive_child_context(&snap, &denied, "work", "a-mem2");
         assert!(!tool_names(&child_denied).contains(&"memory".to_string()));
         assert!(!child_denied.system_prompt.render().contains("# Persistent Agent Memory"));
+    }
+
+    #[test]
+    fn fork_child_tools_respect_definition_restrictions_and_keep_order() {
+        use crate::agents::definition::parse_agent_markdown;
+        let dir = TempDir::new("fork-def-tools");
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut registry = fake_tool_registry();
+        registry.register(Arc::new(crate::agents::testing::NamedTool("browser")));
+        registry.register(Arc::new(crate::agents::testing::NamedTool("memory")));
+        let parent = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            registry,
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let parent_tools = tool_names(&parent);
+
+        // Restricted definition + fork: only the allowlisted tools survive, in parent order,
+        // and no forbidden tool or nested-agent entry remains.
+        let readonly = parse_agent_markdown(
+            "---\nname: ro-fork\ntools: read, glob, grep\ncontext: fork\n---\nRead only.\n",
+        )
+        .unwrap();
+        let child = derive_child_context_for_run(
+            &snap,
+            &readonly,
+            "work",
+            "a-fork-ro",
+            None,
+            None,
+            SubagentContextMode::Fork,
+            None,
+        );
+        let names = tool_names(&child);
+        assert_eq!(names, vec!["read", "glob", "grep"], "{names:?}");
+        for forbidden in ["bash", "write", "edit", "browser", "agent", "skill", "memory", "task_output"] {
+            assert!(!names.contains(&forbidden.to_string()), "forbidden tool {forbidden} leaked: {names:?}");
+        }
+        // Disallowed tool inside an otherwise allowed set is removed too.
+        let denied = parse_agent_markdown(
+            "---\nname: no-bash\ntools: read, bash, glob\ndisallowed_tools: bash\ncontext: fork\n---\nBody.\n",
+        )
+        .unwrap();
+        let child_denied = derive_child_context_for_run(
+            &snap,
+            &denied,
+            "work",
+            "a-fork-nb",
+            None,
+            None,
+            SubagentContextMode::Fork,
+            None,
+        );
+        assert_eq!(tool_names(&child_denied), vec!["read", "glob"]);
+
+        // A definition allowing all tools keeps the parent's exact tool order (prompt-cache
+        // prefix) and the depth guard still rejects nested agents.
+        let general = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let child_all = derive_child_context_for_run(
+            &snap,
+            &general,
+            "work",
+            "a-fork-all",
+            None,
+            None,
+            SubagentContextMode::Fork,
+            None,
+        );
+        assert_eq!(tool_names(&child_all), parent_tools);
+        assert!(tool_names(&child_all).contains(&"agent".to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_memory_is_isolated_per_project_and_reads_legacy_fallback() {
+        use crate::agents::definition::parse_agent_markdown;
+        let dir = TempDir::new("agent-memory-project-isolation");
+        let cwd = dir.path();
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let registry = || {
+            let mut r = fake_tool_registry();
+            r.register(Arc::new(crate::tools::memory::MemoryTool::new()));
+            r
+        };
+        let mut parent_a = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            registry(),
+            cwd,
+            AgentRegistry::with_user_dir(cwd, None),
+        );
+        parent_a.tool_ctx.project_id = Some("proj-iso-a".into());
+        let snap_a = snapshot(&parent_a);
+        let mut parent_b = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            registry(),
+            cwd,
+            AgentRegistry::with_user_dir(cwd, None),
+        );
+        parent_b.tool_ctx.project_id = Some("proj-iso-b".into());
+        let snap_b = snapshot(&parent_b);
+        let def = parse_agent_markdown(
+            "---\nname: memo-proj\nmemory: project\ntools: read, memory\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let dir_a = crate::memory::agent_memory_dir_for("project", cwd, Some("proj-iso-a"), "memo-proj");
+        let dir_b = crate::memory::agent_memory_dir_for("project", cwd, Some("proj-iso-b"), "memo-proj");
+        assert_ne!(dir_a, dir_b, "same cwd, different projects must use distinct agent memory dirs");
+
+        // Project A writes a memory via its scoped tool.
+        let child_a = derive_child_context(&snap_a, &def, "work", "a-mem-a");
+        let tool_a = child_a.tools.get("memory").expect("scoped memory tool");
+        let ctx_a = child_a.execution_env().tool_ctx;
+        let write_a = tool_a
+            .call(
+                json!({"action": "write", "name": "secret-a", "title": "Secret A", "description": "a", "content": "ONLY-PROJECT-A"}),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!write_a.is_error, "{}", write_a.content);
+        assert!(dir_a.join("secret-a.md").is_file());
+
+        // Project B cannot read or see Project A's memory.
+        let child_b = derive_child_context(&snap_b, &def, "work", "a-mem-b");
+        let tool_b = child_b.tools.get("memory").expect("scoped memory tool");
+        let ctx_b = child_b.execution_env().tool_ctx;
+        let read_b = tool_b
+            .call(json!({"action": "read", "filename": "secret-a"}), &ctx_b)
+            .await
+            .unwrap();
+        assert!(read_b.is_error, "{}", read_b.content);
+        assert!(!read_b.content.contains("ONLY-PROJECT-A"), "{}", read_b.content);
+        let list_b = tool_b.call(json!({"action": "list"}), &ctx_b).await.unwrap();
+        assert!(!list_b.content.contains("Secret A"), "{}", list_b.content);
+        assert!(!child_b.system_prompt.render().contains("Secret A"));
+        // Project A can still read its own memory.
+        let read_a = tool_a
+            .call(json!({"action": "read", "filename": "secret-a"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(!read_a.is_error, "{}", read_a.content);
+        assert_eq!(read_a.content, "ONLY-PROJECT-A");
+
+        // Legacy directory read-back: files written before project isolation stay readable
+        // when the new project-scoped directory has no memories yet, and are never deleted.
+        let legacy = crate::memory::agent_memory_legacy_dir("project", cwd, "memo-proj");
+        crate::memory::save_memory(&legacy, "legacy-fact", "Legacy Fact", "old", "project", "OLD-MEMORY")
+            .unwrap();
+        let mut parent_c = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            registry(),
+            cwd,
+            AgentRegistry::with_user_dir(cwd, None),
+        );
+        parent_c.tool_ctx.project_id = Some("proj-iso-c".into());
+        let snap_c = snapshot(&parent_c);
+        let child_c = derive_child_context(&snap_c, &def, "work", "a-mem-c");
+        let tool_c = child_c.tools.get("memory").expect("scoped memory tool");
+        let ctx_c = child_c.execution_env().tool_ctx;
+        let read_c = tool_c
+            .call(json!({"action": "read", "filename": "legacy-fact"}), &ctx_c)
+            .await
+            .unwrap();
+        assert!(!read_c.is_error, "{}", read_c.content);
+        assert_eq!(read_c.content, "OLD-MEMORY");
+        assert!(
+            child_c.system_prompt.render().contains("Legacy Fact"),
+            "legacy index must be visible in the prompt: {}",
+            child_c.system_prompt.render()
+        );
+        let write_c = tool_c
+            .call(
+                json!({"action": "write", "name": "new-fact", "title": "New Fact", "description": "new", "content": "NEW-MEMORY"}),
+                &ctx_c,
+            )
+            .await
+            .unwrap();
+        assert!(!write_c.is_error, "{}", write_c.content);
+        assert!(legacy.join("legacy-fact.md").is_file(), "legacy memory files must not be deleted");
+        let new_dir_c = crate::memory::agent_memory_dir_for("project", cwd, Some("proj-iso-c"), "memo-proj");
+        assert!(new_dir_c.join("new-fact.md").is_file());
+        assert!(!new_dir_c.join("legacy-fact.md").exists());
     }
     // ---------- background lifecycle: persistence ordering, resume metadata, late messages ----------
 
@@ -5424,6 +5697,8 @@ mod tests {
             Arc::clone(&tasks),
             "a-live-img",
             1,
+            dir.path(),
+            "",
         );
         writer.push(MessageParam::assistant("looking"));
         let images: LiveToolImageMap = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -5893,5 +6168,60 @@ mod tests {
             .unwrap();
         assert_eq!(state.status, TaskStatus::Completed);
         unregister_background_event_sink(session_id);
+    }
+
+    #[tokio::test]
+    async fn deleted_session_blocks_late_transcript_persistence() {
+        let dir = TempDir::new("deleted-session-transcript");
+        let session_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        // Store marker + a sibling session: this is an initialized session store.
+        std::fs::write(session_dir.join("projects.json"), "{}").unwrap();
+        std::fs::write(session_dir.join("other.jsonl"), "").unwrap();
+
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut child = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        child.session_dir = session_dir.clone();
+        child.session_id = "deleted-sess".to_string();
+        assert!(
+            child_session_deleted(&child),
+            "a session with no meta/transcript files in an initialized store counts as deleted"
+        );
+
+        // A session that still has its transcript is not treated as deleted.
+        std::fs::write(session_dir.join("deleted-sess.jsonl"), "").unwrap();
+        assert!(!child_session_deleted(&child));
+        std::fs::remove_file(session_dir.join("deleted-sess.jsonl")).unwrap();
+        assert!(child_session_deleted(&child));
+
+        // The live transcript writer must not (re)create files for the deleted session.
+        let path = dir.path().join("transcripts").join("agent-dead.jsonl");
+        let tasks = Arc::new(TaskRegistry::new());
+        let mut state = TaskState::new_agent(
+            "agent-dead",
+            "dead",
+            "general-purpose",
+            "test-model",
+            path.clone(),
+        );
+        state.status = TaskStatus::Running;
+        state.generation = 1;
+        tasks.register(state);
+        let mut writer = LiveTranscriptWriter::new(
+            path.clone(),
+            &[MessageParam::user("hi")],
+            Arc::clone(&tasks),
+            "agent-dead",
+            1,
+            &session_dir,
+            "deleted-sess",
+        );
+        writer.push(MessageParam::assistant("late"));
+        assert!(!path.exists(), "live writer must not write for a deleted session");
     }
 }

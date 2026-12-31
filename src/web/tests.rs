@@ -28,6 +28,7 @@ fn test_config(dir: &TempDir) -> Config {
         // Mirror `run_web`: web sessions never block `end_turn` on background tasks.
         wait_background_on_end: false,
         traffic_persist: false,
+        sitemap_persist: false,
         ..Config::default()
     }
 }
@@ -4533,20 +4534,20 @@ async fn project_delete_detaches_or_purges_scoped_data() {
     let (st, _, body) = send(app.clone(), delete_request(&format!("/api/projects/{project_a}?force=true"))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(state.projects.get(&project_a).is_none());
-    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
-    assert_eq!(body_json(&body)["total"], 0);
+    let (st, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "deleted project id is rejected: {body}");
     let (_, _, body) = send(app.clone(), get_request("/api/vulns")).await;
     assert_eq!(body_json(&body)["total"], 2, "records kept as unattributed");
-    let (_, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_a}"))).await;
-    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 0);
+    let (st, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_a}"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     let (_, _, body) = send(app.clone(), get_request("/api/traffic")).await;
     assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 2, "traffic kept as unattributed");
 
     // purge=true physically deletes B's data.
     let (st, _, body) = send(app.clone(), delete_request(&format!("/api/projects/{project_b}?force=true&purge=true"))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    let (_, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_b}"))).await;
-    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 0);
+    let (st, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_b}"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     let (_, _, body) = send(app.clone(), get_request("/api/traffic")).await;
     assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 1, "B traffic purged");
     let (_, _, body) = send(app.clone(), get_request("/api/vulns")).await;
@@ -5002,4 +5003,93 @@ async fn update_topology_tool_round_trip_persists_and_streams_topology_event() {
     assert_eq!(detail["topology"]["title"], "sec.lab");
     assert_eq!(detail["topology"]["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(detail["topology"]["edges"][0]["label"], "WriteOwner");
+}
+
+#[tokio::test]
+async fn health_probe_routes_match_documented_contract_and_skip_web_token() {
+    let dir = TempDir::new("web-health");
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    // Guard with an access token enabled: the probes must stay reachable without credentials.
+    let app = router_with_guard(state, Vec::new(), Some("secret-token".to_string()));
+    for (path, expected) in [
+        ("/api/health", "healthy"),
+        ("/api/health/live", "live"),
+        ("/ping", "ok"),
+    ] {
+        let req = Request::builder()
+            .uri(path)
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(String::from_utf8_lossy(&bytes), expected, "{path}");
+    }
+    // Protected API routes still require the token under the same guard.
+    let req = Request::builder()
+        .uri("/api/meta")
+        .header("host", "127.0.0.1:18080")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn asset_list_and_export_reject_invalid_and_conflicting_scope_identifiers() {
+    let dir = TempDir::new("web-assets-scope-validation");
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    let app = router(Arc::clone(&state));
+    let project_a = create_named_project(&app, "Asset Scope A").await;
+    let project_b = create_named_project(&app, "Asset Scope B").await;
+    for (sid, pid) in [("asset-sa", project_a.as_str()), ("asset-sb", project_b.as_str())] {
+        let mut meta = crate::session_meta::SessionMeta::fresh(
+            sid,
+            "asset scope session",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        meta.project_id = Some(pid.to_string());
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+    }
+    for (uri, expected) in [
+        ("/api/assets?project_id=../evil".to_string(), StatusCode::BAD_REQUEST),
+        ("/api/assets?project_id=no-such-project".to_string(), StatusCode::BAD_REQUEST),
+        ("/api/assets?session_id=bad%20id".to_string(), StatusCode::BAD_REQUEST),
+        (
+            format!("/api/assets?project_id={project_a}&session_id=asset-sb"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("/api/assets/export?project_id={project_a}&session_id=asset-sb"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/assets/export?project_id=no-such-project".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, _, body) = send(app.clone(), get_request(&uri)).await;
+        assert_eq!(st, expected, "{uri}: {body}");
+    }
+    for uri in [
+        format!("/api/assets?project_id={project_a}"),
+        format!("/api/assets?session_id=asset-sb"),
+        format!("/api/assets?project_id={project_a}&session_id=asset-sa"),
+        format!("/api/assets/export?project_id={project_a}"),
+        format!("/api/assets/export?session_id=asset-sa"),
+    ] {
+        let (st, _, body) = send(app.clone(), get_request(&uri)).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {body}");
+    }
 }

@@ -335,8 +335,12 @@ export function buildJsIntelBundle(sessionId: string, snapshot: BlackboardSnapsh
   };
 }
 
-export async function fetchSessionJsIntel(sessionId: string, signal?: AbortSignal): Promise<JsIntelBundle> {
-  const snapshot = await fetchSessionBlackboard(sessionId, signal);
+export async function fetchSessionJsIntel(
+  sessionId: string,
+  signal?: AbortSignal,
+  projectId?: string | null,
+): Promise<JsIntelBundle> {
+  const snapshot = await fetchSessionBlackboard(sessionId, signal, projectId);
   return buildJsIntelBundle(sessionId, snapshot);
 }
 

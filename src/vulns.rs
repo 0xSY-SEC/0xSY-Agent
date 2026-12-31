@@ -3155,6 +3155,7 @@ mod tests {
             response: None,
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from: None,
         };
         let poc = curl_poc_from_detail(&detail);
@@ -3279,6 +3280,7 @@ mod tests {
                 response: None,
                 error: None,
                 frames: Vec::new(),
+                frames_truncated: false,
                 replayed_from: None,
             }
         }
@@ -3486,6 +3488,7 @@ mod tests {
             response: None,
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from: None,
         };
 
@@ -3673,6 +3676,7 @@ mod tests {
             response: None,
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from: None,
         };
         let http = http_request_poc_from_detail(&detail).expect("raw packet without fake creds");

@@ -6,7 +6,7 @@
 //! per-path results with `action="mark"`, and `action="overview"` reports coverage counts.
 //! The tool is rejected in red-team mode.
 
-use crate::browser::{BrowserPool, resolve_pool_for_tool};
+use crate::browser::{BrowserPool, resolve_pool_for_tool_scoped};
 use crate::coverage::{
     self, CoverageFilter, CoverageMarkInput, CoverageRef, CoverageStatus, SessionCoverage,
 };
@@ -340,12 +340,18 @@ impl Tool for CoverageTool {
             ));
         };
         let action = input.get("action").and_then(Value::as_str).unwrap_or("overview");
-        let pool = resolve_pool_for_tool(
+        let pool = match resolve_pool_for_tool_scoped(
             self.pool.as_ref(),
             ctx.tools.as_ref(),
             &ctx.cwd,
             &ctx.tool_output_dir,
-        );
+            ctx.session_id.as_deref(),
+            ctx.project_id.as_deref(),
+            ctx.traffic.is_some(),
+        ) {
+            Ok(pool) => pool,
+            Err(err) => return Ok(ToolResult::error(format!("coverage: {err}"))),
+        };
         let store = pool.sitemap_store();
         let site_filter = non_empty_str(&input, "site");
         // `reset` always rebuilds the whole ledger, so the top-level `site` filter must not

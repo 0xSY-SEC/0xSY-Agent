@@ -351,14 +351,25 @@ impl Tool for UpdateTopologyTool {
         false
     }
 
-    /// Clearing the graph or removing nodes / edges is a medium-risk operation. The session
-    /// scope distinguishes `clear` from removals so approving one does not allow the other.
-    fn risk_assessment(&self, input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+    /// Clearing an existing graph or removing nodes / edges is a medium-risk operation. The
+    /// session scope distinguishes `clear` from removals so approving one does not allow the
+    /// other. `clear` is only destructive when the session already has a persisted topology
+    /// and the request does not carry a complete replacement node list.
+    fn risk_assessment(&self, input: &Value, ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
         let object = input.as_object()?;
         let non_empty_array = |key: &str| {
             object.get(key).and_then(Value::as_array).is_some_and(|items| !items.is_empty())
         };
-        let cleared = object.get("clear").and_then(Value::as_bool) == Some(true);
+        let clear_requested = object.get("clear").and_then(Value::as_bool) == Some(true);
+        let has_complete_nodes = non_empty_array("nodes");
+        let existing_topology = if clear_requested && !has_complete_nodes {
+            persistence_target(ctx)
+                .and_then(|(dir, session_id)| topology::load_topology(&dir, &session_id))
+                .is_some()
+        } else {
+            false
+        };
+        let cleared = clear_requested && existing_topology && !has_complete_nodes;
         let removes_nodes = non_empty_array("remove_nodes");
         let removes_edges = non_empty_array("remove_edges");
         if !cleared && !removes_nodes && !removes_edges {
@@ -545,12 +556,14 @@ mod tests {
         assert_eq!(tool.risk_assessment(&json!({"clear": false}), &ctx), None);
         assert_eq!(tool.risk_assessment(&json!({"remove_nodes": []}), &ctx), None);
         assert_eq!(tool.risk_assessment(&json!({}), &ctx), None);
-        // clear / remove_nodes / remove_edges are medium deletions with distinct scopes.
-        let clear = tool.risk_assessment(&json!({"clear": true}), &ctx).unwrap();
-        assert_eq!(clear.level, crate::tools::risk::RiskLevel::Medium);
-        assert_eq!(clear.category, crate::tools::risk::RiskCategory::Delete);
-        assert_eq!(clear.reason, "清空拓扑图");
-        assert_eq!(clear.scope, "delete:clear");
+        // clear without a persisted topology (or with a complete replacement node list) is
+        // not destructive and does not prompt.
+        assert_eq!(tool.risk_assessment(&json!({"clear": true}), &ctx), None);
+        assert_eq!(
+            tool.risk_assessment(&json!({"clear": true, "nodes": [{"id": "host:b"}]}), &ctx),
+            None
+        );
+        // remove_nodes / remove_edges are medium deletions with distinct scopes.
         let nodes = tool.risk_assessment(&json!({"remove_nodes": ["a", "b"]}), &ctx).unwrap();
         assert_eq!(nodes.reason, "删除拓扑节点");
         assert_eq!(nodes.scope, "delete:remove_nodes");
@@ -562,6 +575,26 @@ mod tests {
             .unwrap();
         assert_eq!(both.reason, "删除拓扑节点和边");
         assert_eq!(both.scope, "delete:remove_nodes_edges");
+
+        // When the session already has a persisted topology, clear prompts unless the
+        // request also supplies a complete replacement node list.
+        let dir = TempDir::new("topo-risk-clear");
+        let sessions = dir.path().join("sessions");
+        let existing: SessionTopology =
+            serde_json::from_value(json!({"nodes": [{"id": "host:a"}]})).unwrap();
+        topology::save_topology(&sessions, "sess-1", &existing).unwrap();
+        let persisted_ctx = base_ctx(Some("main"), None, Some(parent_state(dir.path(), "sess-1", 0)));
+        let clear = tool.risk_assessment(&json!({"clear": true}), &persisted_ctx).unwrap();
+        assert_eq!(clear.level, crate::tools::risk::RiskLevel::Medium);
+        assert_eq!(clear.category, crate::tools::risk::RiskCategory::Delete);
+        assert_eq!(clear.reason, "清空拓扑图");
+        assert_eq!(clear.scope, "delete:clear");
+        assert_eq!(
+            tool.risk_assessment(&json!({"clear": true, "nodes": [{"id": "host:b"}]}), &persisted_ctx),
+            None
+        );
+        // clear with an empty node list is still a destructive clear.
+        assert!(tool.risk_assessment(&json!({"clear": true, "nodes": []}), &persisted_ctx).is_some());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // HTTP / SSE client and data types for the browser JS URL sitemap (/api/sitemap).
 
 import { ApiError } from "./api";
+import { openReconnectingEventSource } from "./event-source";
 import { buildNodeReferenceMarkdown } from "./sitemap-layout";
 import { fetchTrafficExport, replayTraffic, type TrafficReplayResult } from "./traffic";
 import { isAbortError, isRecord } from "./utils";
@@ -882,8 +883,22 @@ function normalizeDetail(raw: unknown): SitemapNodeDetail {
   };
 }
 
-export async function fetchSitemapDetail(nodeId: string, signal?: AbortSignal): Promise<SitemapNodeDetail> {
-  const query = buildQuery({ node_id: nodeId });
+/** Ownership scope forwarded to sitemap detail calls (backend enforces project/session ownership). */
+export interface SitemapDetailScope {
+  project_id?: string | null;
+  session_id?: string | null;
+}
+
+export async function fetchSitemapDetail(
+  nodeId: string,
+  signal?: AbortSignal,
+  scope?: SitemapDetailScope,
+): Promise<SitemapNodeDetail> {
+  const query = buildQuery({
+    node_id: nodeId,
+    project_id: scope?.project_id,
+    session_id: scope?.session_id,
+  });
   const raw = await requestJson<unknown>(`/api/sitemap/detail${query}`, {
     headers: { Accept: "application/json" },
     signal,
@@ -891,14 +906,32 @@ export async function fetchSitemapDetail(nodeId: string, signal?: AbortSignal): 
   return normalizeDetail(raw);
 }
 
+/**
+ * Clear the sitemap index. Backend contract: either an explicit scope (`project_id` or
+ * `session_id`, optionally narrowed by `browser_instance` / `site`) or `all: true` on its own
+ * (an `all` combined with filter fields is rejected with 400; browser/site alone cannot clear).
+ */
 export function clearSitemap(
-  params: { browser_instance?: string; site?: string; project_id?: string } = {},
+  params: {
+    browser_instance?: string;
+    site?: string;
+    project_id?: string;
+    session_id?: string;
+    /** Explicit confirmation to clear every project's sitemap index (must be sent alone). */
+    all?: boolean;
+  } = {},
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; cleared: number }> {
-  const body: Record<string, string> = {};
-  if (params.browser_instance) body.browser_instance = params.browser_instance;
-  if (params.site) body.site = params.site;
-  if (params.project_id) body.project_id = params.project_id;
+  const body: Record<string, unknown> = {};
+  if (params.all) {
+    // `all` is only valid alone: never combine it with filter fields.
+    body.all = true;
+  } else {
+    if (params.browser_instance) body.browser_instance = params.browser_instance;
+    if (params.site) body.site = params.site;
+    if (params.project_id) body.project_id = params.project_id;
+    if (params.session_id) body.session_id = params.session_id;
+  }
   return requestJson<{ ok: boolean; cleared: number }>("/api/sitemap/clear", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -908,8 +941,22 @@ export function clearSitemap(
 }
 
 /** Real Repeater replay (POST /api/traffic/replay) reused from @/lib/traffic. */
-export function replaySitemapTraffic(trafficId: number, signal?: AbortSignal): Promise<TrafficReplayResult> {
-  return replayTraffic({ id: trafficId, via: "reqwest" }, signal);
+export function replaySitemapTraffic(
+  trafficId: number,
+  signal?: AbortSignal,
+  scope?: SitemapDetailScope,
+): Promise<TrafficReplayResult> {
+  const projectId = scope?.project_id?.trim();
+  const sessionId = scope?.session_id?.trim();
+  return replayTraffic(
+    {
+      id: trafficId,
+      via: "reqwest",
+      ...(projectId ? { project_id: projectId } : {}),
+      ...(sessionId ? { session_id: sessionId } : {}),
+    },
+    signal,
+  );
 }
 
 /** Real cURL export for an observed traffic entry (GET /api/traffic/{id}/export?format=curl). */
@@ -930,32 +977,26 @@ export function subscribeSitemapStream(callbacks: {
   onOpen?: () => void;
   onError?: (error: unknown) => void;
 }): () => void {
-  if (typeof EventSource === "undefined") return () => {};
-  const es = new EventSource("/api/sitemap/stream");
-  const handleMessage = (ev: MessageEvent<string>) => {
-    try {
-      const parsed: unknown = JSON.parse(String(ev.data ?? ""));
-      if (!isRecord(parsed) || parsed.type !== "sitemap") return;
-      const action = str(parsed.action);
-      const revision = nullableNum(parsed.revision);
-      if (action === "hello") callbacks.onHello?.(revision);
-      else if (action === "changed") callbacks.onChanged?.(revision);
-    } catch {
-      // Ignore non-JSON keepalive frames.
-    }
-  };
-  es.onopen = () => callbacks.onOpen?.();
-  es.onerror = (ev) => callbacks.onError?.(ev);
-  es.onmessage = handleMessage;
-  // Tolerate servers that emit named `event: sitemap` frames in addition to unnamed ones.
-  es.addEventListener("sitemap", handleMessage as EventListener);
-  return () => {
-    es.onopen = null;
-    es.onerror = null;
-    es.onmessage = null;
-    es.removeEventListener("sitemap", handleMessage as EventListener);
-    es.close();
-  };
+  return openReconnectingEventSource(
+    "/api/sitemap/stream",
+    {
+      onMessage: (data) => {
+        try {
+          const parsed: unknown = JSON.parse(data);
+          if (!isRecord(parsed) || parsed.type !== "sitemap") return;
+          const action = str(parsed.action);
+          const revision = nullableNum(parsed.revision);
+          if (action === "hello") callbacks.onHello?.(revision);
+          else if (action === "changed") callbacks.onChanged?.(revision);
+        } catch {
+          // Ignore non-JSON keepalive frames.
+        }
+      },
+      onOpen: callbacks.onOpen,
+      onError: () => callbacks.onError?.(undefined),
+    },
+    ["sitemap"],
+  );
 }
 
 export interface SitemapDragPayload {
@@ -995,6 +1036,7 @@ export async function buildSitemapDropMarkdown(
   nodeIds: string[],
   snapshotNodes: SitemapNode[],
   signal?: AbortSignal,
+  scope?: SitemapDetailScope,
 ): Promise<string> {
   const snapshotMap = new Map<string, SitemapNode>();
   for (const n of snapshotNodes) snapshotMap.set(n.id, n);
@@ -1003,7 +1045,7 @@ export async function buildSitemapDropMarkdown(
     if (id && !ids.includes(id)) ids.push(id);
   }
   const limitedIds = ids.slice(0, 20);
-  const details = await Promise.all(limitedIds.map((id) => fetchSitemapDetail(id, signal).catch(() => null)));
+  const details = await Promise.all(limitedIds.map((id) => fetchSitemapDetail(id, signal, scope).catch(() => null)));
   const nodes: SitemapNode[] = limitedIds.map((id, idx) => {
     const fromDetail = details[idx]?.node;
     if (fromDetail && fromDetail.id !== "unknown") return fromDetail;

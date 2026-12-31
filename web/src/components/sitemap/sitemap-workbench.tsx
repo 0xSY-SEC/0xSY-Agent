@@ -70,6 +70,14 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     };
   }, []);
 
+  // Closing/minimizing (e.g. Escape mid-drag) or switching to the compact layout must end any
+  // active drag/resize: otherwise window pointer listeners keep mutating the hidden geometry.
+  React.useEffect(() => {
+    if (floatingOpen && !minimized && !compact) return;
+    cleanupDragRef.current?.();
+    cleanupDragRef.current = null;
+  }, [floatingOpen, minimized, compact]);
+
   // Escape closes the innermost open layer first and only closes the floating window when nothing
   // inside it is open. Capturing on `document` means this handler runs before any inner handler, so
   // it must NOT swallow the event when an inner layer (node detail dialog, legend popover, …) is

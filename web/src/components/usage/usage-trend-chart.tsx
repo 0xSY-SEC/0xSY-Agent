@@ -68,6 +68,12 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
 
   const maxTotal = React.useMemo(() => Math.max(1, ...days.map((day) => dayTotal(day))), [days]);
   const hasCacheWrite = React.useMemo(() => days.some((day) => day.cache_creation_input_tokens > 0), [days]);
+
+  // A pinned day that disappears from the new date range must not keep the fixed badge on the
+  // fallback day.
+  React.useEffect(() => {
+    if (pinnedDay && !days.some((day) => day.day === pinnedDay)) setPinnedDay(null);
+  }, [days, pinnedDay]);
   const selectedDay = hoveredDay ?? pinnedDay;
   const active = days.find((day) => day.day === selectedDay) ?? days[days.length - 1] ?? null;
   const labelEvery = days.length <= 14 ? 1 : Math.ceil(days.length / 10);
@@ -114,7 +120,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
             aria-live="polite"
           >
             <span className="font-medium tabular-nums">{active.day}</span>
-            {pinnedDay && !hoveredDay ? (
+            {pinnedDay && pinnedDay === active.day && !hoveredDay ? (
               <span className="rounded-xs border border-border bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
                 已固定 · 再次点击取消
               </span>

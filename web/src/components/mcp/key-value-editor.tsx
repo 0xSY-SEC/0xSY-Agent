@@ -9,12 +9,26 @@ export interface KeyValuePair {
   id: string;
   key: string;
   value: string;
+  /** Existing server entry: its value is hidden; leaving the input empty keeps the stored value. */
+  existing?: boolean;
+  /** Existing server entry has a value set (`is_set: true`). */
+  isSet?: boolean;
 }
 
 let nextRowSeq = 0;
-export function makeKeyValuePair(key = "", value = ""): KeyValuePair {
+export function makeKeyValuePair(
+  key = "",
+  value = "",
+  options?: { existing?: boolean; isSet?: boolean },
+): KeyValuePair {
   nextRowSeq += 1;
-  return { id: `kv-${nextRowSeq}`, key, value };
+  return {
+    id: `kv-${nextRowSeq}`,
+    key,
+    value,
+    ...(options?.existing ? { existing: true } : {}),
+    ...(options?.isSet ? { isSet: true } : {}),
+  };
 }
 
 export function recordToPairs(record: Record<string, string>): KeyValuePair[] {
@@ -72,14 +86,17 @@ export function KeyValueEditor({
                 onChange={(e) => updateRow(row.id, "key", e.target.value)}
                 placeholder={keyPlaceholder}
                 aria-label={`${label} 第 ${index + 1} 行键名`}
-                disabled={disabled}
+                disabled={disabled || Boolean(row.existing)}
+                title={row.existing ? "已有条目的键名不可修改；如需改名请删除后重新添加" : undefined}
                 className="min-w-0 flex-1 font-mono text-xs"
               />
               <Input
                 value={row.value}
                 onChange={(e) => updateRow(row.id, "value", e.target.value)}
-                placeholder={valuePlaceholder}
+                placeholder={row.isSet ? "已设置（留空保持不变）" : valuePlaceholder}
                 aria-label={`${label} 第 ${index + 1} 行值`}
+                title={row.isSet ? "已设置；输入新值可覆盖，留空保持不变" : undefined}
+                data-secret-set={row.isSet ? "true" : undefined}
                 disabled={disabled}
                 className="min-w-0 flex-[1.3] font-mono text-xs"
               />

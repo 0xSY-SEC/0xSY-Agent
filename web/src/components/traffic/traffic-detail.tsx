@@ -30,7 +30,7 @@ import {
   trafficSourceTitle,
   trafficWireBytes,
 } from "@/lib/traffic";
-import { cn, copyText, errorMessage } from "@/lib/utils";
+import { cn, copyText, errorMessage, isAbortError } from "@/lib/utils";
 import type { VulnRecord } from "@/lib/vulns";
 
 export type TrafficDetailTab = "request" | "response" | "ws" | "repeater";
@@ -71,23 +71,34 @@ function looksLikeHtml(body: string, mime: string | null): boolean {
   return /<\s*(!doctype|html|head|body)\b/i.test(body);
 }
 
-const PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+const PREVIEW_CSP =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 const PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">`;
 
 /**
  * Inject a restrictive CSP `<meta>` into an HTML response before previewing it in a sandboxed
  * iframe so captured pages cannot fetch external subresources (scripts/images/frames/beacons).
+ * Uses DOMParser so the meta lands in the real `<head>` element (a regex over the raw string can
+ * be fooled by a `<head>` inside a comment/attribute) and drops `<meta http-equiv="refresh">`
+ * navigation.
  */
 function withPreviewCsp(html: string): string {
-  if (/<head\b[^>]*>/i.test(html)) {
-    return html.replace(/<head\b[^>]*>/i, (match) => `${match}${PREVIEW_CSP_META}`);
+  if (typeof DOMParser === "undefined") return `${PREVIEW_CSP_META}${html}`;
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
+      const equiv = (meta.getAttribute("http-equiv") ?? "").trim().toLowerCase();
+      if (equiv === "refresh") meta.remove();
+    }
+    const csp = doc.createElement("meta");
+    csp.setAttribute("http-equiv", "Content-Security-Policy");
+    csp.setAttribute("content", PREVIEW_CSP);
+    doc.head.insertBefore(csp, doc.head.firstChild);
+    const doctype = doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>` : "";
+    return `${doctype}${doc.documentElement.outerHTML}`;
+  } catch {
+    return `${PREVIEW_CSP_META}${html}`;
   }
-  if (/<html\b[^>]*>/i.test(html)) {
-    return html.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${PREVIEW_CSP_META}</head>`);
-  }
-  const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
-  if (doctype) return `${doctype[0]}${PREVIEW_CSP_META}${html.slice(doctype[0].length)}`;
-  return `${PREVIEW_CSP_META}${html}`;
 }
 
 function base64ByteLength(base64: string): number {
@@ -422,6 +433,9 @@ export function TrafficDetailPanel({
   const [exportingFormat, setExportingFormat] = React.useState<"curl" | "python" | "har" | null>(null);
   const lastDetailIdRef = React.useRef<number | null>(null);
   const detailId = detail?.id ?? null;
+  const detailIdRef = React.useRef<number | null>(null);
+  detailIdRef.current = detailId;
+  const exportAbortRef = React.useRef<AbortController | null>(null);
   const isWsDetail = Boolean(detail && isWebSocketTraffic(detail));
 
   React.useEffect(() => {
@@ -434,42 +448,64 @@ export function TrafficDetailPanel({
     });
   }, [detailId, isWsDetail]);
 
+  // Abort in-flight exports when the selected entry changes or the panel unmounts.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: detailId is a deliberate cleanup trigger on entry change
+  React.useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      setExportingFormat(null);
+    };
+  }, [detailId]);
+
   React.useEffect(() => {
     onTabChange?.(tab);
   }, [tab, onTabChange]);
 
-  const copyExport = async (format: "curl" | "python") => {
+  const runExport = async (
+    format: "curl" | "python" | "har",
+    action: (content: string, controller: AbortController) => Promise<void> | void,
+  ) => {
     if (!detail || exportingFormat !== null) return;
+    const targetId = detail.id;
+    const controller = new AbortController();
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = controller;
     setExportingFormat(format);
     try {
-      const res = await fetchTrafficExport(detail.id, format, undefined, trafficEntryScope(detail));
-      const ok = await copyText(res.content);
+      const res = await fetchTrafficExport(targetId, format, controller.signal, trafficEntryScope(detail));
+      if (controller.signal.aborted || detailIdRef.current !== targetId) return;
+      await action(res.content, controller);
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err) || detailIdRef.current !== targetId) return;
+      toast.error("导出失败", { description: errorMessage(err) });
+    } finally {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+        setExportingFormat(null);
+      }
+    }
+  };
+
+  const copyExport = (format: "curl" | "python") =>
+    runExport(format, async (content, controller) => {
+      const ok = await copyText(content);
+      if (controller.signal.aborted) return;
       if (!ok) {
         toast.error("复制失败", { description: "无法访问剪贴板" });
         return;
       }
       toast.success(format === "curl" ? "已复制 cURL 命令" : "已复制 Python 请求脚本");
-    } catch (err) {
-      toast.error("导出失败", { description: errorMessage(err) });
-    } finally {
-      setExportingFormat(null);
-    }
-  };
+    });
 
-  const downloadSingleHar = async () => {
-    if (!detail || exportingFormat !== null) return;
-    setExportingFormat("har");
-    try {
-      const res = await fetchTrafficExport(detail.id, "har", undefined, trafficEntryScope(detail));
-      const filename = `traffic-${detail.id}.har`;
-      triggerTextDownload(filename, res.content, "application/json");
+  const downloadSingleHar = () =>
+    runExport("har", (content) => {
+      const targetId = detailIdRef.current;
+      if (targetId === null) return;
+      const filename = `traffic-${targetId}.har`;
+      triggerTextDownload(filename, content, "application/json");
       toast.success("已导出单条 HAR", { description: filename });
-    } catch (err) {
-      toast.error("导出失败", { description: errorMessage(err) });
-    } finally {
-      setExportingFormat(null);
-    }
-  };
+    });
 
   if (!detail) {
     return (
@@ -852,7 +888,7 @@ export function TrafficDetailPanel({
             ) : null}
           </>
         ) : tab === "ws" ? (
-          <WsFramesPanel frames={detail.frames} />
+          <WsFramesPanel key={detail.id} frames={detail.frames} truncated={detail.frames_truncated} />
         ) : (
           <TrafficRepeaterPanel key={detail.id} detail={detail} onOpenEntry={onOpenEntry} />
         )}

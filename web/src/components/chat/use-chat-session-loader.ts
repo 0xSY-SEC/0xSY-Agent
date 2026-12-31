@@ -4,8 +4,10 @@ import * as React from "react";
 import { toast } from "sonner";
 import type { SetActiveProjectOptions } from "@/components/app-store";
 import { ApiError, getSession } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { type PendingAttachment, revokePendingAttachmentPreview } from "@/lib/attachments";
 import { historyToTimeline } from "@/lib/history";
+import { readUrlProjectId } from "@/lib/projects";
 import type { RetryNotice, RunAction } from "@/lib/stream";
 import { extractTaskNotifications } from "@/lib/subagent";
 import type {
@@ -318,7 +320,12 @@ export function useChatSessionLoader({
       activeIdRef.current = id;
       loadingIdRef.current = id;
       loadedIdRef.current = null;
-      activeSessionProjectRef.current = listedProject;
+      // Project scope for session endpoints: the list summary's project, else an explicit
+      // cross-project `?project=` navigation target. Do not guess the active project for a
+      // session that is not in the current project's list (legacy `/chat?session=` deep links):
+      // the detail response below adopts its real project.
+      const requestedProjectId = listedProject ?? readUrlProjectId() ?? null;
+      activeSessionProjectRef.current = requestedProjectId;
       bufferingRef.current = { sessionId: id, events: [] };
       setActiveId(id);
       // Existing session: history + tasks + live-only events stream (no `since`).
@@ -346,7 +353,7 @@ export function useChatSessionLoader({
 
       const pendingRequestedAt = Date.now();
       try {
-        const detail = await getSession(id);
+        const detail = await getSession(id, requestedProjectId);
         if (seq !== loadSeqRef.current) return;
         const detailRunning = detail.running === true;
         const items: TimelineItem[] = historyToTimeline(detail.messages);
@@ -411,6 +418,17 @@ export function useChatSessionLoader({
         if (seq !== loadSeqRef.current) return;
         loadingIdRef.current = null;
         bufferingRef.current = null;
+        // A 403 from a superseded project scope (user switched project while loading): drop it
+        // silently instead of showing an error for the session we already left.
+        if (
+          isStaleScopeError(
+            error,
+            { projectId: requestedProjectId, sessionId: id },
+            { projectId: activeSessionProjectRef.current, sessionId: id },
+          )
+        ) {
+          return;
+        }
         if (error instanceof ApiError && error.status === 404) {
           // Stale ?session= or deleted elsewhere: fall back to a clean draft.
           resetToDraft();

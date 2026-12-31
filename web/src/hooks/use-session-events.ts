@@ -17,6 +17,8 @@ export interface SessionResetInfo {
 export interface UseSessionEventsOptions {
   /** Active session id; `null` disconnects (draft / no session). */
   sessionId: string | null;
+  /** Owning project id of the session (sent as `?project_id=` on the events stream). */
+  projectId?: string | null;
   /**
    * Cursor for the FIRST connection of a session: `0` replays all buffered events (freshly
    * created session), `null` connects live-only (existing session). Automatic reconnects always
@@ -187,6 +189,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export interface SessionEventStreamParams {
   sessionId: string;
+  projectId?: string | null;
   initialSince: number | null;
   /** Transport; `openSessionEvents` from `lib/api` in the app, a scripted one in tests. */
   openSessionEvents: typeof openSessionEvents;
@@ -351,6 +354,7 @@ export function createSessionEventStream(params: SessionEventStreamParams): () =
       let restartFromStart = false;
       try {
         await params.openSessionEvents(streamSessionId, {
+          projectId: params.projectId,
           since: cursorState.cursor,
           epoch: cursorState.epoch,
           signal: attemptController.signal,
@@ -484,6 +488,7 @@ export function createSessionEventStream(params: SessionEventStreamParams): () =
  */
 export function useSessionEvents({
   sessionId,
+  projectId,
   initialSince,
   generation = 0,
   onEvent,
@@ -508,8 +513,9 @@ export function useSessionEvents({
       return;
     }
 
-    void createSessionEventStream({
+    return createSessionEventStream({
       sessionId,
+      projectId,
       initialSince,
       openSessionEvents,
       setState,
@@ -518,7 +524,7 @@ export function useSessionEvents({
       onReset: () => onResetRef.current,
       onError: () => onErrorRef.current,
     });
-  }, [sessionId, initialSince, generation]);
+  }, [sessionId, projectId, initialSince, generation]);
 
   return { state };
 }

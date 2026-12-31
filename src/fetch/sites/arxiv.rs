@@ -95,10 +95,9 @@ pub async fn fetch(ctx: &SiteContext, url: &Url) -> Result<SiteResult, String> {
         .await
         .map_err(|e| format!("arXiv HTML and Atom API failed ({e})"))?;
 
-    let entry = if let (Some(s), Some(e)) = (dl.text.find("<entry>"), dl.text.rfind("</entry>")) {
-        &dl.text[s..e]
-    } else {
-        &dl.text[..]
+    let entry = match (dl.text.find("<entry>"), dl.text.rfind("</entry>")) {
+        (Some(s), Some(e)) if e > s => &dl.text[s..e],
+        _ => &dl.text[..],
     };
     let title = first_tag_text(entry, "title").unwrap_or_else(|| format!("arXiv:{id}"));
     let summary = first_tag_text(entry, "summary").unwrap_or_default();

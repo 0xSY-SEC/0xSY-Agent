@@ -34,6 +34,9 @@ pub struct McpServerConfig {
     pub command: Option<String>,
     /// Arguments passed to `command`.
     pub args: Vec<String>,
+    /// Optional working directory for the stdio child process. When omitted, the MCP manager
+    /// uses its configured/project directory instead of inheriting the platform process cwd.
+    pub cwd: Option<String>,
     /// Extra environment variables for the child process. Applied after the sensitive
     /// variable filter, so explicitly configured entries (e.g. an API token) are kept.
     pub env: HashMap<String, String>,

@@ -593,6 +593,7 @@ mod tests {
             }),
             error: None,
             frames: Vec::new(),
+            frames_truncated: false,
             replayed_from: None,
         }
     }

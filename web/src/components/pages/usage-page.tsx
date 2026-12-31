@@ -5,7 +5,11 @@ import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
-import { isUnassignedFilter, PROJECT_FILTER_ALL, resolveProjectFilterId } from "@/components/projects/project-filter";
+import {
+  isUnassignedFilter,
+  PROJECT_FILTER_ACTIVE,
+  resolveProjectFilterId,
+} from "@/components/projects/project-filter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -36,12 +40,12 @@ function toDateTimeLocal(ms: number): string {
 }
 
 export function UsagePage() {
-  const { projects: storeProjects, sessions: storeSessions } = useAppStore();
+  const { projects: storeProjects, sessions: storeSessions, activeProjectId } = useAppStore();
 
   const [range, setRange] = React.useState<UsageRange>("7d");
   const [customFrom, setCustomFrom] = React.useState("");
   const [customTo, setCustomTo] = React.useState("");
-  const [projectToken, setProjectToken] = React.useState(PROJECT_FILTER_ALL);
+  const [projectToken, setProjectToken] = React.useState(PROJECT_FILTER_ACTIVE);
   const [modelFilter, setModelFilter] = React.useState("all");
   const [sourceFilter, setSourceFilter] = React.useState("all");
   const [keywordInput, setKeywordInput] = React.useState("");
@@ -69,7 +73,7 @@ export function UsagePage() {
   }, [keywordInput, keyword]);
 
   const unassigned = isUnassignedFilter(projectToken);
-  const projectId = unassigned ? null : resolveProjectFilterId(projectToken, null);
+  const projectId = unassigned ? null : resolveProjectFilterId(projectToken, activeProjectId);
 
   const queryInput = React.useMemo<UsageQueryInput>(
     () => ({
@@ -201,7 +205,7 @@ export function UsagePage() {
     setRange("7d");
     setCustomFrom("");
     setCustomTo("");
-    setProjectToken(PROJECT_FILTER_ALL);
+    setProjectToken(PROJECT_FILTER_ACTIVE);
     setModelFilter("all");
     setSourceFilter("all");
     setKeywordInput("");
@@ -211,7 +215,7 @@ export function UsagePage() {
 
   const hasNonDefaultFilters =
     range !== "7d" ||
-    projectToken !== PROJECT_FILTER_ALL ||
+    projectToken !== PROJECT_FILTER_ACTIVE ||
     modelFilter !== "all" ||
     sourceFilter !== "all" ||
     keywordInput.trim() !== "" ||

@@ -44,7 +44,18 @@ export interface TaskListFilter {
   session_id?: string;
   /** Project scope; omit for all projects. */
   project_id?: string;
+  /** Select tasks with no project ownership (`unassigned=true`; takes precedence over project_id). */
+  unassigned?: boolean;
 }
+
+/** Ownership scope accepted by the global task output/stop endpoints (`/api/tasks/{id}/*`). */
+export interface TaskOwnerScope {
+  project_id?: string;
+  session_id?: string;
+  unassigned?: true;
+}
+
+const TASK_SCOPE_REQUIRED_MESSAGE = "查询或停止任务需要指定项目、会话或 unassigned 范围";
 
 export class TaskApiError extends Error {
   readonly status: number;
@@ -152,8 +163,14 @@ export async function fetchTasks(filter?: TaskListFilter, signal?: AbortSignal):
   const params = new URLSearchParams();
   if (filter?.kind) params.set("kind", filter.kind);
   if (filter?.status) params.set("status", filter.status);
-  if (filter?.session_id) params.set("session_id", filter.session_id);
-  if (filter?.project_id) params.set("project_id", filter.project_id);
+  const sessionId = filter?.session_id?.trim();
+  if (sessionId) params.set("session_id", sessionId);
+  const projectId = filter?.project_id?.trim();
+  if (filter?.unassigned || projectId === "unassigned") {
+    params.set("unassigned", "true");
+  } else if (projectId) {
+    params.set("project_id", projectId);
+  }
   const qs = params.toString();
   const res = await request(`/tasks${qs ? `?${qs}` : ""}`, {
     headers: { Accept: "application/json" },
@@ -170,10 +187,61 @@ export async function fetchTasks(filter?: TaskListFilter, signal?: AbortSignal):
   return tasks.sort((a, b) => b.started_at - a.started_at);
 }
 
-/** GET /api/tasks/{id}/output?offset=<u64> — incremental Bash log bytes or Agent result snapshot. */
-export async function fetchTaskOutput(taskId: string, offset: number, signal?: AbortSignal): Promise<TaskOutputChunk> {
+/**
+ * Derive the required ownership scope for a task row from `GET /api/tasks`:
+ * include whichever project/session ids the row has, and use `unassigned=true` when it has
+ * neither (legacy/global Bash tasks with no project or session owner).
+ */
+export function taskScopeForTask(task: Pick<TaskItem, "project_id" | "session_id">): TaskOwnerScope {
+  const projectId = typeof task.project_id === "string" ? task.project_id.trim() : "";
+  const sessionId = typeof task.session_id === "string" ? task.session_id.trim() : "";
+  if (projectId || sessionId) {
+    return {
+      ...(projectId ? { project_id: projectId } : {}),
+      ...(sessionId ? { session_id: sessionId } : {}),
+    };
+  }
+  return { unassigned: true };
+}
+
+/** Stable key for a task ownership scope (React effect deps / request guards). */
+export function taskScopeKey(scope: TaskOwnerScope | null | undefined): string {
+  if (!scope) return "";
+  const projectId = scope.project_id?.trim() ?? "";
+  const sessionId = scope.session_id?.trim() ?? "";
+  if (scope.unassigned === true && !projectId && !sessionId) return "unassigned";
+  return `p:${projectId}|s:${sessionId}`;
+}
+
+/** Build the mandatory scope query for `/api/tasks/{id}/output|stop`. */
+export function taskScopeQuery(scope: TaskOwnerScope | null | undefined): URLSearchParams {
+  const params = new URLSearchParams();
+  const projectId = scope?.project_id?.trim();
+  const sessionId = scope?.session_id?.trim();
+  const unassigned = scope?.unassigned === true && !projectId && !sessionId;
+  if (projectId) params.set("project_id", projectId);
+  if (sessionId) params.set("session_id", sessionId);
+  if (unassigned) params.set("unassigned", "true");
+  if (!projectId && !sessionId && !unassigned) {
+    throw new TaskApiError(400, TASK_SCOPE_REQUIRED_MESSAGE);
+  }
+  return params;
+}
+
+/**
+ * GET /api/tasks/{id}/output?offset=<u64>&project_id|session_id|unassigned — incremental Bash
+ * log bytes or Agent result snapshot. The backend requires an ownership scope for this route.
+ */
+export async function fetchTaskOutput(
+  taskId: string,
+  offset: number,
+  scope: TaskOwnerScope,
+  signal?: AbortSignal,
+): Promise<TaskOutputChunk> {
   const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
-  const res = await request(`/tasks/${encodeURIComponent(taskId)}/output?offset=${safeOffset}`, {
+  const params = taskScopeQuery(scope);
+  params.set("offset", String(safeOffset));
+  const res = await request(`/tasks/${encodeURIComponent(taskId)}/output?${params.toString()}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
@@ -187,12 +255,17 @@ export async function fetchTaskOutput(taskId: string, offset: number, signal?: A
   };
 }
 
-/** POST /api/tasks/{id}/stop — stop a background Bash process tree or a background Agent task. */
+/**
+ * POST /api/tasks/{id}/stop?project_id|session_id|unassigned — stop a background Bash process
+ * tree or a background Agent task. The backend requires an ownership scope for this route.
+ */
 export async function stopTaskById(
   taskId: string,
+  scope: TaskOwnerScope,
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; was_running: boolean }> {
-  const res = await request(`/tasks/${encodeURIComponent(taskId)}/stop`, {
+  const params = taskScopeQuery(scope);
+  const res = await request(`/tasks/${encodeURIComponent(taskId)}/stop?${params.toString()}`, {
     method: "POST",
     headers: { Accept: "application/json" },
     signal,

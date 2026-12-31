@@ -284,11 +284,16 @@ pub fn agent_memory_key(agent_name: &str) -> String {
     }
     format!("{sanitized}-{suffix}")}
 
-/// Resolve a custom agent's persistent memory directory:
+/// Legacy (pre-project-isolation) location of a custom agent's persistent memory directory.
+///
+/// The original layout keyed only by `cwd` + agent name, so two projects sharing one working
+/// directory shared an agent's `project` / `local` memory. It is kept for read-back of
+/// existing files: nothing here is ever deleted automatically.
+///
 /// * `user`    → `<OXSY_HOME>/agent-memory/<agent-key>/`
 /// * `project` → `<cwd>/.0xsy/agent-memory/<agent-key>/`
 /// * `local`   → `<cwd>/.0xsy/agent-memory-local/<agent-key>/`
-pub fn agent_memory_dir(scope: &str, cwd: &Path, agent_name: &str) -> PathBuf {
+pub fn agent_memory_legacy_dir(scope: &str, cwd: &Path, agent_name: &str) -> PathBuf {
     let key = agent_memory_key(agent_name);
     match scope.trim().to_ascii_lowercase().as_str() {
         "user" => crate::config::oxsy_home_dir()
@@ -303,9 +308,64 @@ pub fn agent_memory_dir(scope: &str, cwd: &Path, agent_name: &str) -> PathBuf {
     }
 }
 
+/// Resolve a custom agent's persistent memory directory, isolated per owning project for the
+/// `project` / `local` scopes:
+/// * `user`    → `<OXSY_HOME>/agent-memory/<agent-key>/` (user-global by design)
+/// * `project` → `<cwd>/.0xsy/agent-memory/<project-key>/<agent-key>/`
+/// * `local`   → `<cwd>/.0xsy/agent-memory-local/<project-key>/<agent-key>/`
+///
+/// Without a project id (unscoped CLI callers) the legacy `<agent-key>/` layout is used.
+pub fn agent_memory_dir_for(
+    scope: &str,
+    cwd: &Path,
+    project_id: Option<&str>,
+    agent_name: &str,
+) -> PathBuf {
+    let key = agent_memory_key(agent_name);
+    let with_project = |root: PathBuf| match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => root.join(project_memory_key(id)).join(&key),
+        None => root.join(&key),
+    };
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "user" => agent_memory_legacy_dir("user", cwd, agent_name),
+        "local" => with_project(cwd.join(".0xsy").join(AGENT_MEMORY_LOCAL_DIR_NAME)),
+        _ => with_project(cwd.join(".0xsy").join(AGENT_MEMORY_DIR_NAME)),
+    }
+}
+
+/// Legacy location for `agent_name` (no project key). See [`agent_memory_legacy_dir`]; use
+/// [`agent_memory_dir_for`] for new writes.
+pub fn agent_memory_dir(scope: &str, cwd: &Path, agent_name: &str) -> PathBuf {
+    agent_memory_dir_for(scope, cwd, None, agent_name)
+}
+
+/// Directory reads should use for a custom agent's memory: the new project-scoped directory
+/// when it already contains memories, otherwise the legacy directory when that one has
+/// memories (read-back of files written before project isolation). Files are never moved or
+/// deleted; writes always go to the project-scoped directory.
+pub fn agent_memory_effective_read_dir<'a>(
+    primary: &'a Path,
+    legacy: Option<&'a Path>,
+) -> &'a Path {
+    match legacy {
+        Some(legacy)
+            if project_memory_count(primary) == 0 && project_memory_count(legacy) > 0 =>
+        {
+            legacy
+        }
+        _ => primary,
+    }
+}
+
 /// Build the system-prompt section for a custom agent with persistent memory. Includes the
 /// dedicated directory, usage guidance and (when present) the bounded `MEMORY.md` index.
 pub fn agent_memory_prompt(dir: &Path) -> String {
+    agent_memory_prompt_for(dir, None)
+}
+
+/// Like [`agent_memory_prompt`] with read-back of a legacy directory when the new directory
+/// is still empty (see [`agent_memory_effective_read_dir`]).
+pub fn agent_memory_prompt_for(dir: &Path, legacy: Option<&Path>) -> String {
     let mut out = format!(
         "# Persistent Agent Memory\n\
 Your dedicated persistent memory directory is `{root}`. It persists across sessions for this agent profile. \
@@ -313,7 +373,8 @@ Use the `memory` tool to `search`, `list`, `read`, `write`, or `delete` durable 
 Save stable user preferences, confirmed feedback, project constraints, and useful external references; never save secrets, credentials, tokens, transient task state, or large logs. Existing entries are indexed in `MEMORY.md` — update an existing memory instead of duplicating it.",
         root = dir.display()
     );
-    if let Some(index) = read_index_text(dir) {
+    let read_dir = agent_memory_effective_read_dir(dir, legacy);
+    if let Some(index) = read_index_text(read_dir) {
         let trimmed = index.trim();
         if !trimmed.is_empty() {
             out.push_str("\n\n## Current memory index\n");
@@ -885,6 +946,11 @@ pub fn project_memory_count(project_dir: &Path) -> usize {
     scan_memory_dir(project_dir, PROJECT_SCOPE).len()
 }
 
+/// Heading of the user-level memory section in the system prompt.
+pub const USER_MEMORY_SECTION_HEADING: &str = "## User memory (~/.0xsy/memory)";
+/// Heading of the project-level memory section in the system prompt.
+pub const PROJECT_MEMORY_SECTION_HEADING: &str = "## Project memory (.0xsy/memory)";
+
 /// Build the dynamic system-prompt section from the two `MEMORY.md` indexes.
 ///
 /// Returns `None` when both directories have no index entries (zero prompt pollution). The
@@ -902,8 +968,8 @@ pub fn index_prompt_section_at(user_dir: &Path, project_dir: &Path) -> Option<St
 注意：同一项目下可能并行存在多个不同目标（IP/域名/会话）的记忆；先核对索引里的目标是否与当前任务一致，只读取相关条目，不要把其他靶场的进度、凭据或 flag 当成当前目标的事实。",
     );
     let sections: [(&str, &Vec<String>); 2] = [
-        ("## User memory (~/.0xsy/memory)", &user_lines),
-        ("## Project memory (.0xsy/memory)", &project_lines),
+        (USER_MEMORY_SECTION_HEADING, &user_lines),
+        (PROJECT_MEMORY_SECTION_HEADING, &project_lines),
     ];
     let mut remaining = MAX_INDEX_PROMPT_CHARS;
     let mut truncated = false;
@@ -973,6 +1039,41 @@ pub fn index_prompt_section_for(cwd: &Path, project_id: Option<&str>) -> Option<
     } else {
         index_prompt_section(cwd)
     }
+}
+
+/// Standalone project-memory index section (project entries only, no user section and no
+/// `# Long-term memory` intro). Used by the Web layer when the user-memory section was
+/// already added by `AgentContext::from_config` (which runs before the session's project id
+/// is known). Returns `None` when the project has no index entries.
+pub fn project_index_prompt_section(cwd: &Path, project_id: Option<&str>) -> Option<String> {
+    let project_dir = project_memory_dir_for(cwd, project_id);
+    let project_lines = index_listing_lines(&project_dir);
+    if project_lines.is_empty() {
+        return None;
+    }
+    let mut out = String::from(PROJECT_MEMORY_SECTION_HEADING);
+    let mut remaining = MAX_INDEX_PROMPT_CHARS;
+    let mut truncated = false;
+    for line in &project_lines {
+        let len = line.chars().count() + 1;
+        if len > remaining {
+            if remaining > 1 {
+                let mut cut: String = line.chars().take(remaining - 1).collect();
+                cut.push('…');
+                out.push('\n');
+                out.push_str(&cut);
+            }
+            truncated = true;
+            break;
+        }
+        remaining -= len;
+        out.push('\n');
+        out.push_str(line);
+    }
+    if truncated {
+        out.push_str("\n... (index truncated)");
+    }
+    Some(out)
 }
 
 fn excerpt(text: &str, max_chars: usize) -> String {

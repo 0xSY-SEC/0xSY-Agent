@@ -7,11 +7,17 @@
 //!   `200 {"ok": true, "server": <ServerJson>}` — persists into `mcp_servers.<name>` in
 //!   `settings.json` and connects immediately (unless `disabled: true`). `409` on duplicate name.
 //! * `GET /api/mcp/servers/{name}` → `200 {"ok": true, "name": ..., "scope": ..., "config": {...}, "server": <ServerJson>}`
-//!   — stored config for edit-form prefill (`config` may include `headers` / `env` values and is
-//!   never logged; callers must not echo secrets into error strings).
-//! * `PATCH /api/mcp/servers/{name}` with partial JSON fields (`command` / `args` / `env` / `url` /
-//!   `transport` / `headers` / `disabled`) → `200 {"ok": true, "server": <ServerJson>}`.
+//!   — stored config for edit-form prefill. `config.env` / `config.headers` are redacted to
+//!   `[{"name": "...", "is_set": bool}, ...]` (never the values); other fields (`command`,
+//!   `args`, `cwd`, `url`, `transport`, `disabled`) are returned as stored.
+//! * `PATCH /api/mcp/servers/{name}` with partial JSON fields (`command` / `args` / `cwd` / `env` /
+//!   `url` / `transport` / `headers` / `disabled`) → `200 {"ok": true, "server": <ServerJson>}`.
 //!   Only supplied fields are modified; `null` (or `""` for string fields) clears a field.
+//!   For `env`/`headers`: omitted keys and empty-string values keep the existing secret, an
+//!   object adds/replaces the listed keys, a key mapped to `null` removes that key, and the
+//!   field itself set to `null` clears the whole map.
+//! * All MCP management mutations require a configured web access token even when the optional
+//!   global token check is not enabled for other endpoints (`src/web/mod.rs` cors guard).
 //! * `DELETE /api/mcp/servers/{name}` → `200 {"ok": true, "name": ...}` — removes from settings
 //!   (user and project layers that define it) and closes/unregisters the runtime server.
 //! * `POST /api/mcp/servers/{name}/reconnect` → `200 {"ok": true, "server": <ServerJson>}`
@@ -124,8 +130,8 @@ async fn toggle_server(
 // Create / read-config / update / delete (`mcp_servers` in settings.json + runtime)
 // ---------------------------------------------------------------------------
 
-const CONFIG_PATCH_FIELDS: [&str; 7] = [
-    "command", "args", "env", "url", "transport", "headers", "disabled",
+const CONFIG_PATCH_FIELDS: [&str; 8] = [
+    "command", "args", "cwd", "env", "url", "transport", "headers", "disabled",
 ];
 
 fn validate_server_name(name: &str) -> Result<(), String> {
@@ -157,6 +163,12 @@ fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
         if parsed.host_str().is_none() {
             return Err("MCP `url` must include a host".to_string());
         }
+        let policy = crate::browser::policy::BrowserPolicyConfig {
+            block_private: false,
+            ..crate::browser::policy::BrowserPolicyConfig::default()
+        };
+        crate::browser::policy::check_url_policy(parsed.as_str(), &policy)
+            .map_err(|reason| format!("MCP `url` blocked by URL policy: {reason}"))?;
     }
     Ok(())
 }
@@ -275,7 +287,7 @@ fn apply_config_fields(target: &mut Map<String, Value>, patch: &Map<String, Valu
     for key in CONFIG_PATCH_FIELDS {
         let Some(value) = patch.get(key) else { continue };
         match key {
-            "command" | "url" | "transport" => {
+            "command" | "url" | "transport" | "cwd" => {
                 let clear = value.is_null()
                     || value.as_str().is_some_and(|s| s.trim().is_empty());
                 if clear {
@@ -316,6 +328,9 @@ fn new_entry_storage_json(cfg: &McpServerConfig) -> Value {
     if !cfg.args.is_empty() {
         obj.insert("args".to_string(), json!(cfg.args));
     }
+    if let Some(cwd) = cfg.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("cwd".to_string(), json!(cwd));
+    }
     if !cfg.env.is_empty() {
         obj.insert("env".to_string(), json!(cfg.env));
     }
@@ -334,8 +349,20 @@ fn new_entry_storage_json(cfg: &McpServerConfig) -> Value {
     Value::Object(obj)
 }
 
-/// JSON view of a stored config for the edit form (includes `name`; never expanded env values).
-fn config_response_json(cfg: &McpServerConfig) -> Value {
+/// Name + whether-a-value-is-set view of an env/header map (never exposes values).
+fn secret_map_status_json(map: &std::collections::HashMap<String, String>) -> Value {
+    let mut items: Vec<Value> = map
+        .iter()
+        .map(|(name, value)| json!({"name": name, "is_set": !value.is_empty()}))
+        .collect();
+    items.sort_by(|a, b| {
+        a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or(""))
+    });
+    Value::Array(items)
+}
+
+/// Full JSON view of a config (includes env/headers values; internal persistence/update only).
+fn config_full_json(cfg: &McpServerConfig) -> Value {
     let mut obj = Map::new();
     obj.insert("name".to_string(), json!(cfg.name));
     obj.insert("transport".to_string(), json!(cfg.transport_label()));
@@ -346,10 +373,70 @@ fn config_response_json(cfg: &McpServerConfig) -> Value {
     if let Some(command) = cfg.command.as_deref() {
         obj.insert("command".to_string(), json!(command));
     }
+    if let Some(cwd) = cfg.cwd.as_deref() {
+        obj.insert("cwd".to_string(), json!(cwd));
+    }
     if let Some(url) = cfg.url.as_deref() {
         obj.insert("url".to_string(), json!(url));
     }
     Value::Object(obj)
+}
+
+/// JSON view of a stored config for the edit form: env/headers values are redacted to a list
+/// of `{name, is_set}` entries so secrets are never returned. `PATCH` keeps existing entries
+/// whose values are omitted or left empty.
+fn config_response_json(cfg: &McpServerConfig) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), json!(cfg.name));
+    obj.insert("transport".to_string(), json!(cfg.transport_label()));
+    obj.insert("args".to_string(), json!(cfg.args));
+    obj.insert("env".to_string(), secret_map_status_json(&cfg.env));
+    obj.insert("headers".to_string(), secret_map_status_json(&cfg.headers));
+    obj.insert("disabled".to_string(), json!(cfg.disabled));
+    if let Some(command) = cfg.command.as_deref() {
+        obj.insert("command".to_string(), json!(command));
+    }
+    if let Some(cwd) = cfg.cwd.as_deref() {
+        obj.insert("cwd".to_string(), json!(cwd));
+    }
+    if let Some(url) = cfg.url.as_deref() {
+        obj.insert("url".to_string(), json!(url));
+    }
+    Value::Object(obj)
+}
+
+/// Merge an `env`/`headers` PATCH object into the existing stored map: omitted keys keep
+/// their existing values, empty-string values mean "do not modify", `null` removes a key, and
+/// a `null` field clears the whole map. Used so the edit form can display "已设置" without
+/// knowing secret values.
+fn merge_secret_map_patch(
+    existing: Option<&Value>,
+    patch: &Value,
+    field: &str,
+) -> Result<Value, String> {
+    if patch.is_null() {
+        return Ok(Value::Null);
+    }
+    let Some(patch_map) = patch.as_object() else {
+        return Err(format!("`{field}` must be an object mapping names to values or null"));
+    };
+    let mut merged: Map<String, Value> = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in patch_map {
+        if value.is_null() {
+            merged.remove(key);
+        } else if let Some(text) = value.as_str() {
+            if text.is_empty() {
+                continue; // blank means keep the existing value (or add nothing)
+            }
+            merged.insert(key.clone(), Value::String(text.to_string()));
+        } else {
+            return Err(format!("`{field}.{key}` must be a string or null"));
+        }
+    }
+    Ok(Value::Object(merged))
 }
 
 async fn create_server(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
@@ -441,7 +528,7 @@ async fn update_server(
     Path(name): Path<String>,
     body: Bytes,
 ) -> Response {
-    let obj = match parse_json_object(&body, "PATCH /api/mcp/servers/{name}") {
+    let mut obj = match parse_json_object(&body, "PATCH /api/mcp/servers/{name}") {
         Ok(obj) => obj,
         Err(resp) => return resp,
     };
@@ -478,7 +565,7 @@ async fn update_server(
     let mut base_obj: Map<String, Value> = match &existing_raw {
         Some(Value::Object(map)) => map.clone(),
         _ => match &runtime_cfg {
-            Some(cfg) => config_response_json(cfg)
+            Some(cfg) => config_full_json(cfg)
                 .as_object()
                 .cloned()
                 .unwrap_or_default(),
@@ -486,6 +573,16 @@ async fn update_server(
         },
     };
     base_obj.remove("name");
+    for field in ["env", "headers"] {
+        if let Some(patch_value) = obj.get(field).cloned() {
+            match merge_secret_map_patch(base_obj.get(field), &patch_value, field) {
+                Ok(merged) => {
+                    obj.insert(field.to_string(), merged);
+                }
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    }
     if let Err(msg) = apply_config_fields(&mut base_obj, &obj) {
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
@@ -564,7 +661,11 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use std::sync::Arc;
+    use std::time::Duration;
     use tower::ServiceExt;
+
+    /// Token used by the management API tests now that MCP mutations require one.
+    const TEST_TOKEN: &str = "mcp-test-token";
 
     static HOME_ENV_LOCK: &tokio::sync::Mutex<()> =
         &crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK;
@@ -577,10 +678,19 @@ mod tests {
         }
     }
 
-    async fn send(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, String) {
+    async fn send_with_auth(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        token: Option<&str>,
+    ) -> (StatusCode, String) {
         let mut builder = Request::builder().method(method).uri(uri);
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
+        }
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
         }
         let payload = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
         let response = app
@@ -593,12 +703,17 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    async fn send(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, String) {
+        send_with_auth(app, method, uri, body, Some(TEST_TOKEN)).await
+    }
+
     fn build_state(dir: &TempDir, mcp: Arc<McpManager>, tools: Arc<ToolRegistry>) -> Arc<WebState> {
         let config = Config {
             model: "test-model".into(),
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
             traffic_persist: false,
+            sitemap_persist: false,
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
@@ -659,7 +774,7 @@ mod tests {
         assert!(tools.get("mcp__http-mcp__greet").is_some());
 
         let state = build_state(&dir, Arc::clone(&mcp), Arc::clone(&tools));
-        let app = crate::web::router(state);
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
 
         // GET /api/mcp/servers — field completeness + no secret leakage.
         let (status, body) = send(&app, "GET", "/api/mcp/servers", None).await;
@@ -779,7 +894,7 @@ mod tests {
         let tools = Arc::new(ToolRegistry::new());
         let state = build_state(&dir, mcp, tools);
         let tools = Arc::clone(&state.tools);
-        let app = crate::web::router(state);
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
 
         // Validation failures → 400 without touching settings.json.
         for bad in [
@@ -860,7 +975,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let detail: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(detail["scope"], json!("user"));
-        assert_eq!(detail["config"]["headers"]["Authorization"], json!("Bearer CRUD_SECRET"));
+        let redacted_headers = detail["config"]["headers"].as_array().expect("redacted headers array");
+        assert!(redacted_headers.iter().any(|item| item["name"] == "Authorization" && item["is_set"] == true), "{detail}");
+        assert!(!body.contains("CRUD_SECRET"), "header secret leaked in config: {body}");
         assert_eq!(detail["config"]["transport"], json!("streamable-http"));
         let (status, _) = send(&app, "GET", "/api/mcp/servers/ghost", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -976,7 +1093,7 @@ mod tests {
             .with_cwd(dir.path()),
         );
         let tools = Arc::new(ToolRegistry::new());
-        let app = crate::web::router(build_state(&dir, mcp, tools));
+        let app = crate::web::router_with_guard(build_state(&dir, mcp, tools), Vec::new(), Some(TEST_TOKEN.to_string()));
 
         // GET config reports project scope for project-defined server.
         let (status, body) = send(&app, "GET", "/api/mcp/servers/shared", None).await;
@@ -1014,5 +1131,278 @@ mod tests {
         assert!(user_settings["mcp_servers"].get("shared").is_none());
         assert!(proj_settings["mcp_servers"].get("proj-only").is_some());
         assert!(user_settings["mcp_servers"].get("user-only").is_some());
+    }
+
+    #[tokio::test]
+    async fn mcp_admin_mutations_require_configured_and_valid_token() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-token-required");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+
+        let mcp = Arc::new(McpManager::empty().with_cwd(dir.path()));
+        let state = build_state(&dir, mcp, Arc::new(ToolRegistry::new()));
+        let app_no_token = crate::web::router_with_guard(Arc::clone(&state), Vec::new(), None);
+
+        let cases = [
+            ("POST", "/api/mcp/servers", Some(json!({"name": "x", "command": "echo", "disabled": true}))),
+            ("PATCH", "/api/mcp/servers/x", Some(json!({"disabled": true}))),
+            ("DELETE", "/api/mcp/servers/x", None),
+            ("POST", "/api/mcp/servers/x/reconnect", None),
+            ("POST", "/api/mcp/servers/x/toggle", Some(json!({"enabled": false}))),
+        ];
+        for (method, uri, body) in cases {
+            let (status, resp) = send_with_auth(&app_no_token, method, uri, body, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {resp}");
+            assert!(
+                resp.contains("配置访问令牌") || resp.contains("web access token"),
+                "{method} {uri}: {resp}"
+            );
+        }
+        // Read-only endpoints stay reachable without a token.
+        let (status, _) = send_with_auth(&app_no_token, "GET", "/api/mcp/servers", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let app = crate::web::router_with_guard(Arc::clone(&state), Vec::new(), Some(TEST_TOKEN.to_string()));
+        let body = Some(json!({"name": "tok-ok", "command": "echo", "disabled": true}));
+        let (status, _) = send_with_auth(&app, "POST", "/api/mcp/servers", body.clone(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_with_auth(&app, "POST", "/api/mcp/servers", body.clone(), Some("wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, resp) = send(&app, "POST", "/api/mcp/servers", body).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn mcp_config_rejects_metadata_url_but_allows_internal_addresses() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-url-policy");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+
+        let mcp = Arc::new(McpManager::empty().with_cwd(dir.path()));
+        let state = build_state(&dir, mcp, Arc::new(ToolRegistry::new()));
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
+
+        for (name, url) in [
+            ("meta-ip", "http://169.254.169.254/latest/meta-data/"),
+            ("meta-host", "http://metadata.google.internal/computeMetadata/v1/"),
+        ] {
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/api/mcp/servers",
+                Some(json!({"name": name, "url": url, "disabled": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+            assert!(body.contains("cloud metadata"), "{name}: {body}");
+            let settings_path = home.join("settings.json");
+            if settings_path.exists() {
+                let root: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+                assert!(root["mcp_servers"].get(name).is_none(), "{root}");
+            }
+        }
+
+        // Internal/private MCP deployments are accepted (disabled here so no connection is made).
+        for (name, url) in [
+            ("lan-mcp", "http://10.0.0.5:8080/mcp"),
+            ("loopback-mcp", "http://127.0.0.1:9/mcp"),
+            ("localhost-mcp", "http://localhost:9/mcp"),
+        ] {
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/api/mcp/servers",
+                Some(json!({"name": name, "url": url, "disabled": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        }
+        assert_eq!(
+            read_home_settings(&home)["mcp_servers"]["lan-mcp"]["url"],
+            json!("http://10.0.0.5:8080/mcp")
+        );
+
+        // PATCHing an existing server to a metadata URL is rejected without changing settings.
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            "/api/mcp/servers/lan-mcp",
+            Some(json!({"url": "http://169.254.169.254/x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("cloud metadata"), "{body}");
+        assert_eq!(
+            read_home_settings(&home)["mcp_servers"]["lan-mcp"]["url"],
+            json!("http://10.0.0.5:8080/mcp")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_config_response_redacts_env_and_headers_and_patch_preserves_blanks() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-redact-config");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+
+        let env_secret = ["top", "secret", "env", "987"].join("-");
+        let header_secret = ["Bearer", "top", "secret", "header", "987"].join(" ");
+        let mcp = Arc::new(McpManager::empty().with_cwd(dir.path()));
+        let state = build_state(&dir, mcp, Arc::new(ToolRegistry::new()));
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
+
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/mcp/servers",
+            Some(json!({
+                "name": "redact-stdio",
+                "command": "echo",
+                "env": {"API_TOKEN": env_secret, "EMPTY": ""},
+                "disabled": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(&env_secret), "env secret leaked on create: {body}");
+
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/mcp/servers",
+            Some(json!({
+                "name": "redact-http",
+                "url": "http://127.0.0.1:9/mcp",
+                "headers": {"Authorization": header_secret.clone()},
+                "disabled": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(&app, "GET", "/api/mcp/servers/redact-stdio", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(&env_secret), "env secret leaked in GET config: {body}");
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        let env = detail["config"]["env"].as_array().expect("env status array");
+        assert!(env.iter().any(|item| item["name"] == "API_TOKEN" && item["is_set"] == true), "{detail}");
+        assert!(env.iter().any(|item| item["name"] == "EMPTY" && item["is_set"] == false), "{detail}");
+
+        let (status, body) = send(&app, "GET", "/api/mcp/servers/redact-http", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(&header_secret), "header secret leaked in GET config: {body}");
+        assert!(!body.contains("top-secret-header"), "header value leaked in GET config: {body}");
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        let headers = detail["config"]["headers"].as_array().expect("headers status array");
+        assert!(
+            headers.iter().any(|item| item["name"] == "Authorization" && item["is_set"] == true),
+            "{detail}"
+        );
+
+        // PATCH: empty value keeps the existing secret; omitted entries are preserved; new keys
+        // are added; null deletes one key; a null field clears all.
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            "/api/mcp/servers/redact-stdio",
+            Some(json!({"env": {"API_TOKEN": "", "NEW_KEY": "new-value"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let settings = read_home_settings(&home);
+        assert_eq!(settings["mcp_servers"]["redact-stdio"]["env"]["API_TOKEN"], json!(env_secret));
+        assert_eq!(settings["mcp_servers"]["redact-stdio"]["env"]["NEW_KEY"], json!("new-value"));
+
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            "/api/mcp/servers/redact-stdio",
+            Some(json!({"env": {"API_TOKEN": null}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let settings = read_home_settings(&home);
+        assert!(settings["mcp_servers"]["redact-stdio"]["env"].get("API_TOKEN").is_none());
+        assert_eq!(settings["mcp_servers"]["redact-stdio"]["env"]["NEW_KEY"], json!("new-value"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_stdio_child_uses_configured_or_manager_working_directory() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-child-cwd");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+        let _ = &home;
+
+        let manager_cwd = dir.path().join("manager-cwd");
+        let explicit_cwd = dir.path().join("explicit-cwd");
+        std::fs::create_dir_all(&manager_cwd).unwrap();
+        std::fs::create_dir_all(&explicit_cwd).unwrap();
+        let marker_default = dir.path().join("pwd-default.txt");
+        let marker_explicit = dir.path().join("pwd-explicit.txt");
+
+        let mut from_manager = McpServerConfig::stdio(
+            "from-manager-cwd",
+            "sh",
+            vec![
+                "-c".into(),
+                format!("pwd > {}; exit 1", marker_default.display()),
+            ],
+        );
+        from_manager.cwd = None;
+        let mut explicit = McpServerConfig::stdio(
+            "explicit-cwd",
+            "sh",
+            vec![
+                "-c".into(),
+                format!("pwd > {}; exit 1", marker_explicit.display()),
+            ],
+        );
+        explicit.cwd = Some(explicit_cwd.to_string_lossy().into_owned());
+
+        let config = Config {
+            cwd: manager_cwd.clone(),
+            mcp_timeout_ms: 1_000,
+            mcp_servers: std::collections::HashMap::from([
+                ("from-manager-cwd".to_string(), from_manager),
+                ("explicit-cwd".to_string(), explicit),
+            ]),
+            ..Config::default()
+        };
+        let _manager = McpManager::connect_all(&config).await;
+
+        for _ in 0..100 {
+            if marker_default.exists() && marker_explicit.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let expected_default = std::fs::read_to_string(&marker_default).expect("manager-cwd marker written");
+        let expected_explicit =
+            std::fs::read_to_string(&marker_explicit).expect("explicit-cwd marker written");
+        assert_eq!(
+            std::fs::canonicalize(expected_default.trim()).unwrap(),
+            std::fs::canonicalize(&manager_cwd).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(expected_explicit.trim()).unwrap(),
+            std::fs::canonicalize(&explicit_cwd).unwrap()
+        );
     }
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { errorMessage, isAbortError } from "@/lib/utils";
 import {
   fetchVulns,
@@ -17,6 +18,8 @@ export type VulnConnState = "connecting" | "connected" | "reconnecting";
 export interface UseTrafficVulnsOptions {
   /** Project scope for the snapshot + live events; `null`/omitted keeps every project. */
   projectId?: string | null;
+  /** Session scope for the snapshot + live events; `null`/omitted keeps every session. */
+  sessionId?: string | null;
 }
 
 export interface UseTrafficVulnsResult {
@@ -27,8 +30,9 @@ export interface UseTrafficVulnsResult {
   refresh: () => void;
 }
 
-/** Keep only live items that belong to the selected project (unknown ownership is kept). */
-function streamItemMatches(item: VulnRecord, projectId: string | null): boolean {
+/** Keep only live items that belong to the selected project/session. */
+function streamItemMatches(item: VulnRecord, projectId: string | null, sessionId: string | null): boolean {
+  if (sessionId && item.session_id !== sessionId) return false;
   if (!projectId) return true;
   if (projectId === "unassigned") return item.project_id === undefined || item.project_id === null;
   return item.project_id === undefined || item.project_id === projectId;
@@ -51,8 +55,11 @@ const LIVE_EVENT_LOG_LIMIT = 2000;
  */
 export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVulnsResult {
   const projectId = options?.projectId?.trim() || null;
+  const sessionId = options?.sessionId?.trim() || null;
   const projectIdRef = React.useRef<string | null>(projectId);
   projectIdRef.current = projectId;
+  const sessionIdRef = React.useRef<string | null>(sessionId);
+  sessionIdRef.current = sessionId;
 
   const [items, setItems] = React.useState<VulnRecord[]>([]);
   const [connState, setConnState] = React.useState<VulnConnState>("connecting");
@@ -72,27 +79,45 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
     liveLogRef.current = [];
     setLoading(true);
     setItems([]);
+    setError(null);
 
     const loadSnapshot = async () => {
       const scope = projectIdRef.current;
+      const sessionScope = sessionIdRef.current;
       const sinceSeq = liveSeqRef.current;
       try {
-        const data = await fetchVulns({ limit: VULN_RECENT_LIMIT, project_id: scope ?? undefined });
-        if (disposed || projectIdRef.current !== scope) return;
+        const data = await fetchVulns({
+          limit: VULN_RECENT_LIMIT,
+          project_id: scope ?? undefined,
+          session_id: sessionScope ?? undefined,
+        });
+        if (disposed || projectIdRef.current !== scope || sessionIdRef.current !== sessionScope) return;
         // Always replace with the authoritative snapshot, then replay live events that arrived
         // after the request started so nothing is lost and deleted/expired rows cannot linger.
         let next = replaceVulnRecords(data.items);
         for (const logged of liveLogRef.current) {
           if (logged.seq <= sinceSeq) continue;
           next = reduceVulnStreamEvent(next, logged.event, {
-            matches: (item) => streamItemMatches(item, scope),
+            matches: (item) => streamItemMatches(item, scope, sessionScope),
           });
         }
         setItems(next);
         setError(null);
         snapshotOk = true;
       } catch (err) {
-        if (disposed || isAbortError(err) || projectIdRef.current !== scope) return;
+        if (disposed || isAbortError(err) || projectIdRef.current !== scope || sessionIdRef.current !== sessionScope) {
+          return;
+        }
+        // 403 from a superseded project/session scope: discard silently.
+        if (
+          isStaleScopeError(
+            err,
+            { projectId: scope, sessionId: sessionScope },
+            { projectId: projectIdRef.current, sessionId: sessionIdRef.current },
+          )
+        ) {
+          return;
+        }
         setError(errorMessage(err));
       } finally {
         if (!disposed) setLoading(false);
@@ -110,7 +135,7 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
       }
       setItems((prev) =>
         reduceVulnStreamEvent(prev, event, {
-          matches: (item) => streamItemMatches(item, projectIdRef.current),
+          matches: (item) => streamItemMatches(item, projectIdRef.current, sessionIdRef.current),
         }),
       );
     };
@@ -132,7 +157,7 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
         },
         onEvent: applyEvent,
       },
-      { project_id: projectId },
+      { project_id: projectId, session_id: sessionId },
     );
 
     return () => {
@@ -140,7 +165,7 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
       reloadRef.current = async () => {};
       disposeStream();
     };
-  }, [projectId]);
+  }, [projectId, sessionId]);
 
   const refresh = React.useCallback(() => {
     void reloadRef.current();

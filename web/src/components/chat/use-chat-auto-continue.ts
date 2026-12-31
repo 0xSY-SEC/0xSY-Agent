@@ -3,12 +3,14 @@
 import * as React from "react";
 import { toast } from "sonner";
 import { continueSession } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import { errorMessage } from "@/lib/utils";
 import { AUTO_CONTINUE_COUNTDOWN_SECONDS, AUTO_CONTINUE_MAX_ATTEMPTS, autoContinueEnabled } from "./chat-page-helpers";
 
 export interface UseChatAutoContinueParams {
   activeId: string | null;
   activeIdRef: React.RefObject<string | null>;
+  activeSessionProjectRef: React.RefObject<string | null>;
   interruptionSig: string | null;
   interruptedSigRef: React.RefObject<string | null>;
   running: boolean;
@@ -32,6 +34,7 @@ export interface UseChatAutoContinueParams {
 export function useChatAutoContinue({
   activeId,
   activeIdRef,
+  activeSessionProjectRef,
   interruptionSig,
   interruptedSigRef,
   running,
@@ -58,13 +61,24 @@ export function useChatAutoContinue({
     continuingRef.current = true;
     if (auto) setAutoContinuing(true);
     else setContinuing(true);
+    const requestedProjectId = activeSessionProjectRef.current;
     try {
-      await continueSession(id);
+      await continueSession(id, requestedProjectId);
       if (activeIdRef.current !== id) return;
       // `run_start` on the SSE stream will also clear this and mark the session running.
       setInterrupted(null);
     } catch (error) {
       if (activeIdRef.current !== id) return;
+      // 403 for a superseded project scope is expected after a project switch: drop silently.
+      if (
+        isStaleScopeError(
+          error,
+          { projectId: requestedProjectId, sessionId: id },
+          { projectId: activeSessionProjectRef.current, sessionId: id },
+        )
+      ) {
+        return;
+      }
       if (auto) {
         // Stop the auto path on failure: keep the manual banner (and its toast) instead.
         const sig = interruptedSigRef.current;

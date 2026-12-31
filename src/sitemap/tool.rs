@@ -1,6 +1,6 @@
 //! AI tool `site_map`: query the site -> JS -> URL path roadmap built from browser traffic.
 
-use crate::browser::{BrowserPool, resolve_pool_for_tool};
+use crate::browser::{BrowserPool, resolve_pool_for_tool_scoped};
 use crate::sitemap::index::{
     EndpointRecord, SiteSummary, TreeParams, validate_category_tag_filter,
 };
@@ -248,42 +248,66 @@ impl Tool for SiteMapTool {
             return Ok(ToolResult::error(msg));
         }
         let action = input.get("action").and_then(Value::as_str).unwrap_or("overview").to_string();
-        let pool = resolve_pool_for_tool(
+        let pool = match resolve_pool_for_tool_scoped(
             self.pool.as_ref(),
             ctx.tools.as_ref(),
             &ctx.cwd,
             &ctx.tool_output_dir,
-        );
+            ctx.session_id.as_deref(),
+            ctx.project_id.as_deref(),
+            ctx.traffic.is_some(),
+        ) {
+            Ok(pool) => pool,
+            Err(err) => return Ok(ToolResult::error(format!("site_map: {err}"))),
+        };
         let store = pool.sitemap_store();
 
         let bi = non_empty_str(&input, "browser_instance");
+        let caller_project = ctx
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let caller_session = ctx
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_project = non_empty_str(&input, "project_id");
+        let explicit_session = non_empty_str(&input, "session_id");
+        // Caller scope is a hard filter that the model cannot widen with explicit input
+        // parameters (mirrors `traffic_query`/`traffic_get`): a different project/session id
+        // is rejected instead of silently overriding the caller's own scope.
+        if let (Some(caller), Some(explicit)) = (caller_project.as_deref(), explicit_project.as_deref())
+            && caller != explicit
+        {
+            return Ok(ToolResult::error(format!(
+                "site_map: project_id `{explicit}` is outside the caller's project scope (caller project `{caller}`)"
+            )));
+        }
+        if let (Some(caller), Some(explicit)) = (caller_session.as_deref(), explicit_session.as_deref())
+            && caller != explicit
+        {
+            return Ok(ToolResult::error(format!(
+                "site_map: session_id `{explicit}` is outside the caller's session scope (caller session `{caller}`)"
+            )));
+        }
         let session_id = if bi.is_some() {
-            None
+            // `browser_instance` selects the instance directly (it may be a pool key such as
+            // `<session>:<tab>`); the caller's project filter and the explicit-session check
+            // above still constrain what can be read.
+            caller_session.clone()
         } else {
-            non_empty_str(&input, "session_id").or_else(|| {
-                ctx.session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
+            caller_session.clone().or_else(|| explicit_session.clone())
         };
         let bi_ref = bi.as_deref();
         let sid_ref = session_id.as_deref();
         let site_param = non_empty_str(&input, "site");
-        // Project scope: explicit input first, then the caller's project (unless the caller
-        // narrowed to an explicit browser_instance, mirroring the session_id behaviour).
-        let project_id = if bi.is_some() {
-            non_empty_str(&input, "project_id")
-        } else {
-            non_empty_str(&input, "project_id").or_else(|| {
-                ctx.project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string)
-            })
-        };
+        // Project scope: the caller's project is never dropped; an unscoped caller (CLI
+        // without a project) may filter freely with an explicit project_id.
+        let project_id = caller_project.clone().or_else(|| explicit_project.clone());
         let project_ref = project_id.as_deref();
 
         let owner_filter: Option<String> = match non_empty_str(&input, "owner") {

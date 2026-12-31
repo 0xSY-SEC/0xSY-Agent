@@ -34,6 +34,10 @@ send_lock = threading.Lock()
 screencast_stop_event = threading.Event()
 click_redirect_pending = False
 extra_tabs = []
+# Long-running fake operations (wait / hang://) run on worker threads so the main stdin
+# loop can still receive a request-scoped `cancel` and wake them via their threading.Event.
+pending_ops = {}      # request id -> threading.Event
+pending_lock = threading.Lock()
 
 # Tab-isolation simulation state:
 slots = {}           # slot_key -> {url, title, target_id, tab_handle}
@@ -289,6 +293,9 @@ for raw in sys.stdin:
         saved["self_pid"] = os.getpid()
         with open(os.path.join(screenshot_dir, "start_params.json"), "w") as f:
             json.dump(saved, f)
+        start_delay_ms = float(os.environ.get("OXSY_FAKE_START_DELAY_MS", "0") or 0)
+        if start_delay_ms > 0:
+            time.sleep(min(start_delay_ms, 60000.0) / 1000.0)
         crash_marker = os.path.join(screenshot_dir, ".crashed_once")
         send({
             "id": mid,
@@ -331,7 +338,15 @@ for raw in sys.stdin:
             f.write(json.dumps(params) + "\n")
         send({"id": mid, "result": {"ok": True}})
     elif method == "cancel":
-        send({"id": mid, "result": {"ok": True, "target_id": None}})
+        rid = params.get("request_id")
+        cancelled = False
+        with pending_lock:
+            if rid is not None:
+                ev = pending_ops.pop(rid, None)
+                if ev is not None:
+                    ev.set()
+                    cancelled = True
+        send({"id": mid, "result": {"ok": True, "target_id": None, "cancelled": cancelled, "request_id": rid}})
     elif method == "view":
         def ensure_view():
             global view_active_tid, view_tab_seq
@@ -539,7 +554,19 @@ for raw in sys.stdin:
         if action == "navigate" and url.startswith("hang://"):
             sys.stderr.write("hanging forever...\n")
             sys.stderr.flush()
-            time.sleep(3600)
+            ev = threading.Event()
+            with pending_lock:
+                pending_ops[mid] = ev
+
+            def _hang_worker(req_id=mid):
+                cancelled = ev.wait(3600)
+                with pending_lock:
+                    pending_ops.pop(req_id, None)
+                if cancelled:
+                    send({"id": req_id, "error": {"message": "operation cancelled"}})
+
+            threading.Thread(target=_hang_worker, daemon=True).start()
+            continue
         if action == "stderr_flood" or (action == "type" and params.get("text") == "flood"):
             chunk = "E" * 200 + "\n"
             for _ in range(4000):
@@ -602,8 +629,22 @@ for raw in sys.stdin:
             version_counter += 1
             send({"id": mid, "result": act_result("Went forward", {"state_text": state_text()})})
         elif action == "wait":
-            time.sleep(min(float(params.get("seconds") or 0), 1.0))
-            send({"id": mid, "result": act_result("Waited " + str(params.get("seconds")) + "s", {"state_text": state_text()})})
+            wait_secs = min(float(params.get("seconds") or 0), 300.0)
+            requested_seconds = params.get("seconds")
+            ev = threading.Event()
+            with pending_lock:
+                pending_ops[mid] = ev
+
+            def _wait_worker(seconds=wait_secs, req_id=mid, cancel_ev=ev, requested=requested_seconds):
+                cancelled = cancel_ev.wait(seconds)
+                with pending_lock:
+                    pending_ops.pop(req_id, None)
+                if cancelled:
+                    send({"id": req_id, "error": {"message": "operation cancelled"}})
+                else:
+                    send({"id": req_id, "result": act_result("Waited " + str(requested) + "s", {"state_text": state_text()})})
+
+            threading.Thread(target=_wait_worker, daemon=True).start()
         elif action == "screenshot":
             os.makedirs(screenshot_dir, exist_ok=True)
             shot_counter += 1

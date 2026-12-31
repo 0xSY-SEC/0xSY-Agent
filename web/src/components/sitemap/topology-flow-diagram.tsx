@@ -902,7 +902,9 @@ export function TopologyFlowDiagram({
   const [contentSize, setContentSize] = React.useState({ width: 0, height: 0 });
   const fitActiveRef = React.useRef(false);
   const lastResetSignalRef = React.useRef(resetSignal);
-  const lastFitSignalRef = React.useRef(fitSignal);
+  // `null` so the first mount always performs the initial fit, even when the parent bumps the
+  // fit signal in the same render that mounts the diagram.
+  const lastFitSignalRef = React.useRef<number | null>(null);
 
   // Track the unscaled content box so the scroll sizer matches the CSS-scaled diagram.
   React.useEffect(() => {

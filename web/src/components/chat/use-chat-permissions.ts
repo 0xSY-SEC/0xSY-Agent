@@ -3,6 +3,7 @@
 import * as React from "react";
 import { toast } from "sonner";
 import { isPermissionGoneError, postPermissionDecision } from "@/lib/api";
+import { isStaleScopeError } from "@/lib/api-scope";
 import type { PermissionDecision } from "@/lib/types";
 import { errorMessage } from "@/lib/utils";
 import { PERMISSION_DISMISS_DELAY_MS, patchPendingPermission, removePendingPermission } from "./chat-page-helpers";
@@ -10,9 +11,10 @@ import type { PendingPermission } from "./permission-approval-card";
 
 export interface UseChatPermissionsParams {
   activeId: string | null;
+  activeSessionProjectRef: React.RefObject<string | null>;
 }
 
-export function useChatPermissions({ activeId }: UseChatPermissionsParams) {
+export function useChatPermissions({ activeId, activeSessionProjectRef }: UseChatPermissionsParams) {
   // Pending interactive tool-permission approvals keyed by session id; only the active session renders.
   const [pendingPermissions, setPendingPermissions] = React.useState<Record<string, PendingPermission[]>>({});
   /** Request ids with an in-flight `POST /permission` (double-submit guard). */
@@ -43,6 +45,7 @@ export function useChatPermissions({ activeId }: UseChatPermissionsParams) {
     [pendingPermissions, activeId],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: hook params are stable refs/setters from ChatPage; project refs are read at call time.
   const handlePermissionDecide = React.useCallback(async (request: PendingPermission, decision: PermissionDecision) => {
     const { sessionId, requestId } = request;
     if (!sessionId || !requestId) return;
@@ -55,8 +58,9 @@ export function useChatPermissions({ activeId }: UseChatPermissionsParams) {
         error: undefined,
       }),
     );
+    const requestedProjectId = activeSessionProjectRef.current;
     try {
-      await postPermissionDecision(sessionId, requestId, decision);
+      await postPermissionDecision(sessionId, requestId, decision, undefined, requestedProjectId);
       permissionSubmittingRef.current.delete(requestId);
       // The matching `permission_resolved` event may already have removed the card.
       setPendingPermissions((prev) => removePendingPermission(prev, sessionId, requestId));
@@ -67,6 +71,23 @@ export function useChatPermissions({ activeId }: UseChatPermissionsParams) {
         (item) => item.requestId === requestId,
       );
       if (!stillPresent) return;
+      if (
+        isStaleScopeError(
+          error,
+          { projectId: requestedProjectId, sessionId },
+          { projectId: activeSessionProjectRef.current, sessionId },
+        )
+      ) {
+        // 403 from a superseded project/session scope: drop silently without sticking the card.
+        setPendingPermissions((prev) =>
+          patchPendingPermission(prev, sessionId, requestId, {
+            submitting: false,
+            submittingDecision: undefined,
+            error: undefined,
+          }),
+        );
+        return;
+      }
       if (isPermissionGoneError(error)) {
         // 409 (expired / already resolved) or 404 (unknown request): show 已过期, then close.
         toast.error("权限请求已过期", {

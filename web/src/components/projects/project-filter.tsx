@@ -110,6 +110,11 @@ export function ProjectFilter({
     value.startsWith(PROJECT_PREFIX) && !findProjectById(projects, value.slice(PROJECT_PREFIX.length))
       ? PROJECT_FILTER_ALL
       : value;
+  // Notify the owner when an unknown/stale pinned project is normalized, so pages that build
+  // server queries from `value` do not keep querying a deleted project while showing "全部项目".
+  React.useEffect(() => {
+    if (normalizedValue !== value) onChange(PROJECT_FILTER_ALL);
+  }, [normalizedValue, value, onChange]);
   const others = React.useMemo(
     () => projects.filter((project) => project.id !== activeProjectId),
     [projects, activeProjectId],

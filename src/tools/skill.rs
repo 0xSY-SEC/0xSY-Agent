@@ -12,14 +12,15 @@
 //!   skill's `agent` field (falling back to `general-purpose`), the skill's `model`
 //!   overrides the child model, and `allowed-tools` narrows the child tool pool on top of
 //!   the agent definition's tool set. Only the child's final report is returned:
-//!   `Skill "<name>" completed (forked execution).\n\nResult:\n<text>`; the child's
-//!   progress deltas never reach the parent stream.
+//!   `Skill "<name>" completed (forked execution).\n\n<wrapped report>` (the report body goes
+//!   through `wrap_subagent_report`, the same untrusted-content frame used for `agent`
+//!   results); the child's progress deltas never reach the parent stream.
 //!
 //! `is_read_only` and `is_concurrency_safe` are both `false`: invoking a skill changes the
 //! model's subsequent behaviour and only one skill should run at a time.
 
 use crate::agents::registry::GENERAL_PURPOSE_AGENT;
-use crate::agents::runtime::{SubagentOptions, run_subagent};
+use crate::agents::runtime::{SubagentOptions, run_subagent, wrap_subagent_report};
 use crate::permissions::PermissionDecision;
 use crate::skills::definition::{SkillContext, SkillDefinition};
 use crate::skills::expansion::{EmbeddedShellPolicy, expand_skill_with_shell_guarded};
@@ -284,9 +285,9 @@ impl SkillTool {
         match run_subagent(parent, &def, &prompt, options).await {
             Ok(outcome) => {
                 let content = format!(
-                    "Skill \"{}\" completed (forked execution).\n\nResult:\n{}",
+                    "Skill \"{}\" completed (forked execution).\n\n{}",
                     skill.name,
-                    outcome.text.trim_end()
+                    wrap_subagent_report(&outcome.text)
                 );
                 ToolResult::ok(content).with_summary(summary)
             }
@@ -636,7 +637,7 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!child.system.contains("PARENT-SECRET-HISTORY"));
         assert_eq!(
             child.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "skill", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "asset_query", "domain_collect", "company_query", "domain_brute", "host_collide", "port_scan", "due_diligence", "skill", "respond_to_parent"],
             "subagent tool pool drops agent and task tools"
         );
         let child_messages = child.messages.as_array().unwrap();
@@ -657,7 +658,15 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!results[0].1);
         assert_eq!(
             results[0].2,
-            "Skill \"forked\" completed (forked execution).\n\nResult:\nchild reported FORK-TOKEN-42"
+            format!(
+                "Skill \"forked\" completed (forked execution).\n\n{}",
+                wrap_subagent_report("child reported FORK-TOKEN-42")
+            )
+        );
+        assert!(
+            results[0].2.contains("[Subagent report]"),
+            "forked skill report must use the untrusted-content frame: {}",
+            results[0].2
         );
 
         // Child progress/text never reaches the parent event stream; the summary is (fork).
@@ -726,7 +735,10 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(
             result.content,
-            "Skill \"explore-fork\" completed (forked execution).\n\nResult:\nrestricted result"
+            format!(
+                "Skill \"explore-fork\" completed (forked execution).\n\n{}",
+                wrap_subagent_report("restricted result")
+            )
         );
         assert_eq!(result.summary.as_deref(), Some("skill explore-fork (fork)"));
 
@@ -764,7 +776,10 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(
             result.content,
-            "Skill \"missing-agent\" completed (forked execution).\n\nResult:\nfallback ok"
+            format!(
+                "Skill \"missing-agent\" completed (forked execution).\n\n{}",
+                wrap_subagent_report("fallback ok")
+            )
         );
         let seen = provider.seen();
         assert_eq!(seen.len(), 1);

@@ -94,12 +94,18 @@ pub async fn fetch_via_browser(
     {
         return Some(Err(scope_blocked_message(err)));
     }
-    let pool = crate::browser::resolve_pool_for_tool(
+    let pool = match crate::browser::resolve_pool_for_tool_scoped(
         None,
         tool_ctx.tools.as_ref(),
         &tool_ctx.cwd,
         &tool_ctx.tool_output_dir,
-    );
+        tool_ctx.session_id.as_deref(),
+        tool_ctx.project_id.as_deref(),
+        tool_ctx.traffic.is_some(),
+    ) {
+        Ok(pool) => pool,
+        Err(err) => return Some(Err(format!("browser rendering skipped: {err}"))),
+    };
     let inst = match pool
         .get_or_create_checked_with_project(
             tool_ctx.session_id.as_deref(),

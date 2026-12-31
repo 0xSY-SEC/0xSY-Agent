@@ -1,9 +1,11 @@
 "use client";
 
-import { Folder, MessageSquare, Network, Pencil, ShieldAlert, Trash2 } from "lucide-react";
-import type * as React from "react";
+import { Folder, MessageSquare, Network, Pencil, Server, ShieldAlert, Trash2 } from "lucide-react";
+import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
+import { ProjectEnvDialog } from "@/components/projects/project-env-dialog";
+import { ProjectEnvStatusBadge } from "@/components/projects/project-env-status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
@@ -42,6 +44,9 @@ export interface ProjectCardProps {
 
 export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: ProjectCardProps) {
   const { setActiveProject } = useAppStore();
+  const [envDialogOpen, setEnvDialogOpen] = React.useState(false);
+  const env = project.env ?? null;
+  const envStatus = env?.status ?? "not_enabled";
 
   const handleSetActive = () => {
     setActiveProject(project.id, { syncUrl: false });
@@ -49,127 +54,166 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
   };
 
   return (
-    <Card
-      className={cn(
-        "@container min-w-0 gap-4 py-5 transition-colors hover:border-foreground/20",
-        isActive && "border-primary/70 bg-primary/[0.04] ring-2 ring-primary/25",
-      )}
-      data-testid="project-card"
-      data-project-id={project.id}
-      data-active={isActive ? "true" : "false"}
-    >
-      <CardHeader className="px-5">
-        <div className="flex items-start gap-3">
-          <span
-            className="flex size-avatar-lg shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white shadow-xs"
-            style={{ backgroundColor: projectColorHex(project.color) }}
-            aria-hidden="true"
-          >
-            {projectInitial(project.name)}
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onEnter(project)}
-                className="max-w-full truncate text-left text-base font-semibold hover:underline focus-visible:underline focus-visible:outline-none"
-                title={`进入项目：${project.name}`}
-                data-testid="project-card-enter-title"
-              >
-                {project.name}
-              </button>
-              {project.is_default ? (
-                <Badge variant="secondary" className="px-2 text-[10px] font-normal">
-                  默认
-                </Badge>
-              ) : null}
-              {isActive ? (
-                <Badge className="px-2 text-[10px] font-medium" data-testid="project-card-active-badge">
-                  当前项目
-                </Badge>
-              ) : null}
+    <>
+      <Card
+        className={cn(
+          "@container min-w-0 gap-4 py-5 transition-colors hover:border-foreground/20",
+          isActive && "border-primary/70 bg-primary/[0.04] ring-2 ring-primary/25",
+        )}
+        data-testid="project-card"
+        data-project-id={project.id}
+        data-active={isActive ? "true" : "false"}
+      >
+        <CardHeader className="px-5">
+          <div className="flex items-start gap-3">
+            <span
+              className="flex size-avatar-lg shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white shadow-xs"
+              style={{ backgroundColor: projectColorHex(project.color) }}
+              aria-hidden="true"
+            >
+              {projectInitial(project.name)}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onEnter(project)}
+                  className="max-w-full truncate text-left text-base font-semibold hover:underline focus-visible:underline focus-visible:outline-none"
+                  title={`进入项目：${project.name}`}
+                  data-testid="project-card-enter-title"
+                >
+                  {project.name}
+                </button>
+                {project.is_default ? (
+                  <Badge variant="secondary" className="px-2 text-[10px] font-normal">
+                    默认
+                  </Badge>
+                ) : null}
+                {isActive ? (
+                  <Badge className="px-2 text-[10px] font-medium" data-testid="project-card-active-badge">
+                    当前项目
+                  </Badge>
+                ) : null}
+              </div>
+              <p className="mt-1 line-clamp-2 min-h-9 text-xs leading-relaxed text-muted-foreground">
+                {project.description || "暂无描述"}
+              </p>
             </div>
-            <p className="mt-1 line-clamp-2 min-h-9 text-xs leading-relaxed text-muted-foreground">
-              {project.description || "暂无描述"}
-            </p>
           </div>
-        </div>
-      </CardHeader>
+        </CardHeader>
 
-      <CardContent className="flex flex-col gap-3 px-5">
-        <div
-          className="flex items-center gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
-          title={project.cwd || "使用后端服务的默认工作目录"}
-        >
-          <Folder className="size-icon shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{project.cwd || "使用服务默认工作目录"}</span>
-        </div>
-        <div className="grid grid-cols-3 gap-2">
-          <StatBlock icon={MessageSquare} label="会话" value={project.session_count} />
-          <StatBlock icon={ShieldAlert} label="漏洞" value={project.vuln_count} />
-          <StatBlock icon={Network} label="流量" value={project.traffic_count} />
-        </div>
-      </CardContent>
+        <CardContent className="flex flex-col gap-3 px-5">
+          <div
+            className="flex items-center gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
+            title={project.cwd || "使用后端服务的默认工作目录"}
+          >
+            <Folder className="size-icon shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+              {project.cwd || "使用服务默认工作目录"}
+            </span>
+          </div>
+          <div
+            className="min-w-0 space-y-2 rounded-md border bg-muted/20 px-3 py-2"
+            data-testid={`project-env-block-${project.id}`}
+            data-env-status={envStatus}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <Server className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="shrink-0 text-muted-foreground">环境</span>
+              <ProjectEnvStatusBadge status={envStatus} />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="ml-auto h-control-xs shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                onClick={() => setEnvDialogOpen(true)}
+                data-testid={`project-env-open-${project.id}`}
+                aria-label={`查看项目 ${project.name} 的环境详情`}
+              >
+                环境详情
+              </Button>
+            </div>
+            {env?.reason ? (
+              <p
+                className={cn(
+                  "text-[11px] leading-relaxed break-words",
+                  env.status === "failed" ? "text-destructive" : "text-muted-foreground",
+                )}
+                title={env.reason}
+                data-testid={`project-env-reason-${project.id}`}
+              >
+                {env.reason}
+              </p>
+            ) : null}
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <StatBlock icon={MessageSquare} label="会话" value={project.session_count} />
+            <StatBlock icon={ShieldAlert} label="漏洞" value={project.vuln_count} />
+            <StatBlock icon={Network} label="流量" value={project.traffic_count} />
+          </div>
+        </CardContent>
 
-      <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0">
-        <span className="truncate text-[11px] text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
-          更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          {!isActive ? (
+        <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0">
+          <span className="truncate text-[11px] text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
+            更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {!isActive ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-control-sm px-3 text-xs"
+                onClick={handleSetActive}
+                title="设为当前项目：仅切换全局当前项目，不离开本页"
+                data-testid="project-card-set-active"
+              >
+                设为当前
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              className="h-control-sm flex-1 px-3 text-xs"
+              onClick={() => onEnter(project)}
+              title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
+              data-testid="project-card-enter"
+            >
+              进入项目
+            </Button>
             <Button
               type="button"
               variant="outline"
-              size="sm"
-              className="h-control-sm px-3 text-xs"
-              onClick={handleSetActive}
-              title="设为当前项目：仅切换全局当前项目，不离开本页"
-              data-testid="project-card-set-active"
+              size="icon-sm"
+              className="size-control-sm"
+              onClick={() => onEdit(project)}
+              aria-label={`编辑项目 ${project.name}`}
+              title="编辑项目"
+              data-testid="project-card-edit"
             >
-              设为当前
+              <Pencil />
             </Button>
-          ) : null}
-          <Button
-            type="button"
-            size="sm"
-            className="h-control-sm flex-1 px-3 text-xs"
-            onClick={() => onEnter(project)}
-            title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
-            data-testid="project-card-enter"
-          >
-            进入项目
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="icon-sm"
-            className="size-control-sm"
-            onClick={() => onEdit(project)}
-            aria-label={`编辑项目 ${project.name}`}
-            title="编辑项目"
-            data-testid="project-card-edit"
-          >
-            <Pencil />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="size-control-sm text-muted-foreground hover:text-destructive"
-            onClick={() => onDelete(project)}
-            aria-label={`删除项目 ${project.name}`}
-            title="删除项目"
-            data-testid="project-card-delete"
-          >
-            <Trash2 />
-          </Button>
-        </div>
-        <p className="text-[10px] leading-snug text-muted-foreground">
-          {isActive
-            ? "已是当前项目：「进入项目」会打开对话页面。"
-            : "「设为当前」只切换全局项目；「进入项目」会切换并打开对话。"}
-        </p>
-      </CardFooter>
-    </Card>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="size-control-sm text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(project)}
+              aria-label={`删除项目 ${project.name}`}
+              title="删除项目"
+              data-testid="project-card-delete"
+            >
+              <Trash2 />
+            </Button>
+          </div>
+          <p className="text-[10px] leading-snug text-muted-foreground">
+            {isActive
+              ? "已是当前项目：「进入项目」会打开对话页面。"
+              : "「设为当前」只切换全局项目；「进入项目」会切换并打开对话。"}
+          </p>
+        </CardFooter>
+      </Card>
+      <ProjectEnvDialog project={project} open={envDialogOpen} onOpenChange={setEnvDialogOpen} />
+    </>
   );
 }

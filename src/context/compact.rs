@@ -839,6 +839,7 @@ pub async fn autocompact_with_retry(
     let request = MessageParam::user(format_compact_request(&transcript));
     let mut ignore = |_: &str| {};
     let mut ignore_thinking = |_: &str| {};
+    let llm_started = std::time::Instant::now();
     let response = {
         // Reborrow the callback for this call so the request (which ties all its references
         // to one lifetime) borrows it only locally.
@@ -861,6 +862,52 @@ pub async fn autocompact_with_retry(
         )
         .await
     };
+    let llm_duration_ms =
+        u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let log_context = match usage {
+        Some(meta) => crate::logs::LogContext {
+            project_id: meta.project_id.clone(),
+            session_id: meta.session_id.clone(),
+            task_id: meta.task_id.clone(),
+        },
+        None => crate::logs::LogContext::default(),
+    };
+    let requested_model = usage
+        .map(|meta| meta.requested_model.clone())
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    match &response {
+        Ok(resp) => {
+            let model = if resp.effective_model.trim().is_empty() {
+                requested_model.as_str()
+            } else {
+                resp.effective_model.as_str()
+            };
+            let turn_usage = &resp.message.usage;
+            crate::logs::log_llm_request(
+                &log_context,
+                model,
+                turn_usage.input_tokens,
+                turn_usage.output_tokens,
+                turn_usage.cache_read_input_tokens.unwrap_or(0),
+                turn_usage.cache_creation_input_tokens.unwrap_or(0),
+                llm_duration_ms,
+                None,
+            );
+        }
+        Err(error) => {
+            crate::logs::log_llm_request(
+                &log_context,
+                &requested_model,
+                0,
+                0,
+                0,
+                0,
+                llm_duration_ms,
+                Some(&error.to_string()),
+            );
+        }
+    }
 
     let raw_summary = match response {
         Err(error) => {

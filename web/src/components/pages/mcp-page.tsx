@@ -21,6 +21,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError } from "@/lib/api";
 import {
   deleteMcpServer,
+  formatMcpError,
   listMcpServers,
   type McpServerInfo,
   reconnectMcpServer,
@@ -112,13 +113,15 @@ export function McpPage() {
         if (status === 404) unsupported = true;
         setLoadError({
           status,
-          message: errorMessage(error),
+          message: formatMcpError(error),
         });
         return false;
       } finally {
         if (!disposed && mySeq === seq) {
           setLoading(false);
-          if (manual) setRefreshing(false);
+          // Any settled latest refresh ends the manual spinner: a superseding visibility refresh
+          // (`manual=false`) aborts an in-flight manual call whose finally is skipped.
+          setRefreshing(false);
           if (unsupported) clearTimer();
           else schedule();
         }
@@ -178,16 +181,22 @@ export function McpPage() {
         void refreshRef.current(false);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) {
-          setActionUnavailable(true);
-          toast.error(UNAVAILABLE_TEXT);
+          if (/unknown mcp server/i.test(errorMessage(error))) {
+            toast.info("服务器已不存在", { description: name });
+            commitServers(serversRef.current.filter((server) => server.name !== name));
+            void refreshRef.current(false);
+          } else {
+            setActionUnavailable(true);
+            toast.error(UNAVAILABLE_TEXT);
+          }
         } else if (error instanceof ApiError && error.status === 409) {
-          const message = errorMessage(error);
+          const message = formatMcpError(error);
           const hint = /disabled|禁用/i.test(message) ? `服务器已禁用，请先启用后再重连（${message}）` : message;
           setActionError(`无法重连：${hint}`);
           toast.warning("无法重连", { description: hint });
           void refreshRef.current(false);
         } else {
-          const message = errorMessage(error);
+          const message = formatMcpError(error);
           setActionError(`重连失败：${message}`);
           toast.error("重连失败", { description: message });
         }
@@ -209,10 +218,16 @@ export function McpPage() {
         void refreshRef.current(false);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) {
-          setActionUnavailable(true);
-          toast.error(UNAVAILABLE_TEXT);
+          if (/unknown mcp server/i.test(errorMessage(error))) {
+            toast.info("服务器已不存在", { description: name });
+            commitServers(serversRef.current.filter((server) => server.name !== name));
+            void refreshRef.current(false);
+          } else {
+            setActionUnavailable(true);
+            toast.error(UNAVAILABLE_TEXT);
+          }
         } else {
-          const message = errorMessage(error);
+          const message = formatMcpError(error);
           setActionError(`${enabled ? "启用" : "禁用"}失败：${message}`);
           toast.error(enabled ? "启用失败" : "禁用失败", { description: message });
         }
@@ -248,7 +263,7 @@ export function McpPage() {
       setDeleteTarget(null);
       void refreshRef.current(false);
     } catch (error) {
-      const message = errorMessage(error);
+      const message = formatMcpError(error);
       if (error instanceof ApiError && error.status === 404) {
         if (/unknown mcp server/i.test(message)) {
           toast.info("服务器已不存在", { description: name });
@@ -310,10 +325,7 @@ export function McpPage() {
             ) : null}
           </div>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            支持 stdio 与 Streamable HTTP 传输，可直接在页面新增、编辑、删除服务器（自动写入{" "}
-            <code className="font-mono">settings.json</code> 的 <code className="font-mono">mcp_servers</code>{" "}
-            并即时连接/断开，无需重启）。HTTP 的 Token 建议使用{" "}
-            <code className="rounded-xs bg-muted px-1 py-1 font-mono text-[11px]">{`\${ENV_NAME}`}</code> 环境变量引用。
+            支持 stdio 与 Streamable HTTP 传输，可直接在页面新增、编辑、删除服务器，保存后即时连接/断开，无需重启。
           </p>
         </CardContent>
       </Card>
@@ -445,7 +457,7 @@ export function McpPage() {
           </DialogHeader>
           <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
             <AlertTriangle className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
-            <span>将从 settings.json 移除该服务器配置，立即断开连接并注销其全部 MCP 工具与 Prompts。</span>
+            <span>将移除该服务器配置，立即断开连接并注销其全部 MCP 工具与 Prompts。</span>
           </div>
           {deleteError ? (
             <p

@@ -23,7 +23,7 @@ use anthropic::types::messages::{
     StopReason, TextBlockParam, ToolResultBlockParam, ToolResultBlockParamContent,
     ToolResultBlockParamContentItem, ToolUseBlock, Usage,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -67,9 +67,17 @@ impl std::error::Error for AgentLoopError {}
 /// Consecutive identical tool calls (same name + canonical JSON input) that trigger a
 /// model-visible warning. Only one warning is injected per streak.
 pub const REPEATED_TOOL_CALL_WARNING_THRESHOLD: u32 = 3;
+/// Consecutive timeout/connection failures for the same target before a session-visible
+/// "target unavailable" notice is injected. The notice is advisory only: it does not stop
+/// the agent loop.
+pub const TARGET_FAILURE_WARNING_THRESHOLD: u32 = 5;
 /// Maximum number of anomaly `<system-reminder>` blocks injected per agent-loop run, so the
 /// warnings themselves cannot flood the context.
 pub const MAX_ANOMALY_WARNINGS_PER_TURN: u32 = 3;
+/// Maximum number of tool calls executed from one assistant turn. Calls beyond this limit are
+/// not executed; each receives an error `tool_result` telling the model to reduce the call
+/// count.
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 
 fn stable_json(value: &serde_json::Value) -> String {
     match value {
@@ -177,6 +185,203 @@ impl RepeatedToolCallTracker {
     }
 }
 
+fn tool_result_text(result: &ToolResultBlockParam) -> String {
+    match &result.content {
+        Some(ToolResultBlockParamContent::Text(text)) => text.clone(),
+        Some(ToolResultBlockParamContent::Blocks(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                ToolResultBlockParamContentItem::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(_) => String::new(),
+        None => String::new(),
+    }
+}
+
+fn extract_url_from_text(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '。' | '，')
+        });
+        if let Some(idx) = cleaned
+            .find("https://")
+            .or_else(|| cleaned.find("http://"))
+        {
+            return Some(
+                cleaned[idx..]
+                    .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']'))
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+fn walk_target_strings(value: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        serde_json::Value::String(text) => extract_url_from_text(text),
+        serde_json::Value::Array(items) => {
+            items.iter().find_map(|item| walk_target_strings(item, depth + 1))
+        }
+        serde_json::Value::Object(map) => map
+            .values()
+            .find_map(|item| walk_target_strings(item, depth + 1)),
+        _ => None,
+    }
+}
+
+fn extract_request_target(input: &serde_json::Value, error_text: &str) -> Option<String> {
+    if let Some(obj) = input.as_object() {
+        for key in [
+            "url",
+            "uri",
+            "endpoint",
+            "target_url",
+            "target",
+            "base_url",
+            "host",
+            "hostname",
+            "address",
+        ] {
+            if let Some(value) = obj.get(key).and_then(serde_json::Value::as_str) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    walk_target_strings(input, 0).or_else(|| extract_url_from_text(error_text))
+}
+
+fn request_target_key(target: &str) -> String {
+    let lower = target.trim().to_ascii_lowercase();
+    if let Some((_, rest)) = lower.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if !authority.is_empty() {
+            return authority.to_string();
+        }
+    }
+    lower.trim_end_matches('/').to_string()
+}
+
+fn looks_like_request_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "超时",
+        "connection refused",
+        "connection failed",
+        "connection reset",
+        "failed to connect",
+        "could not connect",
+        "connect error",
+        "connect timeout",
+        "error sending request",
+        "network is unreachable",
+        "no route to host",
+        "unreachable",
+        "failed to lookup",
+        "dns",
+        "econnrefused",
+        "econnreset",
+        "os error 110",
+        "os error 111",
+        "连接失败",
+        "无法连接",
+        "连接被拒绝",
+        "网络不可达",
+        "网络错误",
+        "请求超时",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Default)]
+struct TargetFailureState {
+    streak: u32,
+    warned: bool,
+}
+
+/// Tracks consecutive timeout/connection failures per request target. At the threshold it
+/// injects one advisory `<system-reminder>` and emits a `ModelAnomalyWarning` (category
+/// `target_unavailable`); it never stops the agent loop.
+struct TargetUnavailableTracker {
+    states: HashMap<String, TargetFailureState>,
+    pending_reminders: Vec<String>,
+}
+
+impl TargetUnavailableTracker {
+    fn new() -> Self {
+        Self { states: HashMap::new(), pending_reminders: Vec::new() }
+    }
+
+    fn reset(&mut self) {
+        self.states.clear();
+        self.pending_reminders.clear();
+    }
+
+    fn observe(
+        &mut self,
+        tool_uses: &[ToolUseBlock],
+        results: &[ToolResultBlockParam],
+        turn: u32,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let by_id: HashMap<&str, &ToolResultBlockParam> =
+            results.iter().map(|result| (result.tool_use_id.as_str(), result)).collect();
+        for block in tool_uses {
+            let Some(result) = by_id.get(block.id.as_str()).copied() else { continue };
+            let text = tool_result_text(result);
+            let Some(target) = extract_request_target(&block.input, &text) else { continue };
+            let key = request_target_key(&target);
+            if key.is_empty() {
+                continue;
+            }
+            let failed_request =
+                result.is_error.unwrap_or(false) && looks_like_request_failure(&text);
+            if failed_request {
+                let entry = self.states.entry(key).or_default();
+                entry.streak = entry.streak.saturating_add(1);
+                if entry.streak >= TARGET_FAILURE_WARNING_THRESHOLD && !entry.warned {
+                    entry.warned = true;
+                    let count = entry.streak;
+                    let message = format!(
+                        "目标当前不可用：{target} 已失败 {count} 次请求（连续 {count} 次超时或连接失败）。建议暂停对该目标的自动重试，先检查目标是否可达、服务是否正常运行或网络/授权配置是否正确。"
+                    );
+                    self.pending_reminders
+                        .push(format!("<system-reminder>\n{message}\n</system-reminder>"));
+                    let _ = tx.send(AgentEvent::ModelAnomalyWarning {
+                        turn,
+                        category: "target_unavailable".to_string(),
+                        severity: "warning".to_string(),
+                        observed_count: count,
+                        threshold: TARGET_FAILURE_WARNING_THRESHOLD,
+                        tool_name: Some(block.name.clone()),
+                        tool_call_id: Some(block.id.clone()),
+                        warning_injected: true,
+                        message,
+                    });
+                }
+            } else {
+                self.states.remove(&key);
+            }
+        }
+    }
+
+    fn take_reminders(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_reminders)
+    }
+}
+
 /// Spawn the agent loop on the current Tokio runtime and return its event stream.
 ///
 /// Errors are reported through [`AgentEvent::Error`] before the channel closes.
@@ -225,6 +430,7 @@ async fn run_agent_loop_inner(
     let mut invalid_attempts: u32 = 0;
     let mut end_turn_reminders: u32 = 0;
     let mut repeated_tools = RepeatedToolCallTracker::new();
+    let mut target_failures = TargetUnavailableTracker::new();
     let mut retrying_empty_tool_use = false;
     let mut consecutive_pause_turns: u32 = 0;
     // Last non-empty assistant text produced so far. Embedded in the `max_turns` / structured
@@ -261,6 +467,7 @@ async fn run_agent_loop_inner(
         let inbox_count = drain_inbox(ctx, &tx).await;
         if inbox_count > 0 {
             repeated_tools.reset();
+            target_failures.reset();
             retrying_empty_tool_use = false;
         }
 
@@ -368,6 +575,7 @@ async fn run_agent_loop_inner(
         let mut emitted_text_this_turn = false;
         let mut context_overflow_retries: u32 = 0;
         let cancel = ctx.cancel_flag.clone();
+        let llm_started = std::time::Instant::now();
         let response = loop {
             let provider: Arc<dyn LlmProvider> = if using_sticky {
                 Arc::clone(sticky_llm.as_ref().expect("sticky provider present"))
@@ -503,12 +711,32 @@ async fn run_agent_loop_inner(
                 if is_cancelled(ctx) {
                     return Err(cancel_agent_loop(turn, &tx));
                 }
+                let duration_ms =
+                    u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                crate::logs::log_llm_request(
+                    &llm_log_context(ctx),
+                    &ctx.model,
+                    0,
+                    0,
+                    0,
+                    0,
+                    duration_ms,
+                    Some(&err.to_string()),
+                );
                 let message = format!("LLM request failed on turn {turn}: {err}");
                 let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
                 return Err(AgentLoopError::new(turn, message));
             }
         };
 
+        let llm_model = {
+            let effective = response.effective_model.trim();
+            if effective.is_empty() {
+                ctx.model.clone()
+            } else {
+                effective.to_string()
+            }
+        };
         let crate::providers::LlmTurnResponse {
             mut message,
             mut stop_reason,
@@ -524,6 +752,16 @@ async fn run_agent_loop_inner(
         let stop_label = stop_reason.as_ref().map(|r| r.as_str()).unwrap_or("none").to_string();
         let turn_usage = usage_from_sdk(&message.usage);
         totals.add(turn_usage);
+        crate::logs::log_llm_request(
+            &llm_log_context(ctx),
+            &llm_model,
+            turn_usage.input_tokens,
+            turn_usage.output_tokens,
+            turn_usage.cache_read_input_tokens,
+            turn_usage.cache_creation_input_tokens,
+            u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            None,
+        );
 
         // Remember the context size reported by the API (input + cache read + cache creation
         // + output tokens) so the next iteration's autocompact check can use it.
@@ -585,6 +823,9 @@ async fn run_agent_loop_inner(
             }
         }
         let tool_uses: Vec<ToolUseBlock> = message.tool_uses().cloned().collect();
+        let allowed_tool_count = tool_uses.len().min(MAX_TOOL_CALLS_PER_TURN);
+        let allowed_tool_uses = &tool_uses[..allowed_tool_count];
+        let overflow_tool_uses = &tool_uses[allowed_tool_count..];
         let tool_infos: Vec<ToolUseInfo> = tool_uses
             .iter()
             .map(|block| ToolUseInfo {
@@ -603,7 +844,7 @@ async fn run_agent_loop_inner(
             ctx.output_schema
                 .as_ref()
                 .filter(|_| virtual_structured_enabled),
-            &tool_uses,
+            allowed_tool_uses,
             &malformed_tool_calls,
         );
         let assistant_event_text = match &structured_preview {
@@ -787,18 +1028,18 @@ async fn run_agent_loop_inner(
                 // `tool_use` gets exactly one matching `tool_result`.
                 let env = ctx.execution_env();
                 let mut accepted_structured = false;
-                let results: Vec<ToolResultBlockParam> = if let Some(schema) = ctx
+                let mut results: Vec<ToolResultBlockParam> = if let Some(schema) = ctx
                     .output_schema
                     .as_ref()
                     .filter(|_| {
                         virtual_structured_enabled
-                            && tool_uses
+                            && allowed_tool_uses
                                 .iter()
                                 .any(|b| b.name == STRUCTURED_OUTPUT_TOOL_NAME)
                     })
                     .cloned()
                 {
-                    let other_uses: Vec<ToolUseBlock> = tool_uses
+                    let other_uses: Vec<ToolUseBlock> = allowed_tool_uses
                         .iter()
                         .filter(|b| b.name != STRUCTURED_OUTPUT_TOOL_NAME)
                         .cloned()
@@ -819,7 +1060,7 @@ async fn run_agent_loop_inner(
                             .into()
                         };
                     let mut results = Vec::with_capacity(tool_uses.len());
-                    for block in &tool_uses {
+                    for block in allowed_tool_uses {
                         if block.name != STRUCTURED_OUTPUT_TOOL_NAME {
                             let result = other_results.pop_front().unwrap_or_else(|| {
                                 block.error_result("tool execution produced no result")
@@ -891,7 +1132,7 @@ async fn run_agent_loop_inner(
                     results
                 } else {
                     execute_tool_uses_with_pre_errors(
-                        &tool_uses,
+                        allowed_tool_uses,
                         &ctx.tools,
                         &env,
                         turn,
@@ -900,6 +1141,9 @@ async fn run_agent_loop_inner(
                     )
                     .await
                 };
+                // Calls beyond the per-turn limit are never executed; each still gets a paired
+                // error result (emitted in original tool_use order, after the allowed calls).
+                results.extend(cap_overflow_tool_results(overflow_tool_uses, turn, &tx));
 
                 // Surface inline tool-result images to the live partial transcript writer of a
                 // background subagent before the next model event is emitted, and wake the
@@ -915,7 +1159,9 @@ async fn run_agent_loop_inner(
                 apply_inline_skill_efforts(ctx, &tool_uses, &results);
                 apply_inline_skill_allowed_tools(ctx, &tool_uses, &results);
 
-                let reminders = repeated_tools.take_reminders();
+                target_failures.observe(&tool_uses, &results, turn, &tx);
+                let mut reminders = repeated_tools.take_reminders();
+                reminders.extend(target_failures.take_reminders());
                 if reminders.is_empty() {
                     ctx.messages.push(MessageParam::user(results));
                 } else {
@@ -1096,6 +1342,40 @@ async fn run_agent_loop_inner(
             }
         }
     }
+}
+
+/// Build paired error results for tool calls beyond [`MAX_TOOL_CALLS_PER_TURN`]: they are not
+/// executed and each gets a clear error `tool_result` so the model knows to reduce the call
+/// count. Events mirror a normal call (`ToolUseStart` + error `ToolResult`).
+fn cap_overflow_tool_results(
+    overflow: &[ToolUseBlock],
+    turn: u32,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Vec<ToolResultBlockParam> {
+    let mut results = Vec::with_capacity(overflow.len());
+    for block in overflow {
+        let content = format!(
+            "<tool_use_error>Error: 本轮工具调用超过上限，没有执行（最多 {MAX_TOOL_CALLS_PER_TURN} 个）。请减少本轮的 tool_use 数量后重试。</tool_use_error>"
+        );
+        let result = block.error_result(content.clone());
+        let _ = tx.send(AgentEvent::ToolUseStart {
+            turn,
+            id: block.id.clone(),
+            name: block.name.clone(),
+            input: block.input.clone(),
+        });
+        let _ = tx.send(AgentEvent::ToolResult {
+            turn,
+            id: block.id.clone(),
+            name: block.name.clone(),
+            summary: format!("超过单轮工具调用上限（{MAX_TOOL_CALLS_PER_TURN}），没有执行"),
+            is_error: true,
+            duration_ms: 0,
+            content,
+        });
+        results.push(result);
+    }
+    results
 }
 
 /// Record inline base64 images from this turn's tool results in the shared live-image map
@@ -1487,8 +1767,12 @@ fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
 /// keep running in the background).
 async fn wait_for_background_tasks(ctx: &AgentContext) {
     let cancel = ctx.cancel_flag.clone();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(ctx.async_task_wait_timeout_ms);
+    // `Instant + Duration` panics on overflow for a huge configured timeout; clamp instead.
+    let now = tokio::time::Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_millis(ctx.async_task_wait_timeout_ms))
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
+        .unwrap_or(now);
     loop {
         if is_cancelled(ctx) {
             tracing::debug!("cancelled while waiting for background tasks");
@@ -1840,6 +2124,15 @@ fn usage_from_sdk(usage: &Usage) -> UsageTotals {
     }
 }
 
+/// 模型调用日志使用的归属上下文（项目 / 会话 / 后台任务）。
+fn llm_log_context(ctx: &AgentContext) -> crate::logs::LogContext {
+    crate::logs::LogContext {
+        project_id: ctx.tool_ctx.project_id.clone(),
+        session_id: (!ctx.session_id.trim().is_empty()).then(|| ctx.session_id.clone()),
+        task_id: ctx.task_id.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,6 +2174,30 @@ mod tests {
         async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
             let text = input["text"].as_str().unwrap_or("").to_string();
             Ok(ToolResult::ok(format!("echo:{text}")).with_summary(format!("echo {text} → exit 0, 0.0s")))
+        }
+    }
+
+    struct FailingTargetTool;
+
+    #[async_trait]
+    impl Tool for FailingTargetTool {
+        fn name(&self) -> &str {
+            "fetch_probe"
+        }
+        fn description(&self) -> &str {
+            "simulate a target request timeout"
+        }
+        fn input_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            })
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::error(
+                "request failed: error sending request: operation timed out",
+            ))
         }
     }
 
@@ -2443,6 +2760,83 @@ mod tests {
         assert_eq!(tool_result["type"], "tool_result");
         assert_eq!(tool_result["tool_use_id"], "toolu_1");
         assert_eq!(tool_result["content"], "echo:hi");
+    }
+
+    #[tokio::test]
+    async fn tool_calls_beyond_per_turn_limit_are_not_executed_and_get_error_results() {
+        let calls: Vec<Value> = (0..70usize)
+            .map(|i| tool_use_block(&format!("toolu_{i}"), "echo", json!({"text": format!("n{i}")})))
+            .collect();
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(Value::Array(calls), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["Done".into()],
+                message: message_json(json!([text_block("Done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let done = run_agent_loop(&mut ctx, tx).await.expect("loop should finish");
+        assert_eq!(done.turns, 2);
+        let events = drain(&mut rx);
+
+        // Every tool_use is announced and receives exactly one result.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolUseStart { .. }))
+                .count(),
+            70
+        );
+        let tool_results: Vec<(&str, bool, &str)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { name, is_error, content, .. } => {
+                    Some((name.as_str(), *is_error, content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 70);
+        for (index, (name, is_error, content)) in tool_results.iter().enumerate() {
+            assert_eq!(*name, "echo");
+            if index < MAX_TOOL_CALLS_PER_TURN {
+                assert!(!*is_error, "call {index} must execute: {content}");
+                assert_eq!(*content, format!("echo:n{index}"));
+            } else {
+                assert!(*is_error, "call {index} beyond the limit must be rejected");
+                assert!(
+                    content.contains("超过上限") && content.contains("没有执行"),
+                    "call {index}: {content}"
+                );
+            }
+        }
+
+        // History: user, assistant(tool_use x70), user(tool_result x70), assistant(end_turn).
+        assert_eq!(ctx.messages.len(), 4);
+        let raw = serde_json::to_value(&ctx.messages[2]).expect("tool_result message");
+        let blocks = raw["content"].as_array().expect("tool_result blocks");
+        assert_eq!(blocks.len(), 70);
+        for (index, block) in blocks.iter().enumerate() {
+            assert_eq!(block["type"], "tool_result");
+            assert_eq!(block["tool_use_id"], format!("toolu_{index}"));
+            if index < MAX_TOOL_CALLS_PER_TURN {
+                assert_ne!(block.get("is_error").and_then(Value::as_bool), Some(true));
+                assert_eq!(block["content"], format!("echo:n{index}"));
+            } else {
+                assert_eq!(block.get("is_error").and_then(Value::as_bool), Some(true));
+                let content = block["content"].as_str().expect("error content");
+                assert!(
+                    content.contains("超过上限") && content.contains("没有执行"),
+                    "block {index}: {content}"
+                );
+            }
+        }
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
     }
 
     #[tokio::test]
@@ -3765,6 +4159,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn huge_background_wait_timeout_does_not_panic_or_hang() {
+        let provider = ScriptedProvider::new(Vec::new());
+        let mut ctx = test_ctx(provider, 10);
+        ctx.async_task_wait_timeout_ms = u64::MAX;
+        // No active tasks: returns immediately. With the old unchecked `Instant + Duration`
+        // the deadline computation panicked on overflow.
+        wait_for_background_tasks(&ctx).await;
+    }
+
+    #[tokio::test]
     async fn pending_notification_at_end_turn_continues_loop_even_without_running_tasks() {
         // Queues the task completion (and therefore the notification) while the model
         // response is in flight, so the notification is waiting when end_turn is handled.
@@ -4606,8 +5010,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_identical_tool_calls_warn_once_at_threshold_and_inject_reminder() {
+    async fn consecutive_target_timeouts_warn_once_and_keep_running() {
         let mut replies = Vec::new();
+        for i in 1..=5 {
+            replies.push(ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block(
+                        &format!("toolu_target_{i}"),
+                        "fetch_probe",
+                        json!({"url": "http://unavailable.example:8080/health"})
+                    )]),
+                    "tool_use",
+                ),
+            });
+        }
+        replies.push(ScriptedReply::Message {
+            deltas: vec!["finished".into()],
+            message: message_json(json!([text_block("finished")]), "end_turn"),
+        });
+        let provider = ScriptedProvider::new(replies);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FailingTargetTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 6, "agent continues after advisory target warning");
+
+        let events = drain_events(&mut rx);
+        let warnings: Vec<(String, u32, u32, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ModelAnomalyWarning {
+                    category,
+                    observed_count,
+                    threshold,
+                    message,
+                    ..
+                } if category == "target_unavailable" => Some((
+                    category.clone(),
+                    *observed_count,
+                    *threshold,
+                    message.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "exactly one target-unavailable notice per streak");
+        assert_eq!(warnings[0].1, 5);
+        assert_eq!(warnings[0].2, 5);
+        let message = &warnings[0].3;
+        assert!(message.contains("目标当前不可用"), "{message}");
+        assert!(message.contains("5"), "{message}");
+        assert!(message.contains("暂停") && message.contains("检查目标"), "{message}");
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 6);
+        let req6 = seen[5].messages.as_array().unwrap();
+        let last6_text = serde_json::to_string(req6.last().unwrap()).unwrap();
+        assert!(last6_text.contains("<system-reminder>"), "{last6_text}");
+        assert!(last6_text.contains("目标当前不可用"), "{last6_text}");
+        assert!(last6_text.contains("5"), "{last6_text}");
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_tool_calls_warn_once_at_threshold_and_inject_reminder() {        let mut replies = Vec::new();
         for i in 1..=4 {
             replies.push(ScriptedReply::Message {
                 deltas: Vec::new(),

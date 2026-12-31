@@ -1944,6 +1944,10 @@ impl LlmProvider for OpenAiClient {
     ) -> Result<LlmTurnResponse, LlmError> {
         OpenAiClient::stream_turn_cancellable(self, req, on_text, on_thinking, cancel).await
     }
+
+    fn supports_hot_settings(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

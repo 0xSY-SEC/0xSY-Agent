@@ -95,6 +95,17 @@ export function ProjectsPage() {
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshProjects]);
 
+  // Poll while any project container is still being created so "创建中" transitions to 运行中.
+  const hasCreatingEnv = projects.some((project) => project.env?.status === "creating");
+  React.useEffect(() => {
+    if (!hasCreatingEnv) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshProjects();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasCreatingEnv, refreshProjects]);
+
   const enterProject = React.useCallback(
     (project: ProjectSummary) => {
       setActiveProject(project.id, { syncUrl: false });

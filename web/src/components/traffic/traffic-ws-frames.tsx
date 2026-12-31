@@ -19,7 +19,14 @@ interface KeyedFrame {
   truncated: boolean;
 }
 
-export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
+export function WsFramesPanel({
+  frames,
+  truncated = false,
+}: {
+  frames: TrafficWsFrame[];
+  /** Backend `frames_truncated` flag: true only when older frames were actually dropped. */
+  truncated?: boolean;
+}) {
   const [filter, setFilter] = React.useState<DirFilter>("all");
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
 
@@ -75,13 +82,13 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
         </span>
       </div>
 
-      {frames.length >= MAX_WS_FRAMES ? (
+      {truncated ? (
         <div
           className="rounded-sm border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
           data-testid="ws-frames-cap-notice"
           role="status"
         >
-          已达到 {MAX_WS_FRAMES} 帧上限：仅保留最近 {MAX_WS_FRAMES} 帧，更早的帧已丢弃
+          已超过 {MAX_WS_FRAMES} 帧保留上限：仅保留最近 {MAX_WS_FRAMES} 帧，更早的帧已丢弃
         </div>
       ) : null}
 

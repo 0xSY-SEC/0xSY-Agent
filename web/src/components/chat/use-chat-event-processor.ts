@@ -25,6 +25,7 @@ import type { PendingPermission } from "./permission-approval-card";
 
 export interface UseChatEventProcessorParams {
   activeIdRef: React.RefObject<string | null>;
+  activeSessionProjectRef: React.RefObject<string | null>;
   dispatch: React.Dispatch<RunAction>;
   knownToolIdsRef: React.RefObject<Set<string>>;
   runningRef: React.RefObject<boolean>;
@@ -67,6 +68,7 @@ export interface UseChatEventProcessorParams {
 
 export function useChatEventProcessor({
   activeIdRef,
+  activeSessionProjectRef,
   dispatch,
   knownToolIdsRef,
   runningRef,
@@ -154,7 +156,8 @@ export function useChatEventProcessor({
     if (!sessionId || activeIdRef.current !== sessionId) return;
     const seq = ++tasksReqSeqRef.current;
     try {
-      const list = await getSessionTasks(sessionId);
+      const projectId = activeSessionProjectRef.current;
+      const list = await getSessionTasks(sessionId, undefined, projectId);
       if (seq !== tasksReqSeqRef.current || activeIdRef.current !== sessionId) return;
       setTasksById((prev) => reconcileTaskMap(prev, list));
       setTasksSupported(true);
@@ -179,7 +182,8 @@ export function useChatEventProcessor({
     async (sessionId: string, seqAtDone: number) => {
       const pendingRequestedAt = Date.now();
       try {
-        const detail = await getSession(sessionId);
+        const projectId = activeSessionProjectRef.current;
+        const detail = await getSession(sessionId, projectId);
         if (seqAtDone !== loadSeqRef.current || activeIdRef.current !== sessionId) return;
         if (detail.running === true || runningRef.current || postingRef.current || currentRunIdRef.current !== null) {
           // A following run already owns the live timeline; never clobber its events.
@@ -211,7 +215,8 @@ export function useChatEventProcessor({
     async (sessionId: string) => {
       const pendingRequestedAt = Date.now();
       try {
-        const detail = await getSession(sessionId);
+        const projectId = activeSessionProjectRef.current;
+        const detail = await getSession(sessionId, projectId);
         if (activeIdRef.current !== sessionId) return;
         setPendingQueuedState(detail.has_pending === true);
         if (detail.pending_approvals) {

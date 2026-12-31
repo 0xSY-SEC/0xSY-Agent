@@ -119,6 +119,28 @@ class ControlError(RuntimeError):
     """Raised for control-channel / input / download failures."""
 
 
+def _is_stale_session_error(message: str) -> bool:
+    """Whether a CDP error means the flattened session is gone and may be re-attached.
+
+    CDP application errors (invalid parameters, method-not-found, ...) are NOT retried: retrying
+    them used to drop and re-attach a fresh session on every bad call, leaking CDP sessions.
+    """
+    lower = message.lower()
+    return any(
+        needle in lower
+        for needle in (
+            "session with given id not found",
+            "no session with given id",
+            "invalid session id",
+            "session id not found",
+            "not attached to an active page",
+            "target closed",
+            "no target with given id",
+            "inspected target navigated or closed",
+        )
+    )
+
+
 class CdpControl:
     def __init__(self, ws_url: str, notify: Callable[[str, dict], None]):
         self._ws_url = ws_url
@@ -382,12 +404,17 @@ class CdpControl:
         session_id = await self.ensure_session(target_id)
         try:
             return await self._send(method, params, session_id)
-        except ControlError:
-            # Session may be stale (target replaced/re-attached); retry once with a fresh session.
-            if self._ws is None:
+        except ControlError as exc:
+            # Only a stale/unknown CDP session is worth retrying with a fresh attach; CDP
+            # application errors (invalid params, ...) must surface without leaking sessions.
+            if self._ws is None or not _is_stale_session_error(str(exc)):
                 raise
             self._sessions.pop(target_id, None)
-            self._session_targets.pop(session_id, None)
+            if self._session_targets.pop(session_id, None) is not None:
+                try:
+                    await self._send("Target.detachFromTarget", {"sessionId": session_id})
+                except Exception:
+                    pass
             session_id = await self.ensure_session(target_id)
             return await self._send(method, params, session_id)
 

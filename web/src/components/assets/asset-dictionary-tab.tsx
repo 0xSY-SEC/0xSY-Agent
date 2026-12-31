@@ -511,7 +511,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                 className="h-control-sm w-52 pl-7 text-xs"
               />
             </div>
-            <span className="text-[11px] text-muted-foreground" data-testid="dictionary-total">
+            <span className="text-2xs text-muted-foreground" data-testid="dictionary-total">
               共 {total} 个词条
             </span>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -594,7 +594,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
               </div>
             </div>
             {addError ? (
-              <p className="mt-2 text-[11px] text-destructive" role="alert" data-testid="dictionary-add-error">
+              <p className="mt-2 text-2xs text-destructive" role="alert" data-testid="dictionary-add-error">
                 {addError}
               </p>
             ) : null}
@@ -658,12 +658,12 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                       </TableCell>
                       {scope === "all" ? (
                         <TableCell>
-                          <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                          <Badge variant="outline" className="px-1.5 py-0 text-2xs font-normal">
                             {dictionaryScopeLabel(entry.scope)}
                           </Badge>
                         </TableCell>
                       ) : null}
-                      <TableCell className="text-[11px] text-muted-foreground">
+                      <TableCell className="text-2xs text-muted-foreground">
                         {entry.last_seen !== null ? formatDateTime(entry.last_seen) : "—"}
                       </TableCell>
                       <TableCell className="text-right">
@@ -696,7 +696,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-muted-foreground">
             <span>
               {total > 0 ? `第 ${rangeStart}-${rangeEnd} 条，共 ${total} 条` : "暂无数据"}
               {listLoading ? " · 刷新中…" : ""}
@@ -743,7 +743,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                 展示各渠道从域名字典中提取词条的处理情况。关闭「自动加入字典」时提取结果仅做记录、不会写入字典，并标记为「未自动加入」。
               </CardDescription>
             </div>
-            <span className="text-[11px] text-muted-foreground" data-testid="dictionary-extractions-total">
+            <span className="text-2xs text-muted-foreground" data-testid="dictionary-extractions-total">
               共 {extractionTotal} 条记录
             </span>
           </div>
@@ -796,24 +796,24 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                       <span className="text-xs font-medium text-foreground">
                         {extraction.time !== null ? formatDateTime(extraction.time) : "时间未知"}
                       </span>
-                      <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                      <Badge variant="outline" className="px-1.5 py-0 text-2xs font-normal">
                         {extractionChannelLabel(extraction)}
                       </Badge>
                       {extraction.root_domain ? (
-                        <span className="font-mono text-[11px] text-muted-foreground" title="根域名">
+                        <span className="font-mono text-2xs text-muted-foreground" title="根域名">
                           {extraction.root_domain}
                         </span>
                       ) : null}
                       {!extraction.auto_added ? (
                         <Badge
                           variant="outline"
-                          className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-[10px] font-normal text-amber-800 dark:text-amber-200"
+                          className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                           data-testid={`dictionary-extraction-not-auto-${extraction.id}`}
                         >
                           未自动加入
                         </Badge>
                       ) : null}
-                      <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                      <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
                         <span>
                           处理域名数 <span className="font-medium text-foreground">{extraction.domains_processed}</span>
                         </span>
@@ -836,7 +836,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                         aria-expanded={expanded}
                         data-testid={`dictionary-extraction-toggle-${extraction.id}`}
                         className={cn(
-                          "inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:cursor-default disabled:text-muted-foreground disabled:no-underline",
+                          "inline-flex items-center gap-1 text-2xs font-medium text-primary hover:underline disabled:cursor-default disabled:text-muted-foreground disabled:no-underline",
                         )}
                       >
                         {expanded ? (
@@ -856,7 +856,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                           data-testid={`dictionary-extraction-words-${extraction.id}`}
                         >
                           {extraction.words.map((item) => (
-                            <li key={item.word} className="flex flex-wrap items-start gap-x-2 gap-y-1 text-[11px]">
+                            <li key={item.word} className="flex flex-wrap items-start gap-x-2 gap-y-1 text-2xs">
                               <span className="min-w-0 shrink-0 font-mono font-medium text-foreground">
                                 {item.word}
                               </span>
@@ -867,7 +867,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                                     <Badge
                                       key={domain}
                                       variant="outline"
-                                      className="px-1.5 py-0 font-mono text-[10px] font-normal"
+                                      className="px-1.5 py-0 font-mono text-2xs font-normal"
                                     >
                                       {domain}
                                     </Badge>
@@ -937,7 +937,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
           {deleteError ? (
             <p
               role="alert"
-              className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+              className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
               data-testid="dictionary-delete-error"
             >
               删除失败：{deleteError}

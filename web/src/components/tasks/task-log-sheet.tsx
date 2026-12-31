@@ -419,7 +419,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   <TaskStatusBadge status={liveStatus} />
                   {endedNotice || isTaskTerminal(liveStatus) ? (
                     <span
-                      className="text-[11px] text-muted-foreground"
+                      className="text-2xs text-muted-foreground"
                       data-testid="task-log-ended"
                       title="任务已结束，日志为只读"
                     >
@@ -439,7 +439,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   </code>
                 ) : null}
 
-                <SheetDescription className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                <SheetDescription className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
                   {isAgentTask ? (
                     <>
                       <span data-testid="task-log-turns">
@@ -477,7 +477,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   </span>
                 </SheetDescription>
                 {task.cwd ? (
-                  <p className="truncate font-mono text-[10px] text-muted-foreground/75" title={task.cwd}>
+                  <p className="truncate font-mono text-2xs text-muted-foreground/75" title={task.cwd}>
                     cwd: {task.cwd}
                   </p>
                 ) : null}
@@ -519,7 +519,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2 md:px-5">
-              <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground" role="status">
+              <div className="flex min-w-0 items-center gap-2 text-2xs text-muted-foreground" role="status">
                 <span
                   className={cn(
                     "size-2 shrink-0 rounded-full",
@@ -652,7 +652,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
               ) : null}
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-3 text-[11px] text-muted-foreground md:px-5">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-3 text-2xs text-muted-foreground md:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                 {!isAgentTask ? (
                   <span className="font-mono tabular-nums" data-testid="task-log-offset">
@@ -665,7 +665,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 </span>
               </div>
               {!isAgentTask ? (
-                <span className="flex items-center gap-1 text-[10px] text-muted-foreground/80">
+                <span className="flex items-center gap-1 text-2xs text-muted-foreground/80">
                   <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
                   清空屏幕只清除本地显示，不影响服务端日志
                 </span>

@@ -179,7 +179,7 @@ export function ProjectEnvConfigCard() {
               variant="outline"
               size="xs"
               onClick={() => setConfigNonce((value) => value + 1)}
-              className="h-control-xs px-2 text-[11px]"
+              className="h-control-xs px-2 text-2xs"
             >
               重试
             </Button>
@@ -191,7 +191,7 @@ export function ProjectEnvConfigCard() {
                 <Label htmlFor="cfg-project-env-enabled" className="cursor-pointer text-xs font-medium">
                   启用项目环境
                 </Label>
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                <p className="text-2xs leading-relaxed text-muted-foreground">
                   开启后，新建项目默认启用独立容器环境；关闭后新建项目仍在宿主机工作目录执行命令。
                 </p>
               </div>
@@ -211,7 +211,7 @@ export function ProjectEnvConfigCard() {
                   <Label htmlFor="cfg-project-env-image" className="text-xs font-medium">
                     镜像名称
                   </Label>
-                  <span className="font-mono text-[11px] text-muted-foreground/80">project_env_image</span>
+                  <span className="font-mono text-2xs text-muted-foreground/80">project_env_image</span>
                 </div>
                 <Input
                   id="cfg-project-env-image"
@@ -230,7 +230,7 @@ export function ProjectEnvConfigCard() {
                     {fieldErrors.image}
                   </p>
                 ) : (
-                  <p id="cfg-project-env-image-hint" className="text-[11px] leading-relaxed text-muted-foreground">
+                  <p id="cfg-project-env-image-hint" className="text-2xs leading-relaxed text-muted-foreground">
                     默认 {DEFAULT_PROJECT_ENV_IMAGE}；需与 Docker 中已构建的基础镜像名称一致。
                   </p>
                 )}
@@ -241,7 +241,7 @@ export function ProjectEnvConfigCard() {
                   <Label htmlFor="cfg-project-env-idle-minutes" className="text-xs font-medium">
                     空闲自动暂停（分钟）
                   </Label>
-                  <span className="font-mono text-[11px] text-muted-foreground/80">project_env_idle_minutes</span>
+                  <span className="font-mono text-2xs text-muted-foreground/80">project_env_idle_minutes</span>
                 </div>
                 <Input
                   id="cfg-project-env-idle-minutes"
@@ -263,7 +263,7 @@ export function ProjectEnvConfigCard() {
                     {fieldErrors.idleMinutes}
                   </p>
                 ) : (
-                  <p id="cfg-project-env-idle-hint" className="text-[11px] leading-relaxed text-muted-foreground">
+                  <p id="cfg-project-env-idle-hint" className="text-2xs leading-relaxed text-muted-foreground">
                     空闲多少分钟后自动暂停容器；设为 0 表示不自动暂停，默认 30。
                   </p>
                 )}
@@ -273,7 +273,7 @@ export function ProjectEnvConfigCard() {
             {saveError ? (
               <p
                 role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                 data-testid="project-env-config-save-error"
               >
                 保存失败：{saveError}
@@ -307,9 +307,7 @@ export function ProjectEnvConfigCard() {
               >
                 放弃更改
               </Button>
-              {configDirty ? (
-                <span className="text-[11px] text-amber-700 dark:text-amber-300">有未保存更改</span>
-              ) : null}
+              {configDirty ? <span className="text-2xs text-amber-700 dark:text-amber-300">有未保存更改</span> : null}
             </div>
           </>
         ) : null}

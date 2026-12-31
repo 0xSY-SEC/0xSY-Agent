@@ -349,7 +349,7 @@ const FOCUSABLE_SELECTOR = [
 
 function TopologyLegend({ className }: { className?: string }) {
   return (
-    <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground", className)}>
+    <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground", className)}>
       {TOPOLOGY_EDGE_KINDS.map((kind) => {
         const meta = EDGE_KIND_META[kind] ?? EDGE_KIND_META.other;
         return (
@@ -409,14 +409,14 @@ function RelationRow({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1">
-            <span className="truncate text-[11px] font-medium text-foreground">{other.label}</span>
-            <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0 text-[9px] text-muted-foreground">
+            <span className="truncate text-2xs font-medium text-foreground">{other.label}</span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0 text-2xs text-muted-foreground">
               <span className="size-2 rounded-full" style={{ backgroundColor: kindMeta.stroke }} aria-hidden="true" />
               {kindMeta.label} · {statusMeta.label}
             </span>
           </div>
-          {edge.label ? <div className="mt-1 break-words text-[10px] text-foreground/80">{edge.label}</div> : null}
-          {edge.notes ? <div className="mt-1 break-words text-[10px] text-muted-foreground">{edge.notes}</div> : null}
+          {edge.label ? <div className="mt-1 break-words text-2xs text-foreground/80">{edge.label}</div> : null}
+          {edge.notes ? <div className="mt-1 break-words text-2xs text-muted-foreground">{edge.notes}</div> : null}
         </div>
       </div>
     </button>
@@ -511,11 +511,11 @@ function TopologyNodeDetail({
             <h3 className="min-w-0 flex-1 truncate text-sm font-semibold" title={node.label}>
               {node.label}
             </h3>
-            <span className={cn("shrink-0 rounded-full px-2 py-1 text-[10px] font-medium", statusMeta.badge)}>
+            <span className={cn("shrink-0 rounded-full px-2 py-1 text-2xs font-medium", statusMeta.badge)}>
               {statusMeta.label}
             </span>
           </div>
-          <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground" title={node.id}>
+          <div className="mt-1 truncate font-mono text-2xs text-muted-foreground" title={node.id}>
             {node.id}
           </div>
         </div>
@@ -533,30 +533,30 @@ function TopologyNodeDetail({
         </Button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3 text-[11px]">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3 text-2xs">
         <dl className="space-y-2">
           <DetailField label="类型">
             <span
               className={cn(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[10px] font-medium",
+                "inline-flex items-center gap-1 rounded-full border px-2 py-1 text-2xs font-medium",
                 meta.badge,
               )}
             >
               <Icon className="size-icon" aria-hidden="true" />
               {meta.label}
-              <span className="font-mono text-[9px] opacity-70">{node.kind}</span>
+              <span className="font-mono text-2xs opacity-70">{node.kind}</span>
             </span>
           </DetailField>
           <DetailField label="状态">
             <span
               className={cn(
-                "inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium",
+                "inline-flex items-center gap-1 rounded-full px-2 py-1 text-2xs font-medium",
                 statusMeta.badge,
               )}
               title={node.status}
             >
               {statusMeta.label}
-              <span className="font-mono text-[9px] opacity-70">{node.status}</span>
+              <span className="font-mono text-2xs opacity-70">{node.status}</span>
             </span>
           </DetailField>
           {node.ip ? <DetailField label="IP">{node.ip}</DetailField> : null}
@@ -567,10 +567,7 @@ function TopologyNodeDetail({
             <DetailField label="服务">
               <div className="flex flex-wrap gap-1">
                 {node.services.map((service) => (
-                  <span
-                    key={service}
-                    className="rounded-full bg-muted px-2 py-1 font-mono text-[10px] text-foreground/85"
-                  >
+                  <span key={service} className="rounded-full bg-muted px-2 py-1 font-mono text-2xs text-foreground/85">
                     {service}
                   </span>
                 ))}
@@ -583,7 +580,7 @@ function TopologyNodeDetail({
                 {node.tags.map((tag) => (
                   <span
                     key={tag}
-                    className="rounded-full border border-border bg-muted/40 px-2 py-1 text-[10px] text-muted-foreground"
+                    className="rounded-full border border-border bg-muted/40 px-2 py-1 text-2xs text-muted-foreground"
                   >
                     {tag}
                   </span>
@@ -599,13 +596,13 @@ function TopologyNodeDetail({
         </dl>
 
         <div className="space-y-2 border-t pt-3">
-          <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">关联关系</div>
+          <div className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">关联关系</div>
           {outgoing.length === 0 && incoming.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">暂无关联关系</p>
+            <p className="text-2xs text-muted-foreground">暂无关联关系</p>
           ) : null}
           {outgoing.length > 0 ? (
             <div className="space-y-1">
-              <div className="text-[10px] text-muted-foreground">出边（{outgoing.length}）</div>
+              <div className="text-2xs text-muted-foreground">出边（{outgoing.length}）</div>
               {outgoing.map((edge) => {
                 const other = nodeById.get(edge.to);
                 if (!other) return null;
@@ -623,7 +620,7 @@ function TopologyNodeDetail({
           ) : null}
           {incoming.length > 0 ? (
             <div className="space-y-1">
-              <div className="text-[10px] text-muted-foreground">入边（{incoming.length}）</div>
+              <div className="text-2xs text-muted-foreground">入边（{incoming.length}）</div>
               {incoming.map((edge) => {
                 const other = nodeById.get(edge.from);
                 if (!other) return null;
@@ -1030,7 +1027,7 @@ export function TopologyPanel({
           className="w-72 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg"
         >
           <p className="text-xs font-medium text-destructive">网络拓扑加载失败</p>
-          <p className="text-[11px] break-all text-muted-foreground">{state.error}</p>
+          <p className="text-2xs break-all text-muted-foreground">{state.error}</p>
           <Button
             type="button"
             size="sm"
@@ -1123,7 +1120,7 @@ export function TopologyPanel({
           <div
             data-testid="topology-refresh-error"
             role="status"
-            className="pointer-events-none absolute top-3 left-1/2 z-10 w-[min(90%,28rem)] -translate-x-1/2 rounded-lg border border-destructive/30 bg-background/95 px-3 py-2 text-center text-[11px] break-all text-destructive shadow-sm"
+            className="pointer-events-none absolute top-3 left-1/2 z-10 w-[min(90%,28rem)] -translate-x-1/2 rounded-lg border border-destructive/30 bg-background/95 px-3 py-2 text-center text-2xs break-all text-destructive shadow-sm"
           >
             拓扑刷新失败：{state.error}
           </div>
@@ -1146,7 +1143,7 @@ export function TopologyPanel({
               data-testid="topology-search-input"
               aria-label="搜索网络拓扑节点"
               disabled={!topology}
-              className="h-control-sm rounded-sm pr-8 pl-6 text-[11px]"
+              className="h-control-sm rounded-sm pr-8 pl-6 text-2xs"
             />
             {searchInput ? (
               <button
@@ -1184,7 +1181,7 @@ export function TopologyPanel({
                   disabled={!topology}
                   onClick={() => handleViewModeChange(mode)}
                   className={cn(
-                    "inline-flex h-full items-center rounded-sm px-2 text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
+                    "inline-flex h-full items-center rounded-sm px-2 text-2xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
                     active ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -1198,7 +1195,7 @@ export function TopologyPanel({
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm shrink-0 gap-1 px-2 text-[11px] font-normal"
+            className="h-control-sm shrink-0 gap-1 px-2 text-2xs font-normal"
             data-testid="topology-direction-btn"
             title={`切换自动布局方向（当前：${direction === "LR" ? "左→右" : "上→下"}）`}
             aria-label={`切换自动布局方向（当前：${direction === "LR" ? "左→右" : "上→下"}）`}
@@ -1227,7 +1224,7 @@ export function TopologyPanel({
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm shrink-0 gap-1 px-2 text-[11px] font-normal"
+            className="h-control-sm shrink-0 gap-1 px-2 text-2xs font-normal"
             data-testid="topology-reset-layout"
             title={viewMode === "flow" ? "重置流程视图缩放与滚动位置" : "清空手动摆放位置并重新自动布局"}
             aria-label="重置布局"
@@ -1254,7 +1251,7 @@ export function TopologyPanel({
 
           {topology?.title ? (
             <span
-              className="ml-auto hidden max-w-[220px] truncate text-[11px] font-medium text-muted-foreground @[680px]:inline-block"
+              className="ml-auto hidden max-w-[220px] truncate text-2xs font-medium text-muted-foreground @[680px]:inline-block"
               title={topology.title}
             >
               {topology.title}
@@ -1278,7 +1275,7 @@ export function TopologyPanel({
                     title={`${meta.label} ${hidden ? "已隐藏（点击显示）" : "显示中（点击隐藏）"}`}
                     onClick={() => handleToggleKind(kind)}
                     className={cn(
-                      "inline-flex h-control-xs shrink-0 items-center gap-1 rounded-sm border px-2 text-[10px] font-medium transition-colors",
+                      "inline-flex h-control-xs shrink-0 items-center gap-1 rounded-sm border px-2 text-2xs font-medium transition-colors",
                       hidden ? "border-border bg-muted/30 text-muted-foreground line-through opacity-60" : meta.badge,
                     )}
                   >
@@ -1298,7 +1295,7 @@ export function TopologyPanel({
                 data-testid="topology-legend-toggle"
                 onClick={() => setLegendOpen((open) => !open)}
                 className={cn(
-                  "inline-flex h-control-xs items-center rounded-sm border px-2 text-[10px] font-medium transition-colors",
+                  "inline-flex h-control-xs items-center rounded-sm border px-2 text-2xs font-medium transition-colors",
                   legendOpen
                     ? "bg-background text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground",
@@ -1334,7 +1331,7 @@ export function TopologyPanel({
       {/* Footer */}
       {topology ? (
         <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-1 text-[10px] text-muted-foreground"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-1 text-2xs text-muted-foreground"
           data-testid="topology-footer"
         >
           <div className="flex flex-wrap items-center gap-2 font-mono">

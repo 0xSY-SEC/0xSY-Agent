@@ -165,13 +165,13 @@ const TopologyCardNode = React.memo(function TopologyCardNode({ data, selected }
             </span>
             {node.status !== "unknown" ? (
               <span
-                className={cn("shrink-0 rounded-full px-2 py-1 text-[9px] leading-none font-medium", statusMeta.badge)}
+                className={cn("shrink-0 rounded-full px-2 py-1 text-2xs leading-none font-medium", statusMeta.badge)}
               >
                 {statusMeta.label}
               </span>
             ) : null}
           </div>
-          <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
+          <div className="mt-1 flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
             <span className={cn("shrink-0", meta.accent)}>{meta.label}</span>
             {subtitle ? (
               <>
@@ -237,7 +237,7 @@ function TopologyEdgeView({
         <EdgeLabelRenderer>
           <div
             className={cn(
-              "nodrag nopan pointer-events-none absolute rounded-sm border bg-background/95 px-2 py-1 text-[11px] leading-none font-medium whitespace-nowrap text-foreground shadow-sm",
+              "nodrag nopan pointer-events-none absolute rounded-sm border bg-background/95 px-2 py-1 text-2xs leading-none font-medium whitespace-nowrap text-foreground shadow-sm",
               data.dimmed && "opacity-50",
             )}
             style={{
@@ -306,7 +306,7 @@ class TopologyCanvasBoundary extends React.Component<{ children: React.ReactNode
           <div className="max-w-md break-all">{this.state.error.message}</div>
           <button
             type="button"
-            className="h-control-xs rounded-sm border px-3 py-1 text-[11px] text-foreground hover:bg-muted"
+            className="h-control-xs rounded-sm border px-3 py-1 text-2xs text-foreground hover:bg-muted"
             onClick={() => this.setState({ error: null })}
           >
             重试

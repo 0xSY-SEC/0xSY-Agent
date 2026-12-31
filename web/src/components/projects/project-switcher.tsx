@@ -85,7 +85,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                   </span>
                 )}
                 <span className="grid min-w-0 flex-1 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
-                  <span className="truncate text-[10px] font-normal tracking-wide text-muted-foreground uppercase">
+                  <span className="truncate text-2xs font-normal tracking-wide text-muted-foreground uppercase">
                     当前项目
                   </span>
                   <span className="truncate font-medium">{triggerLabel}</span>
@@ -110,7 +110,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                       className="gap-2"
                     >
                       <span
-                        className="flex size-avatar-sm shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+                        className="flex size-avatar-sm shrink-0 items-center justify-center rounded-full text-2xs font-semibold text-white"
                         style={{ backgroundColor: projectColorHex(project.color) }}
                         aria-hidden="true"
                       >
@@ -118,7 +118,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                       </span>
                       <span className="min-w-0 flex-1 truncate">{project.name}</span>
                       {project.is_default ? (
-                        <span className="shrink-0 text-[10px] text-muted-foreground">默认</span>
+                        <span className="shrink-0 text-2xs text-muted-foreground">默认</span>
                       ) : null}
                       {isActive ? <Check className="size-icon shrink-0 text-primary" aria-hidden="true" /> : null}
                     </DropdownMenuItem>

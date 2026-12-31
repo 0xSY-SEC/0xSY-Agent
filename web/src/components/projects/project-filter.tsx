@@ -168,7 +168,7 @@ export function ProjectFilter({
                 aria-hidden="true"
               />
               <span className="truncate">{project.name}</span>
-              {project.is_default ? <span className="shrink-0 text-[10px] text-muted-foreground">默认</span> : null}
+              {project.is_default ? <span className="shrink-0 text-2xs text-muted-foreground">默认</span> : null}
             </span>
           </SelectItem>
         ))}

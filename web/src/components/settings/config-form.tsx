@@ -431,7 +431,7 @@ export function ConfigForm({
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-model">模型</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">model</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">model</span>
             </div>
             <Input
               id="cfg-model"
@@ -448,7 +448,7 @@ export function ConfigForm({
             />
             {showLongModelValue ? (
               <p
-                className="rounded-md border bg-muted/30 px-2 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+                className="rounded-md border bg-muted/30 px-2 py-2 font-mono text-2xs leading-relaxed break-all text-muted-foreground"
                 data-testid="cfg-model-full-value"
               >
                 当前模型 ID：<span className="text-foreground">{trimmedModel}</span>
@@ -470,7 +470,7 @@ export function ConfigForm({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-muted-foreground">模型上下文限制</span>
-                  <span className="text-[11px] text-muted-foreground/80">来自模型元数据，可手动覆盖</span>
+                  <span className="text-2xs text-muted-foreground/80">来自模型元数据，可手动覆盖</span>
                 </div>
                 {currentOverride || activeEdit ? (
                   <Button
@@ -480,7 +480,7 @@ export function ConfigForm({
                     data-testid="cfg-model-limits-reset"
                     disabled={saving}
                     onClick={handleResetModelLimits}
-                    className="h-control-sm px-2 text-[11px]"
+                    className="h-control-sm px-2 text-2xs"
                     title="清除当前模型的覆盖值，恢复为自动填充"
                   >
                     <RotateCcw className="size-icon" />
@@ -524,7 +524,7 @@ export function ConfigForm({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-reasoning-effort">推理强度</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">reasoning_effort</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">reasoning_effort</span>
             </div>
             <Select value={draft.reasoning_effort} onValueChange={(value) => patchDraft("reasoning_effort", value)}>
               <SelectTrigger id="cfg-reasoning-effort" className="w-full">
@@ -588,7 +588,7 @@ export function ConfigForm({
                 <Label htmlFor="cfg-models">备用模型链</Label>
                 {restartRequiredKeys.has("llm_fallback_models") ? <RestartBadge /> : null}
               </div>
-              <span className="font-mono text-[11px] text-muted-foreground/80">逗号分隔</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">逗号分隔</span>
             </div>
             <Input
               id="cfg-models"
@@ -619,7 +619,7 @@ export function ConfigForm({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-permission-mode">权限模式</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">permission_mode</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">permission_mode</span>
             </div>
             <Select value={draft.permission_mode} onValueChange={(value) => patchDraft("permission_mode", value)}>
               <SelectTrigger id="cfg-permission-mode" className="w-full">
@@ -641,7 +641,7 @@ export function ConfigForm({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-cwd">工作目录</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">cwd（只读）</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">cwd（只读）</span>
             </div>
             <Input id="cfg-cwd" type="text" value={snapshot.cwd} disabled readOnly className="font-mono text-xs" />
             <p className="text-xs text-muted-foreground">工作目录在 Agent 服务启动时指定，此处仅展示、不可修改。</p>
@@ -676,7 +676,7 @@ export function ConfigForm({
           <div className="space-y-2 md:max-w-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-risk-gate-level">严格程度</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">risk_gate.level</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">risk_gate.level</span>
             </div>
             <Select
               value={draft.risk_gate_level}
@@ -707,7 +707,7 @@ export function ConfigForm({
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-risk-gate-exempt-paths">免确认路径</Label>
-              <span className="font-mono text-[11px] text-muted-foreground/80">risk_gate.exempt_paths</span>
+              <span className="font-mono text-2xs text-muted-foreground/80">risk_gate.exempt_paths</span>
             </div>
             <Textarea
               id="cfg-risk-gate-exempt-paths"
@@ -742,10 +742,10 @@ export function ConfigForm({
               {RISK_GATE_CATEGORY_ITEMS.map((item) => (
                 <li
                   key={item.code}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/60 px-2.5 py-0.5 text-[11px] text-muted-foreground"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/60 px-2.5 py-0.5 text-2xs text-muted-foreground"
                 >
                   <span className="text-foreground">{item.label}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground/80">{item.code}</span>
+                  <span className="font-mono text-2xs text-muted-foreground/80">{item.code}</span>
                 </li>
               ))}
             </ul>
@@ -987,7 +987,7 @@ export function ConfigForm({
             </span>
             {!valid && errorMessages[0] ? (
               <span
-                className="line-clamp-2 min-w-0 text-[11px] leading-snug break-words text-destructive sm:text-xs"
+                className="line-clamp-2 min-w-0 text-2xs leading-snug break-words text-destructive sm:text-xs"
                 title={errorMessages[0]}
               >
                 {errorMessages[0]}

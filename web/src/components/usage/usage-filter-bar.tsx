@@ -139,7 +139,7 @@ export function UsageFilterBar({
             )}
           />
           {customTo ? null : (
-            <span className="text-[11px] text-muted-foreground" data-testid="usage-custom-to-open">
+            <span className="text-2xs text-muted-foreground" data-testid="usage-custom-to-open">
               留空 = 至今
             </span>
           )}

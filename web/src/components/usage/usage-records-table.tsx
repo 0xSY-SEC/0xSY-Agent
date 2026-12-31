@@ -96,7 +96,7 @@ const COLUMNS: ColumnSpec[] = [
   { key: "turn", label: "轮次", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[56px]" },
 ];
 
-const HEAD_CLASS = "h-control-sm px-3 text-[11px] font-medium text-muted-foreground";
+const HEAD_CLASS = "h-control-sm px-3 text-2xs font-medium text-muted-foreground";
 const CELL_CLASS = "px-3 py-3 text-xs";
 
 function columnByKey(key: SortKey): ColumnSpec {
@@ -155,8 +155,8 @@ function compareRecords(a: UsageRecord, b: UsageRecord, key: SortKey, dir: SortD
 function DetailField({ label, children, mono = true }: { label: string; children: React.ReactNode; mono?: boolean }) {
   return (
     <div className="min-w-0 space-y-1">
-      <dt className="text-[10px] text-muted-foreground">{label}</dt>
-      <dd className={cn("min-w-0 break-all text-[11px] text-foreground", mono && "font-mono")}>{children}</dd>
+      <dt className="text-2xs text-muted-foreground">{label}</dt>
+      <dd className={cn("min-w-0 break-all text-2xs text-foreground", mono && "font-mono")}>{children}</dd>
     </div>
   );
 }
@@ -195,12 +195,12 @@ function RecordDetailRow({
     <TableRow className="bg-muted/20 hover:bg-muted/20" data-testid={`usage-record-detail-${record.id}`}>
       <TableCell colSpan={COLUMNS.length + 1} className="px-4 py-3 whitespace-normal">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-muted-foreground">调用明细详情</span>
+          <span className="text-2xs font-medium text-muted-foreground">调用明细详情</span>
           <Button
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-2xs"
             onClick={() => void handleCopy()}
             data-testid={`usage-record-copy-${record.id}`}
           >
@@ -281,7 +281,7 @@ function RecordRow({
           </button>
         </TableCell>
         <TableCell className={cn(CELL_CLASS, visibility("time"))}>
-          <span className="text-[11px] tabular-nums text-muted-foreground" title={formatDateTime(record.ts_ms)}>
+          <span className="text-2xs tabular-nums text-muted-foreground" title={formatDateTime(record.ts_ms)}>
             {formatRecordTime(record.ts_ms)}
           </span>
         </TableCell>
@@ -392,14 +392,14 @@ export function UsageRecordsTable({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold">调用明细</h2>
-          <span className="text-[11px] tabular-nums text-muted-foreground" data-testid="usage-records-count">
+          <span className="text-2xs tabular-nums text-muted-foreground" data-testid="usage-records-count">
             {countLabel}
           </span>
           {sortKey ? (
             <button
               type="button"
               onClick={() => setSortKey(null)}
-              className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+              className="text-2xs text-muted-foreground hover:text-foreground hover:underline"
               title="恢复后端默认排序（按时间倒序）"
               data-testid="usage-records-sort-reset"
             >
@@ -408,7 +408,7 @@ export function UsageRecordsTable({
           ) : null}
         </div>
         {recordsLoading && !loading ? (
-          <span className="inline-flex items-center gap-2 text-[11px] text-muted-foreground">
+          <span className="inline-flex items-center gap-2 text-2xs text-muted-foreground">
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             更新中…
           </span>
@@ -522,7 +522,7 @@ export function UsageRecordsTable({
 
       {!loading && total > 0 ? (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-[11px] text-muted-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-2xs text-muted-foreground"
           data-testid="usage-records-footer"
         >
           <span className="tabular-nums" data-testid="usage-pagination-info">
@@ -538,7 +538,7 @@ export function UsageRecordsTable({
               aria-label="上一页"
               title="上一页"
               data-testid="usage-page-prev"
-              className="h-control-sm gap-1 px-2 text-[11px]"
+              className="h-control-sm gap-1 px-2 text-2xs"
             >
               <ChevronLeft className="size-icon" aria-hidden="true" />
               上一页
@@ -552,7 +552,7 @@ export function UsageRecordsTable({
               aria-label="下一页"
               title="下一页"
               data-testid="usage-page-next"
-              className="h-control-sm gap-1 px-2 text-[11px]"
+              className="h-control-sm gap-1 px-2 text-2xs"
             >
               下一页
               <ChevronRight className="size-icon" aria-hidden="true" />

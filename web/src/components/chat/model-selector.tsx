@@ -86,10 +86,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
                       ) : null}
                     </div>
                     {showFullId ? (
-                      <span
-                        className="truncate font-mono text-[11px] leading-snug text-muted-foreground"
-                        title={model.id}
-                      >
+                      <span className="truncate font-mono text-2xs leading-snug text-muted-foreground" title={model.id}>
                         {model.id}
                       </span>
                     ) : null}
@@ -135,7 +132,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
               {levels.map((level) => (
                 <DropdownMenuRadioItem key={level} value={level} disabled={disabled} className="justify-between">
                   <span>{reasoningLabel(level)}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground">{level}</span>
+                  <span className="font-mono text-2xs text-muted-foreground">{level}</span>
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuRadioGroup>
@@ -159,7 +156,7 @@ export function ChatModelBadges() {
 
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <Badge variant="secondary" className="max-w-64 gap-1 px-2 font-mono text-[11px] font-medium" title={badgeTitle}>
+      <Badge variant="secondary" className="max-w-64 gap-1 px-2 font-mono text-2xs font-medium" title={badgeTitle}>
         <Cpu className="size-icon shrink-0" aria-hidden="true" />
         <span className="truncate">
           {shortModel}
@@ -168,10 +165,7 @@ export function ChatModelBadges() {
       </Badge>
       <Badge
         variant="outline"
-        className={cn(
-          "text-[11px]",
-          effortIsNone ? "font-normal text-muted-foreground" : "font-medium text-foreground",
-        )}
+        className={cn("text-2xs", effortIsNone ? "font-normal text-muted-foreground" : "font-medium text-foreground")}
         title={selectedEffort ? `推理等级：${selectedEffort}` : "推理等级"}
       >
         <Brain className="size-icon shrink-0" aria-hidden="true" />

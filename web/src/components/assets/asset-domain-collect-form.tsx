@@ -117,7 +117,7 @@ export function DomainCollectForm({ projectId, sessionId, providerStatus, onStar
 
       <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0" aria-label="收集来源">
         <legend className="sr-only">收集来源</legend>
-        <span className="text-[11px] text-muted-foreground">收集来源</span>
+        <span className="text-2xs text-muted-foreground">收集来源</span>
         {DOMAIN_COLLECT_SOURCES.map((option) => (
           <TaskPill
             key={option.id}
@@ -134,7 +134,7 @@ export function DomainCollectForm({ projectId, sessionId, providerStatus, onStar
 
       <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0" aria-label="收集选项">
         <legend className="sr-only">收集选项</legend>
-        <span className="text-[11px] text-muted-foreground">收集选项</span>
+        <span className="text-2xs text-muted-foreground">收集选项</span>
         <TaskPill
           active={statusProbe}
           disabled={starting}

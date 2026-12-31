@@ -22,7 +22,7 @@ export function ProjectEnvStatusBadge({ status, className }: ProjectEnvStatusBad
   return (
     <Badge
       variant="outline"
-      className={cn("shrink-0 px-2 py-0 text-[10px] font-normal", ENV_STATUS_CLASSES[status], className)}
+      className={cn("shrink-0 px-2 py-0 text-2xs font-normal", ENV_STATUS_CLASSES[status], className)}
       data-testid="project-env-status-badge"
       data-status={status}
     >

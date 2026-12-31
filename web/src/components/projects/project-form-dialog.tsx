@@ -334,7 +334,7 @@ function ScopeChipField({
           <Badge
             key={value}
             variant="secondary"
-            className="h-control-xs max-w-full min-w-0 gap-1 rounded-sm px-2 py-0 text-[11px] font-normal"
+            className="h-control-xs max-w-full min-w-0 gap-1 rounded-sm px-2 py-0 text-2xs font-normal"
           >
             <span className="min-w-0 truncate" title={value}>
               {value}
@@ -379,7 +379,7 @@ function ScopeChipField({
           {error}
         </p>
       ) : hint ? (
-        <p id={`${id}-hint`} className="text-[11px] leading-relaxed text-muted-foreground">
+        <p id={`${id}-hint`} className="text-2xs leading-relaxed text-muted-foreground">
           {hint}
         </p>
       ) : null}
@@ -660,7 +660,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               data-testid="project-description-input"
               className="max-h-32 text-sm"
             />
-            <p className="text-right text-[11px] text-muted-foreground tabular-nums">
+            <p className="text-right text-2xs text-muted-foreground tabular-nums">
               {codePointLength(state.description)}/{DESCRIPTION_MAX_CHARS}
             </p>
           </div>
@@ -766,13 +766,13 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                 />
               </div>
               {envStatusLoading ? (
-                <p className="flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+                <p className="flex items-center gap-1 text-2xs text-muted-foreground" role="status">
                   <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                   正在检查基础镜像状态…
                 </p>
               ) : envStatusError ? (
                 <div
-                  className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-destructive"
+                  className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs text-destructive"
                   role="alert"
                   data-testid="project-env-status-error"
                 >
@@ -783,14 +783,14 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     variant="outline"
                     size="xs"
                     onClick={() => setEnvStatusNonce((value) => value + 1)}
-                    className="h-control-xs px-2 text-[11px]"
+                    className="h-control-xs px-2 text-2xs"
                   >
                     重试
                   </Button>
                 </div>
               ) : envStatus && !envAvailable ? (
                 <div
-                  className="flex flex-wrap items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                  className="flex flex-wrap items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
                   data-testid="project-env-unavailable-hint"
                 >
                   <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
@@ -810,7 +810,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                   </div>
                 </div>
               ) : envStatus && envAvailable ? (
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                <p className="text-2xs leading-relaxed text-muted-foreground">
                   独立环境将挂载项目工作目录，容器空闲时自动暂停，再次使用时自动恢复。
                 </p>
               ) : null}
@@ -835,7 +835,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               >
                 <ShieldCheck className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate">授权范围（Scope）</span>
-                <span className="max-w-32 shrink-0 truncate text-[11px] font-normal text-muted-foreground sm:max-w-48">
+                <span className="max-w-32 shrink-0 truncate text-2xs font-normal text-muted-foreground sm:max-w-48">
                   {scopeSummaryText}
                 </span>
                 <ChevronDown
@@ -848,12 +848,12 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               </CollapsibleTrigger>
               <CollapsibleContent className="border-t border-border/60 px-3 pt-3 pb-3">
                 <div key={projectId ?? "new"} className="min-w-0 space-y-4">
-                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  <p className="text-2xs leading-relaxed text-muted-foreground">
                     配置授权域名 / 单个 IP / IP 网段后启用 Scope
                     硬拦截；全部留空表示不限制。排除域名优先级高于授权域名。
                   </p>
                   <p
-                    className="rounded-md border border-sky-500/25 bg-sky-500/[0.07] px-3 py-2 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200"
+                    className="rounded-md border border-sky-500/25 bg-sky-500/[0.07] px-3 py-2 text-2xs leading-relaxed text-sky-900 dark:text-sky-200"
                     data-testid="project-scope-collection-hint"
                   >
                     这里填写的域名、单个 IP、IP 段会作为该项目的资产收集起点，也会用于授权范围检查。
@@ -936,7 +936,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                         {portsParsed.error}
                       </p>
                     ) : (
-                      <p id="project-scope-ports-hint" className="text-[11px] leading-relaxed text-muted-foreground">
+                      <p id="project-scope-ports-hint" className="text-2xs leading-relaxed text-muted-foreground">
                         逗号分隔的 1–65535 端口；留空表示不限端口。
                       </p>
                     )}
@@ -947,7 +947,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                       <Label htmlFor="project-scope-allow-ip-direct" className="text-xs font-medium">
                         允许裸 IP 直连
                       </Label>
-                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      <p className="text-2xs leading-relaxed text-muted-foreground">
                         默认关闭，防止误打未授权源站 IP。开启后仍只允许 CIDR 或授权列表中显式列出的 IP。
                       </p>
                     </div>

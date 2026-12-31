@@ -76,7 +76,7 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow, c
       aria-valuenow={Math.round(percent)}
       aria-valuetext={tooltip}
       className={cn(
-        "inline-flex h-control-xs items-center gap-2 text-[11px] text-muted-foreground tabular-nums select-none",
+        "inline-flex h-control-xs items-center gap-2 text-2xs text-muted-foreground tabular-nums select-none",
         compact && "max-w-full",
       )}
       title={tooltip}

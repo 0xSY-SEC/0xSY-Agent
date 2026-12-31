@@ -32,15 +32,15 @@ const TAB_LABELS: Record<BreakdownTab, string> = {
   source: "按来源",
 };
 
-const HEAD_CLASS = "h-control-sm px-3 text-[11px] font-medium text-muted-foreground";
-const HEAD_RIGHT_CLASS = "h-control-sm px-3 text-right text-[11px] font-medium text-muted-foreground";
+const HEAD_CLASS = "h-control-sm px-3 text-2xs font-medium text-muted-foreground";
+const HEAD_RIGHT_CLASS = "h-control-sm px-3 text-right text-2xs font-medium text-muted-foreground";
 const CELL_CLASS = "px-3 py-3 text-xs";
 const CELL_RIGHT_CLASS = "px-3 py-3 text-right text-xs tabular-nums";
 
 function ProviderBadge({ provider }: { provider: string }) {
   if (!provider) return <span className="text-muted-foreground">—</span>;
   return (
-    <Badge variant="outline" className="font-mono text-[10px] font-normal text-muted-foreground">
+    <Badge variant="outline" className="font-mono text-2xs font-normal text-muted-foreground">
       {provider}
     </Badge>
   );
@@ -426,7 +426,7 @@ export function UsageBreakdown({
                 >
                   {TAB_LABELS[key]}
                   <span
-                    className="text-[10px] tabular-nums text-muted-foreground"
+                    className="text-2xs tabular-nums text-muted-foreground"
                     title={
                       (key === "session" || key === "agent") && tabCounts[key] > counts[key]
                         ? `共 ${tabCounts[key]} 条，仅显示 Top ${TOP_GROUP_LIMIT}`
@@ -441,7 +441,7 @@ export function UsageBreakdown({
           </div>
         </div>
         {isTopTruncated && truncatedInfo ? (
-          <span className="text-[11px] text-muted-foreground" data-testid="usage-breakdown-top-limit">
+          <span className="text-2xs text-muted-foreground" data-testid="usage-breakdown-top-limit">
             仅显示 Top {TOP_GROUP_LIMIT}
             {typeof truncatedInfo.total === "number" && truncatedInfo.total > truncatedInfo.shown
               ? ` · 共 ${formatInteger(truncatedInfo.total)} 条`
@@ -449,7 +449,7 @@ export function UsageBreakdown({
             ，完整明细见下方调用明细
           </span>
         ) : (
-          <span className="text-[11px] text-muted-foreground">按 Token 消耗降序</span>
+          <span className="text-2xs text-muted-foreground">按 Token 消耗降序</span>
         )}
       </div>
 

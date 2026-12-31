@@ -66,7 +66,7 @@ export function ChatEmpty({
           <span style={{ color: projectColorHex(project.color) }}>{projectInitial(project.name)}</span>
         </div>
         <span className="mt-1 inline-flex max-w-full items-center gap-2 rounded-full border border-border/50 bg-muted/30 px-3 py-1 text-xs font-medium">
-          <span className="text-[10px] font-normal tracking-wide text-muted-foreground uppercase">当前项目</span>
+          <span className="text-2xs font-normal tracking-wide text-muted-foreground uppercase">当前项目</span>
           <span
             className="size-2 shrink-0 rounded-full"
             style={{ backgroundColor: projectColorHex(project.color) }}
@@ -80,7 +80,7 @@ export function ChatEmpty({
             "读写文件、执行 Shell 命令、检索代码，也可以调度子 Agent 与技能，帮你把任务一步步做完。"}
         </p>
         {project.cwd ? (
-          <p className="max-w-md truncate font-mono text-[11px] text-muted-foreground/75" title={project.cwd}>
+          <p className="max-w-md truncate font-mono text-2xs text-muted-foreground/75" title={project.cwd}>
             工作目录：{project.cwd}
           </p>
         ) : null}
@@ -110,7 +110,7 @@ export function ChatEmpty({
               );
             })}
           </fieldset>
-          <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="engagement-mode-description">
+          <p className="text-2xs leading-relaxed text-muted-foreground" data-testid="engagement-mode-description">
             {engagementModeDescription(engagementMode)}
           </p>
         </div>

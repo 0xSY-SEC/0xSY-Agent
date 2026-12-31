@@ -557,7 +557,7 @@ export function AssetDataTab({ project, refreshNonce = 0 }: AssetDataTabProps) {
       <section aria-label="资产分类" className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">资产分类</h2>
-          <span className="text-[11px] text-muted-foreground">点击分类展开资产表格，点击行查看详情</span>
+          <span className="text-2xs text-muted-foreground">点击分类展开资产表格，点击行查看详情</span>
         </div>
         <AssetCategoryView
           projectId={projectId}
@@ -638,7 +638,7 @@ export function AssetDataTab({ project, refreshNonce = 0 }: AssetDataTabProps) {
           </SelectContent>
         </Select>
         <label
-          className="inline-flex h-control-sm items-center gap-1.5 rounded-sm border border-border/70 px-2 text-[11px] text-muted-foreground"
+          className="inline-flex h-control-sm items-center gap-1.5 rounded-sm border border-border/70 px-2 text-2xs text-muted-foreground"
           title="隐藏已不在项目当前授权范围内的资产（out_of_scope=true）"
         >
           <input
@@ -713,7 +713,7 @@ export function AssetDataTab({ project, refreshNonce = 0 }: AssetDataTabProps) {
           </Button>
         ) : null}
         {listLoading ? (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+          <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground" role="status">
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             正在加载…
           </span>
@@ -721,7 +721,7 @@ export function AssetDataTab({ project, refreshNonce = 0 }: AssetDataTabProps) {
       </div>
 
       {hiddenOutOfScopeCount > 0 ? (
-        <p className="text-[11px] text-muted-foreground" data-testid="assets-hidden-out-of-scope-note">
+        <p className="text-2xs text-muted-foreground" data-testid="assets-hidden-out-of-scope-note">
           已隐藏 {hiddenOutOfScopeCount} 条「已不在范围内」的资产；取消勾选可查看。
         </p>
       ) : null}

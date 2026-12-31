@@ -48,7 +48,7 @@ export function FilesPanelToolbar({
         <FolderOpen className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
         <span className="shrink-0 text-xs font-semibold">文件</span>
         <span
-          className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
+          className="min-w-0 flex-1 truncate text-2xs text-muted-foreground"
           title={projectLabel}
           data-testid="files-panel-project-name"
         >
@@ -114,7 +114,7 @@ export function FilesPanelToolbar({
       </div>
 
       {projectId ? (
-        <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
           <span className="shrink-0">当前目录</span>
           <span className="min-w-0 truncate font-mono" title={currentLabel} data-testid="files-panel-current-dir">
             {currentLabel}
@@ -124,7 +124,7 @@ export function FilesPanelToolbar({
 
       {uploading ? (
         <div className="space-y-1" role="status" data-testid="files-upload-status">
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-2 text-2xs text-muted-foreground">
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate">
               正在上传 {uploading.names.length} 个文件{uploading.names.length === 1 ? `：${uploading.names[0]}` : ""}
@@ -139,7 +139,7 @@ export function FilesPanelToolbar({
 
       {uploadError ? (
         <div
-          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive"
+          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-2xs text-destructive"
           role="alert"
           data-testid="files-upload-error"
         >
@@ -151,7 +151,7 @@ export function FilesPanelToolbar({
       {uploadResult ? (
         <div
           className={cn(
-            "space-y-1 rounded-md border px-2 py-2 text-[11px]",
+            "space-y-1 rounded-md border px-2 py-2 text-2xs",
             uploadResult.failed > 0
               ? "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200"
               : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",

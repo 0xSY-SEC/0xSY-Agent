@@ -179,7 +179,7 @@ export function ProjectsPage() {
             size="xs"
             onClick={clearFocusProject}
             data-testid="projects-focus-clear"
-            className="h-control-xs shrink-0 px-2 text-[11px]"
+            className="h-control-xs shrink-0 px-2 text-2xs"
           >
             取消定位
           </Button>

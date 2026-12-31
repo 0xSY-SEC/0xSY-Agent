@@ -61,7 +61,7 @@ export function AssetSummaryCards({
   return (
     <div className="space-y-2">
       {error ? (
-        <p className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300" role="status">
+        <p className="flex items-center gap-1 text-2xs text-amber-700 dark:text-amber-300" role="status">
           <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
           统计刷新失败，显示的是上次结果：{error}
         </p>
@@ -83,7 +83,7 @@ export function AssetSummaryCards({
               : "border-border/60 bg-card/60 text-foreground hover:bg-accent/50",
           )}
         >
-          <span className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+          <span className="flex items-center gap-2 text-2xs font-medium text-muted-foreground">
             <Database className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
             全部资产
           </span>
@@ -108,7 +108,7 @@ export function AssetSummaryCards({
                   : "border-border/60 bg-card/60 text-foreground hover:bg-accent/50",
               )}
             >
-              <span className="flex max-w-full items-center gap-2 text-[11px] font-medium text-muted-foreground">
+              <span className="flex max-w-full items-center gap-2 text-2xs font-medium text-muted-foreground">
                 <AssetTypeIcon kind={kind} />
                 <span className="truncate">{assetKindLabel(kind)}</span>
               </span>

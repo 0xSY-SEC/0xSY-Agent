@@ -95,7 +95,7 @@ export function TaskStatsBar({ tasks }: { tasks: TaskItem[] }) {
               >
                 {card.value}
               </div>
-              <p className="mt-1 truncate text-[11px] text-muted-foreground">{card.hint}</p>
+              <p className="mt-1 truncate text-2xs text-muted-foreground">{card.hint}</p>
             </div>
           </Card>
         );

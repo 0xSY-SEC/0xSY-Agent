@@ -23,7 +23,7 @@ import { NAV_ITEMS } from "@/lib/nav";
 import { errorMessage, isAbortError } from "@/lib/utils";
 
 const KBD_CLASS =
-  "inline-flex h-icon min-w-icon items-center justify-center rounded-xs border bg-muted px-1 font-mono text-[10px] leading-none text-muted-foreground";
+  "inline-flex h-icon min-w-icon items-center justify-center rounded-xs border bg-muted px-1 font-mono text-2xs leading-none text-muted-foreground";
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useAppNavigate();
@@ -310,7 +310,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
         )}
       </CommandList>
       <div
-        className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-2 text-[11px] text-muted-foreground"
+        className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-2 text-2xs text-muted-foreground"
         data-testid="command-palette-hints"
       >
         <span className="inline-flex items-center gap-1">

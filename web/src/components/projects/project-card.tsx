@@ -25,7 +25,7 @@ function StatBlock({
 }) {
   return (
     <div className="flex min-w-0 flex-col items-center gap-1 rounded-md border bg-muted/30 px-2 py-2 text-center">
-      <span className="flex items-center gap-1 text-[11px] whitespace-nowrap text-muted-foreground">
+      <span className="flex items-center gap-1 text-2xs whitespace-nowrap text-muted-foreground">
         <Icon className="size-icon shrink-0" aria-hidden="true" />
         {label}
       </span>
@@ -85,12 +85,12 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                   {project.name}
                 </button>
                 {project.is_default ? (
-                  <Badge variant="secondary" className="px-2 text-[10px] font-normal">
+                  <Badge variant="secondary" className="px-2 text-2xs font-normal">
                     默认
                   </Badge>
                 ) : null}
                 {isActive ? (
-                  <Badge className="px-2 text-[10px] font-medium" data-testid="project-card-active-badge">
+                  <Badge className="px-2 text-2xs font-medium" data-testid="project-card-active-badge">
                     当前项目
                   </Badge>
                 ) : null}
@@ -108,9 +108,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             title={project.cwd || "使用后端服务的默认工作目录"}
           >
             <Folder className="size-icon shrink-0" aria-hidden="true" />
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-              {project.cwd || "使用服务默认工作目录"}
-            </span>
+            <span className="min-w-0 flex-1 truncate font-mono text-2xs">{project.cwd || "使用服务默认工作目录"}</span>
           </div>
           <div
             className="min-w-0 space-y-2 rounded-md border bg-muted/20 px-3 py-2"
@@ -125,7 +123,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="ml-auto h-control-xs shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                className="ml-auto h-control-xs shrink-0 px-2 text-2xs text-muted-foreground hover:text-foreground"
                 onClick={() => setEnvDialogOpen(true)}
                 data-testid={`project-env-open-${project.id}`}
                 aria-label={`查看项目 ${project.name} 的环境详情`}
@@ -136,7 +134,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             {env?.reason ? (
               <p
                 className={cn(
-                  "text-[11px] leading-relaxed break-words",
+                  "text-2xs leading-relaxed break-words",
                   env.status === "failed" ? "text-destructive" : "text-muted-foreground",
                 )}
                 title={env.reason}
@@ -154,7 +152,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
         </CardContent>
 
         <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0">
-          <span className="truncate text-[11px] text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
+          <span className="truncate text-2xs text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
             更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
           </span>
           <div className="flex flex-wrap items-center gap-2">
@@ -206,7 +204,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
               <Trash2 />
             </Button>
           </div>
-          <p className="text-[10px] leading-snug text-muted-foreground">
+          <p className="text-2xs leading-snug text-muted-foreground">
             {isActive
               ? "已是当前项目：「进入项目」会打开对话页面。"
               : "「设为当前」只切换全局项目；「进入项目」会切换并打开对话。"}

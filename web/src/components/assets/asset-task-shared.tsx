@@ -15,7 +15,7 @@ export interface StartedAssetTask {
 }
 
 export const TASK_PILL_CLASS =
-  "inline-flex h-control-xs items-center rounded-full border px-2 text-[11px] transition-colors disabled:pointer-events-none disabled:opacity-60";
+  "inline-flex h-control-xs items-center rounded-full border px-2 text-2xs transition-colors disabled:pointer-events-none disabled:opacity-60";
 const TASK_PILL_ON = "border-foreground/25 bg-accent font-medium text-foreground";
 const TASK_PILL_OFF = "border-border/70 text-muted-foreground hover:bg-accent/50 hover:text-foreground";
 
@@ -52,7 +52,7 @@ export function TaskPill({
 export function TaskFormError({ children, testId }: { children: React.ReactNode; testId?: string }) {
   return (
     <p
-      className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed text-destructive"
+      className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed text-destructive"
       role="alert"
       data-testid={testId}
     >

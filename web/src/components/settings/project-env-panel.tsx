@@ -249,7 +249,7 @@ export function ProjectEnvSettingsPanel() {
                 variant="outline"
                 size="xs"
                 onClick={() => setRuntimeNonce((value) => value + 1)}
-                className="h-control-xs px-2 text-[11px]"
+                className="h-control-xs px-2 text-2xs"
               >
                 重试
               </Button>
@@ -257,13 +257,13 @@ export function ProjectEnvSettingsPanel() {
           ) : runtime ? (
             <div className="space-y-4">
               {runtimeError ? (
-                <p role="status" className="text-[11px] text-amber-700 dark:text-amber-300">
+                <p role="status" className="text-2xs text-amber-700 dark:text-amber-300">
                   刷新失败，显示的是上次状态：{runtimeError}
                 </p>
               ) : null}
               <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="min-w-0 space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
-                  <dt className="text-[11px] text-muted-foreground">Docker</dt>
+                  <dt className="text-2xs text-muted-foreground">Docker</dt>
                   <dd className="space-y-2">
                     <Badge
                       variant="outline"
@@ -279,12 +279,12 @@ export function ProjectEnvSettingsPanel() {
                       {runtime.docker_available ? "可用" : "不可用"}
                     </Badge>
                     {!runtime.docker_available && runtime.reason ? (
-                      <p className="text-[11px] leading-relaxed break-words text-destructive">{runtime.reason}</p>
+                      <p className="text-2xs leading-relaxed break-words text-destructive">{runtime.reason}</p>
                     ) : null}
                   </dd>
                 </div>
                 <div className="min-w-0 space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
-                  <dt className="text-[11px] text-muted-foreground">基础镜像</dt>
+                  <dt className="text-2xs text-muted-foreground">基础镜像</dt>
                   <dd className="space-y-2">
                     <Badge
                       variant="outline"
@@ -299,11 +299,11 @@ export function ProjectEnvSettingsPanel() {
                     >
                       {runtime.image_built ? "已构建" : "未构建"}
                     </Badge>
-                    <p className="font-mono text-[11px] break-all text-muted-foreground">{runtime.image}</p>
+                    <p className="font-mono text-2xs break-all text-muted-foreground">{runtime.image}</p>
                   </dd>
                 </div>
                 <div className="min-w-0 space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
-                  <dt className="text-[11px] text-muted-foreground">已启用项目</dt>
+                  <dt className="text-2xs text-muted-foreground">已启用项目</dt>
                   <dd className="text-sm font-semibold tabular-nums">{runtime.enabled_projects}</dd>
                 </div>
               </dl>
@@ -337,7 +337,7 @@ export function ProjectEnvSettingsPanel() {
                 {buildError ? (
                   <p
                     role="alert"
-                    className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                    className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                     data-testid="project-env-build-error"
                   >
                     构建请求失败：{buildError}
@@ -345,7 +345,7 @@ export function ProjectEnvSettingsPanel() {
                 ) : null}
                 {buildTask ? (
                   <div className="space-y-2" data-testid="project-env-build-panel">
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                    <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
                       <BuildStatusBadge status={buildTask.status} />
                       <span className="font-mono" title={buildTask.task_id}>
                         任务 {buildTask.task_id}
@@ -360,7 +360,7 @@ export function ProjectEnvSettingsPanel() {
                     {buildTask.error ? (
                       <p
                         role="alert"
-                        className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                        className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                         data-testid="project-env-build-task-error"
                       >
                         构建失败：{buildTask.error}
@@ -368,7 +368,7 @@ export function ProjectEnvSettingsPanel() {
                     ) : null}
                     {buildTask.status === "succeeded" ? (
                       <p
-                        className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300"
+                        className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-2xs text-emerald-700 dark:text-emerald-300"
                         data-testid="project-env-build-success"
                       >
                         基础镜像构建完成，新建项目已可启用独立环境。
@@ -376,13 +376,13 @@ export function ProjectEnvSettingsPanel() {
                     ) : null}
                     {outputTail.length > 0 ? (
                       <pre
-                        className="scrollbar-thin max-h-56 overflow-auto rounded-md border border-border/60 bg-muted/30 p-3 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground"
+                        className="scrollbar-thin max-h-56 overflow-auto rounded-md border border-border/60 bg-muted/30 p-3 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
                         data-testid="project-env-build-output"
                       >
                         {outputTail.join("\n")}
                       </pre>
                     ) : buildTask.status === "running" ? (
-                      <p className="text-[11px] text-muted-foreground">等待构建输出…</p>
+                      <p className="text-2xs text-muted-foreground">等待构建输出…</p>
                     ) : null}
                   </div>
                 ) : null}

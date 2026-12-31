@@ -164,7 +164,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
           data-testid="asset-collide-targets"
           className="min-h-16 font-mono text-xs"
         />
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
+        <p className="text-2xs leading-relaxed text-muted-foreground">
           只请求授权范围内的目标；范围外目标会被跳过并记录。
         </p>
       </div>
@@ -184,7 +184,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
           className="min-h-14 font-mono text-xs"
         />
         {hostsError ? (
-          <p role="alert" className="text-[11px] text-destructive" data-testid="asset-collide-hosts-error">
+          <p role="alert" className="text-2xs text-destructive" data-testid="asset-collide-hosts-error">
             {hostsError}
           </p>
         ) : null}
@@ -205,11 +205,11 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
             data-testid="asset-collide-ports"
             className="h-control-sm font-mono text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {HOST_COLLIDE_DEFAULTS.ports.join("、")}；逗号分隔，范围 1 – 65535。
           </p>
           {portsError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-collide-ports-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-collide-ports-error">
               {portsError}
             </p>
           ) : null}
@@ -229,11 +229,11 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
             data-testid="asset-collide-paths"
             className="h-control-sm font-mono text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {HOST_COLLIDE_DEFAULTS.paths.join("、")}；逗号或空格分隔，缺少前导 / 会自动补全。
           </p>
           {pathsError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-collide-paths-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-collide-paths-error">
               {pathsError}
             </p>
           ) : null}
@@ -257,11 +257,11 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
             data-testid="asset-collide-max-requests"
             className="h-control-sm text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {HOST_COLLIDE_DEFAULTS.max_requests}，范围 1 – {HOST_COLLIDE_LIMITS.max_requests.max}；留空使用默认值。
           </p>
           {maxRequestsError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-collide-max-requests-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-collide-max-requests-error">
               {maxRequestsError}
             </p>
           ) : null}
@@ -286,12 +286,12 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
             data-testid="asset-collide-timeout"
             className="h-control-sm text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             范围 {HOST_COLLIDE_LIMITS.timeout_ms.min} – {HOST_COLLIDE_LIMITS.timeout_ms.max}；留空使用默认{" "}
             {HOST_COLLIDE_DEFAULTS.timeout_ms}。
           </p>
           {timeoutError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-collide-timeout-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-collide-timeout-error">
               {timeoutError}
             </p>
           ) : null}

@@ -166,7 +166,7 @@ function AgentDetailSheet({
               </SheetTitle>
               <Badge
                 variant={builtin ? "default" : "outline"}
-                className={cn("h-control-xs px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
+                className={cn("h-control-xs px-2 text-2xs font-normal", !builtin && "text-muted-foreground")}
               >
                 {builtin ? "内置" : "自定义"}
               </Badge>
@@ -220,7 +220,7 @@ function AgentDetailSheet({
                 {meta.tools.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
                     {meta.tools.map((tool) => (
-                      <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-[10px]">
+                      <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-2xs">
                         {tool}
                       </code>
                     ))}
@@ -257,7 +257,7 @@ function AgentDetailSheet({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 space-y-2">
                   <p className="text-xs font-medium text-foreground">让主 Agent 通过 agent 工具委派</p>
-                  <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
+                  <pre className="overflow-x-auto font-mono text-2xs leading-relaxed text-muted-foreground">
                     {invocation}
                   </pre>
                 </div>
@@ -265,7 +265,7 @@ function AgentDetailSheet({
                   type="button"
                   variant="outline"
                   size="xs"
-                  className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
+                  className="h-control-sm shrink-0 gap-1 px-2 text-2xs"
                   onClick={() => void handleCopy()}
                   data-testid="agent-detail-copy"
                 >
@@ -273,7 +273,7 @@ function AgentDetailSheet({
                   复制
                 </Button>
               </div>
-              <p className="mt-2 border-t pt-2 text-[11px] leading-relaxed text-muted-foreground">
+              <p className="mt-2 border-t pt-2 text-2xs leading-relaxed text-muted-foreground">
                 在对话里直接描述任务并指定「用 {agent.name} 子 Agent」即可；也可在 agent 工具参数中填写{" "}
                 <code className="font-mono">subagent_type: "{agent.name}"</code>。
               </p>
@@ -546,7 +546,7 @@ export function AgentsPage() {
                         </div>
                         <Badge
                           variant={builtin ? "default" : "outline"}
-                          className={cn("shrink-0 text-[11px] font-normal", !builtin && "text-muted-foreground")}
+                          className={cn("shrink-0 text-2xs font-normal", !builtin && "text-muted-foreground")}
                         >
                           {builtin ? "内置" : "自定义"}
                         </Badge>
@@ -556,7 +556,7 @@ export function AgentsPage() {
                       <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
                         {agent.description || "暂无描述"}
                       </p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
                         {meta ? (
                           <>
                             <span className="rounded-full border bg-muted/40 px-2 py-1">{meta.toolMode}</span>

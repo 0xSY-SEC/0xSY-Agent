@@ -361,7 +361,7 @@ export function OverviewPage() {
                             >
                               {session.title}
                             </AppLink>
-                            <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                            <span className="block truncate font-mono text-2xs text-muted-foreground">
                               {session.id}
                             </span>
                           </div>
@@ -462,7 +462,7 @@ export function OverviewPage() {
                   testId="overview-permission-link"
                 >
                   {meta.permission_mode ? (
-                    <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                    <Badge variant="outline" className="font-mono text-2xs font-normal">
                       {meta.permission_mode}
                     </Badge>
                   ) : (
@@ -473,7 +473,7 @@ export function OverviewPage() {
                   <span className="font-mono text-xs">{meta.version || "—"}</span>
                 </EnvRow>
                 <EnvRow label="协调器" icon={Bot}>
-                  <Badge variant={meta.coordinator_mode ? "default" : "secondary"} className="text-[11px] font-normal">
+                  <Badge variant={meta.coordinator_mode ? "default" : "secondary"} className="text-2xs font-normal">
                     {meta.coordinator_mode ? "已启用" : "未启用"}
                   </Badge>
                 </EnvRow>
@@ -486,7 +486,7 @@ export function OverviewPage() {
                     >
                       <EngagementModeBadge mode={defaultEngagementMode} />
                     </AppLink>
-                    <span className="max-w-56 text-[11px] leading-relaxed text-muted-foreground">
+                    <span className="max-w-56 text-2xs leading-relaxed text-muted-foreground">
                       {engagementModeDescription(defaultEngagementMode)}
                       （后端默认模式；新建会话时可选择，未手动选择时使用）
                     </span>

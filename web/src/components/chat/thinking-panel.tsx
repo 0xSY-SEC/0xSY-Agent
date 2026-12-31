@@ -119,33 +119,29 @@ function ThinkingPanelInner({ text, streaming = false, compact = false, classNam
           )}
         >
           <Brain className="size-icon shrink-0 text-muted-foreground/70" aria-hidden="true" />
-          <ShimmerLabel active={streaming} className={cn("shrink-0 font-medium", compact ? "text-[11px]" : "text-xs")}>
+          <ShimmerLabel active={streaming} className={cn("shrink-0 font-medium", compact ? "text-2xs" : "text-xs")}>
             思考过程
           </ShimmerLabel>
           {charCount > 0 ? (
-            <span
-              className={cn("shrink-0 tabular-nums text-muted-foreground/50", compact ? "text-[10px]" : "text-[11px]")}
-            >
+            <span className={cn("shrink-0 tabular-nums text-muted-foreground/50", compact ? "text-2xs" : "text-2xs")}>
               {charCount} 字
             </span>
           ) : null}
           {!streaming && finishedSeconds !== null ? (
-            <span
-              className={cn("shrink-0 tabular-nums text-muted-foreground/50", compact ? "text-[10px]" : "text-[11px]")}
-            >
+            <span className={cn("shrink-0 tabular-nums text-muted-foreground/50", compact ? "text-2xs" : "text-2xs")}>
               · {finishedSeconds}s
             </span>
           ) : null}
           <span className="min-w-0 flex-1" />
           {streaming ? (
             <span
-              className="inline-flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground/70"
+              className="inline-flex shrink-0 items-center gap-2 text-2xs text-muted-foreground/70"
               role="status"
               aria-label="思考中"
             >
               <ShimmerLabel active={true}>思考中</ShimmerLabel>
               <span
-                className="font-mono text-[10px] tabular-nums text-muted-foreground/60"
+                className="font-mono text-2xs tabular-nums text-muted-foreground/60"
                 data-testid="thinking-panel-elapsed"
               >
                 {formatElapsed(elapsedSeconds)}
@@ -164,7 +160,7 @@ function ThinkingPanelInner({ text, streaming = false, compact = false, classNam
       {showSlowHint ? (
         <div
           className={cn(
-            "mt-1 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-700 dark:text-amber-300",
+            "mt-1 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1 text-2xs text-amber-700 dark:text-amber-300",
           )}
           data-testid="thinking-panel-slow-hint"
           role="status"
@@ -178,8 +174,8 @@ function ThinkingPanelInner({ text, streaming = false, compact = false, classNam
           className={cn(
             "scrollbar-thin overflow-y-auto border-l border-border/70 py-1 text-muted-foreground whitespace-pre-wrap break-words",
             compact
-              ? "mt-1 ml-2 max-h-48 pl-3 text-[11.5px] leading-[1.55]"
-              : "mt-2 mb-2 ml-2 max-h-64 pl-4 text-[12.5px] leading-[1.6]",
+              ? "mt-1 ml-2 max-h-48 pl-3 text-2xs leading-[1.55]"
+              : "mt-2 mb-2 ml-2 max-h-64 pl-4 text-xs leading-[1.6]",
           )}
         >
           {text}

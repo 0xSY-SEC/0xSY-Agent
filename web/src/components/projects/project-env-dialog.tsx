@@ -116,7 +116,7 @@ function EnvLogsDialog({
         ) : logs ? (
           <div className="min-h-0 space-y-2">
             {error ? (
-              <p role="status" className="text-[11px] text-amber-700 dark:text-amber-300">
+              <p role="status" className="text-2xs text-amber-700 dark:text-amber-300">
                 刷新失败，显示的是上次日志：{error}
               </p>
             ) : null}
@@ -129,7 +129,7 @@ function EnvLogsDialog({
               </p>
             ) : (
               <pre
-                className="scrollbar-thin max-h-[60vh] overflow-auto rounded-md border border-border/60 bg-muted/30 p-3 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground"
+                className="scrollbar-thin max-h-[60vh] overflow-auto rounded-md border border-border/60 bg-muted/30 p-3 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
                 data-testid="project-env-logs-content"
               >
                 {logs.lines.join("\n")}
@@ -346,7 +346,7 @@ export function ProjectEnvDialog({ project, open, onOpenChange }: ProjectEnvDial
           ) : env ? (
             <div className="space-y-3">
               {error ? (
-                <p role="status" className="text-[11px] text-amber-700 dark:text-amber-300">
+                <p role="status" className="text-2xs text-amber-700 dark:text-amber-300">
                   刷新失败，显示的是上次状态：{error}
                 </p>
               ) : null}
@@ -360,7 +360,7 @@ export function ProjectEnvDialog({ project, open, onOpenChange }: ProjectEnvDial
               {showStatusReason && env.reason ? (
                 <p
                   className={cn(
-                    "rounded-md border px-3 py-2 text-[11px] leading-relaxed break-words",
+                    "rounded-md border px-3 py-2 text-2xs leading-relaxed break-words",
                     env.status === "failed"
                       ? "border-destructive/30 bg-destructive/5 text-destructive"
                       : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200",
@@ -372,14 +372,14 @@ export function ProjectEnvDialog({ project, open, onOpenChange }: ProjectEnvDial
               ) : null}
               <dl className="grid grid-cols-1 gap-2 rounded-md border border-border/60 bg-muted/20 p-3 text-xs sm:grid-cols-2">
                 <div className="min-w-0 space-y-1">
-                  <dt className="text-[11px] text-muted-foreground">容器名称</dt>
-                  <dd className="font-mono text-[11px] break-all" data-testid="project-env-container-name">
+                  <dt className="text-2xs text-muted-foreground">容器名称</dt>
+                  <dd className="font-mono text-2xs break-all" data-testid="project-env-container-name">
                     {env.container_name || "—"}
                   </dd>
                 </div>
                 <div className="min-w-0 space-y-1">
-                  <dt className="text-[11px] text-muted-foreground">最近执行时间</dt>
-                  <dd className="font-mono text-[11px]" data-testid="project-env-last-executed">
+                  <dt className="text-2xs text-muted-foreground">最近执行时间</dt>
+                  <dd className="font-mono text-2xs" data-testid="project-env-last-executed">
                     {env.last_executed_at_ms ? formatDateTime(env.last_executed_at_ms) : "—"}
                   </dd>
                 </div>
@@ -387,7 +387,7 @@ export function ProjectEnvDialog({ project, open, onOpenChange }: ProjectEnvDial
               {actionError ? (
                 <p
                   role="alert"
-                  className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                  className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                   data-testid="project-env-action-error"
                 >
                   操作失败：{actionError}
@@ -447,7 +447,7 @@ export function ProjectEnvDialog({ project, open, onOpenChange }: ProjectEnvDial
                 </Button>
               </div>
               {!env.enabled ? (
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                <p className="text-2xs leading-relaxed text-muted-foreground">
                   该项目未启用独立环境，Agent 的命令仍在宿主机工作目录执行。
                 </p>
               ) : null}

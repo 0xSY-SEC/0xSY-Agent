@@ -120,7 +120,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
     <div className="space-y-3">
       <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0" aria-label="扫描模式">
         <legend className="sr-only">扫描模式</legend>
-        <span className="text-[11px] text-muted-foreground">扫描模式</span>
+        <span className="text-2xs text-muted-foreground">扫描模式</span>
         {PORT_SCAN_MODES.map((entry) => (
           <TaskPill
             key={entry.id}
@@ -134,7 +134,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
           </TaskPill>
         ))}
       </fieldset>
-      <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="asset-port-mode-desc">
+      <p className="text-2xs leading-relaxed text-muted-foreground" data-testid="asset-port-mode-desc">
         {activeMode.description}
       </p>
 
@@ -151,7 +151,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
           data-testid="asset-port-targets"
           className="min-h-14 font-mono text-xs"
         />
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
+        <p className="text-2xs leading-relaxed text-muted-foreground">
           留空时优先使用当前资产库中已有地址；verify 模式只会主动扫描授权范围内的地址。
         </p>
       </div>
@@ -170,7 +170,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
             data-testid="asset-port-ports"
             className="h-control-sm font-mono text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             逗号分隔，支持范围（如 1000-2000）；留空按已有端口或内置常用端口。
           </p>
         </div>
@@ -193,11 +193,11 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
             data-testid="asset-port-max-hosts"
             className="h-control-sm text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {PORT_SCAN_LIMITS.max_hosts.default}，范围 1 – {PORT_SCAN_LIMITS.max_hosts.max}；留空使用默认值。
           </p>
           {maxHostsError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-port-max-hosts-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-port-max-hosts-error">
               {maxHostsError}
             </p>
           ) : null}
@@ -209,18 +209,18 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
           <div className="min-w-0 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-foreground">范围外地址主动验证</span>
-              <span className="font-mono text-[10px] text-muted-foreground">verify_out_of_scope</span>
+              <span className="font-mono text-2xs text-muted-foreground">verify_out_of_scope</span>
               {verifyOutOfScope ? (
-                <span className="inline-flex h-control-xs items-center rounded-full border border-destructive/40 bg-destructive/10 px-2 text-[10px] text-destructive">
+                <span className="inline-flex h-control-xs items-center rounded-full border border-destructive/40 bg-destructive/10 px-2 text-2xs text-destructive">
                   已开启
                 </span>
               ) : (
-                <span className="inline-flex h-control-xs items-center rounded-full border border-border/70 px-2 text-[10px] text-muted-foreground">
+                <span className="inline-flex h-control-xs items-center rounded-full border border-border/70 px-2 text-2xs text-muted-foreground">
                   默认关闭
                 </span>
               )}
             </div>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
+            <p className="text-2xs leading-relaxed text-muted-foreground">
               {verifyAvailable
                 ? "开启前需确认；开启后会对授权范围外的地址发起主动端口扫描。"
                 : "仅 verify / both 模式生效；import 模式不会主动连接目标。"}
@@ -238,7 +238,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
         </div>
         {verifyOutOfScope ? (
           <p
-            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[11px] leading-relaxed text-destructive"
+            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed text-destructive"
             role="status"
             data-testid="asset-port-verify-on-note"
           >
@@ -251,7 +251,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
+        <p className="text-2xs leading-relaxed text-muted-foreground">
           端口扫描依赖本机 naabu（WSL / Linux）；未安装时任务会返回完整安装提示。
         </p>
         <Button

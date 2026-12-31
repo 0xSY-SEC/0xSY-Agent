@@ -47,12 +47,12 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
       <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2 text-xs font-medium">
         <span className="min-w-0 truncate">{title}</span>
         <div className="flex shrink-0 items-center gap-2">
-          <span className="hidden font-mono text-[10px] font-normal text-muted-foreground sm:inline">{hint}</span>
+          <span className="hidden font-mono text-2xs font-normal text-muted-foreground sm:inline">{hint}</span>
           <Button
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-2xs"
             onClick={() => void handleCopy()}
             aria-label={`复制${title}示例`}
             data-testid={testId}
@@ -62,9 +62,7 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
           </Button>
         </div>
       </div>
-      <pre className="scrollbar-thin overflow-x-auto p-3 font-mono text-[11px] leading-relaxed whitespace-pre">
-        {code}
-      </pre>
+      <pre className="scrollbar-thin overflow-x-auto p-3 font-mono text-2xs leading-relaxed whitespace-pre">{code}</pre>
     </div>
   );
 }

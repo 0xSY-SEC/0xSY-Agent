@@ -7,6 +7,10 @@
  * 尺寸（4/8 栅格）：
  *   - 图标 / 头像容器：16 / 24 / 32 / 40（icon / icon-md / icon-lg / icon-xl；avatar-sm / md / lg）
  *   - 控件高度：24 / 32 / 40 / 48（control-xs / control-sm / control / control-lg）
+ * 字号：只用三档（11 / 12 / 14）：
+ *   - text-2xs = 11px（密集数据 / 标签字号下限）；text-xs = 12px、text-sm = 14px（Tailwind 默认档）；
+ *   - 禁止新增 9 / 10 / 10.5 / 11.5 / 12.5 / 13 / 13.5 等零碎字号；
+ *   - text-2xs 只设置 font-size、不设默认 line-height（行高继承）；xs / sm 沿用默认行高。
  * 间距：只使用 4px 倍数（Tailwind 默认 1 单位 = 4px，对应 --space-1..16）。
  *   - 禁用 0.5 / 1.5 / 2.5 / 3.5 等半档；按最近的 4px 档归位，平局向上：
  *     2→4、6→8、10→12、14→16。
@@ -41,6 +45,8 @@
   --size-avatar-sm: var(--size-24);
   --size-avatar-md: var(--size-32);
   --size-avatar-lg: var(--size-40);
+  /* 字号档位：11/12/14（2xs / xs / sm；禁用零碎字号） */
+  --font-size-2xs: 11px;
   /* 间距：4px 栅格（与 Tailwind 默认 1 单位 = 4px 一致） */
   --space-1: 4px;
   --space-2: 8px;
@@ -195,6 +201,10 @@
 @theme inline {
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* 字号档位（只用三档，禁止新增零碎字号）：
+     text-2xs = 11px（密集数据 / 标签下限）；text-xs = 12px、text-sm = 14px（Tailwind 默认档）。
+     不设 --text-2xs--line-height，保持仅设置 font-size、行高继承（与原 11px 任意字号行为一致）。 */
+  --text-2xs: var(--font-size-2xs);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);

@@ -168,7 +168,7 @@ export function InterceptsFilterBar({
               data-testid="intercepts-custom-from"
               className="h-control-sm w-[190px] text-xs"
             />
-            <span className="text-[11px] text-muted-foreground">至</span>
+            <span className="text-2xs text-muted-foreground">至</span>
             <Input
               type="datetime-local"
               value={customTo}
@@ -217,7 +217,7 @@ export function InterceptsFilterBar({
           </Button>
         ) : null}
         {loading ? (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+          <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground" role="status">
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             正在加载…
           </span>
@@ -226,7 +226,7 @@ export function InterceptsFilterBar({
 
       {customError ? (
         <p
-          className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-800 dark:text-amber-200"
           role="alert"
           data-testid="intercepts-custom-range-error"
         >

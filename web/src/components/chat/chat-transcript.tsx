@@ -49,7 +49,7 @@ function ThinkingRow({ startedAt }: { startedAt?: number | null }) {
       <ShimmerLabel active className="text-xs font-medium">
         正在思考
       </ShimmerLabel>
-      <span className="font-mono text-[11px] tabular-nums text-muted-foreground/60" data-testid="thinking-elapsed">
+      <span className="font-mono text-2xs tabular-nums text-muted-foreground/60" data-testid="thinking-elapsed">
         {formatElapsed(elapsedSeconds)}
       </span>
     </div>
@@ -147,7 +147,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
       {hasText ? (
         <div
           className={cn(
-            "oxsy-user-bubble max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-3 text-[13.5px] leading-[1.6] break-words whitespace-pre-wrap text-chat-user-fg sm:max-w-[80%]",
+            "oxsy-user-bubble max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-3 text-sm leading-[1.6] break-words whitespace-pre-wrap text-chat-user-fg sm:max-w-[80%]",
             animateEntry && "oxsy-user-sheen",
           )}
           data-testid="user-message"
@@ -159,7 +159,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
       ) : null}
       {badge ? (
         <span
-          className={cn("pr-1 text-[10px] leading-none tabular-nums", badge.className)}
+          className={cn("pr-1 text-2xs leading-none tabular-nums", badge.className)}
           data-testid="user-message-status"
           data-status={item.status}
           role="status"
@@ -281,7 +281,7 @@ const ErrorBlock = React.memo(function ErrorBlock({ item }: { item: ErrorItem })
   return (
     <div className="flex items-start gap-3">
       <CircleAlert className="size-icon shrink-0 icon-first-line text-soft-red" aria-hidden="true" />
-      <div className="min-w-0 flex-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-soft-red">
+      <div className="min-w-0 flex-1 text-sm leading-relaxed break-words whitespace-pre-wrap text-soft-red">
         {item.text}
       </div>
     </div>

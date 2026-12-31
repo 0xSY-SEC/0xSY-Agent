@@ -270,7 +270,7 @@ export function FilesPage() {
         badge={
           <Badge variant="outline" className="max-w-[min(60vw,420px)] gap-2 font-normal text-muted-foreground">
             <FolderOpen className="size-icon shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono text-[10px]" title={root || undefined}>
+            <span className="truncate font-mono text-2xs" title={root || undefined}>
               {root || "未设置工作目录"}
             </span>
           </Badge>
@@ -312,9 +312,7 @@ export function FilesPage() {
                   <span className="inline-flex min-w-0 items-center gap-2">
                     <Folder className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
                     <span className="truncate">{project.name}</span>
-                    {project.is_default ? (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">默认</span>
-                    ) : null}
+                    {project.is_default ? <span className="shrink-0 text-2xs text-muted-foreground">默认</span> : null}
                   </span>
                 </SelectItem>
               ))}
@@ -380,7 +378,7 @@ export function FilesPage() {
                   onClick={() => navigateTo(crumb.path)}
                   disabled={isLast}
                   className={cn(
-                    "max-w-55 truncate rounded-sm px-2 py-1 font-mono text-[11px] transition-colors",
+                    "max-w-55 truncate rounded-sm px-2 py-1 font-mono text-2xs transition-colors",
                     isLast
                       ? "font-medium text-foreground"
                       : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
@@ -394,7 +392,7 @@ export function FilesPage() {
           })}
           {path ? (
             <span
-              className="ml-auto hidden truncate font-mono text-[10px] text-muted-foreground/80 sm:inline"
+              className="ml-auto hidden truncate font-mono text-2xs text-muted-foreground/80 sm:inline"
               title={path}
             >
               {path}
@@ -469,10 +467,10 @@ export function FilesPage() {
                       <EntryIcon entry={entry} />
                       <span className="min-w-0 flex-1 truncate font-medium">{entry.name}</span>
                       {entry.symlink ? (
-                        <span className="shrink-0 rounded-full border px-1 text-[9px] text-muted-foreground">链接</span>
+                        <span className="shrink-0 rounded-full border px-1 text-2xs text-muted-foreground">链接</span>
                       ) : null}
                       {entry.kind === "file" ? (
-                        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
                           {formatFileSize(entry.size)}
                         </span>
                       ) : (
@@ -537,13 +535,13 @@ export function FilesPage() {
                         {file.name}
                       </h2>
                       {file.kind === "binary" ? (
-                        <Badge variant="secondary" className="h-control-xs rounded-full px-2 text-[10px]">
+                        <Badge variant="secondary" className="h-control-xs rounded-full px-2 text-2xs">
                           二进制
                         </Badge>
                       ) : null}
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                      <span className="max-w-full truncate font-mono text-[10px]" title={file.path}>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
+                      <span className="max-w-full truncate font-mono text-2xs" title={file.path}>
                         {file.path}
                       </span>
                       <span className="font-mono tabular-nums">{formatFileSize(file.size)}</span>
@@ -563,7 +561,7 @@ export function FilesPage() {
                       aria-label="复制文件路径"
                       title="复制相对路径"
                       data-testid="files-copy-path-btn"
-                      className="h-control-sm gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                      className="h-control-sm gap-1 text-2xs text-muted-foreground hover:text-foreground"
                     >
                       {copiedPath ? <Check className="text-emerald-600 dark:text-emerald-500" /> : <Copy />}
                       {copiedPath ? "已复制" : "复制路径"}
@@ -573,7 +571,7 @@ export function FilesPage() {
 
                 {file.truncated ? (
                   <div
-                    className="mx-4 mt-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-700 dark:text-amber-400"
+                    className="mx-4 mt-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-700 dark:text-amber-400"
                     data-testid="files-preview-truncated"
                   >
                     文件过大，仅显示前 {formatFileSize(file.limit_bytes || file.content.length)} 内容。
@@ -598,7 +596,7 @@ export function FilesPage() {
                         <Markdown text={file.content} />
                       </div>
                     ) : (
-                      <pre className="min-h-full p-4 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
+                      <pre className="min-h-full p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
                         {file.content || "（空文件）"}
                       </pre>
                     )}

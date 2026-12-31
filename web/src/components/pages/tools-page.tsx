@@ -52,7 +52,7 @@ function ToolRow({
               <span className="truncate font-mono text-sm font-medium" title={tool.name}>
                 {tool.name}
               </span>
-              <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+              <Badge variant="outline" className="text-2xs font-normal text-muted-foreground">
                 {category}
               </Badge>
             </span>
@@ -90,13 +90,13 @@ function ToolRow({
       {expanded ? (
         <div id={detailId} className="space-y-3 border-t border-border/60 bg-muted/20 px-3 py-3 sm:px-5">
           <section className="space-y-1">
-            <h3 className="text-[11px] font-medium text-muted-foreground">完整说明</h3>
+            <h3 className="text-2xs font-medium text-muted-foreground">完整说明</h3>
             <p className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
               {tool.description || "暂无说明"}
             </p>
           </section>
           <section className="space-y-1">
-            <h3 className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+            <h3 className="flex items-center gap-2 text-2xs font-medium text-muted-foreground">
               <Code2 className="size-icon" aria-hidden="true" />
               参数 Schema
             </h3>
@@ -108,7 +108,7 @@ function ToolRow({
               。调用时由模型按工具定义传入 JSON 参数；MCP 外部工具的说明可在「MCP 服务器」页查看。
             </div>
           </section>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
             <span>分类：</span>
             <span className="text-foreground">{category}</span>
             <span className="text-muted-foreground/50">·</span>
@@ -291,7 +291,7 @@ export function ToolsPage() {
                 onClick={() => setCategory("all")}
                 data-testid="tools-category-all"
                 className={cn(
-                  "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                   category === "all"
                     ? "border-primary/40 bg-primary/10 text-primary"
                     : "border-border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -310,7 +310,7 @@ export function ToolsPage() {
                     onClick={() => setCategory(cat)}
                     data-testid={`tools-category-${cat}`}
                     className={cn(
-                      "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                       selected
                         ? "border-primary/40 bg-primary/10 text-primary"
                         : "border-border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",

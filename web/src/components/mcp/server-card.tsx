@@ -161,7 +161,7 @@ export function McpServerCard({
           <span className="font-semibold tracking-tight break-all">{server.name}</span>
           <Badge
             variant="outline"
-            className="font-mono text-[11px] font-normal text-muted-foreground"
+            className="font-mono text-2xs font-normal text-muted-foreground"
             title={server.transport}
           >
             {transportLabel(server.transport)}
@@ -327,14 +327,14 @@ export function McpServerCard({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-semibold">{prompt.name}</span>
                       {prompt.arguments.length === 0 ? (
-                        <span className="text-[11px] text-muted-foreground">无参数</span>
+                        <span className="text-2xs text-muted-foreground">无参数</span>
                       ) : (
                         prompt.arguments.map((arg) => (
                           <Badge
                             key={arg.name}
                             variant="secondary"
                             title={arg.description ?? undefined}
-                            className="font-mono text-[11px] font-normal"
+                            className="font-mono text-2xs font-normal"
                           >
                             {arg.name}
                             {arg.required ? "*" : ""}
@@ -346,7 +346,7 @@ export function McpServerCard({
                       <p className="text-xs leading-relaxed text-muted-foreground">{prompt.description}</p>
                     ) : null}
                     <div className="flex items-center justify-between gap-2 rounded-md bg-muted/45 px-3 py-2">
-                      <code className="min-w-0 flex-1 font-mono text-[11px] break-all select-all">{command}</code>
+                      <code className="min-w-0 flex-1 font-mono text-2xs break-all select-all">{command}</code>
                       <Button
                         type="button"
                         variant="ghost"

@@ -275,7 +275,7 @@ export function TrafficTable({
                         scope="col"
                         aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
                         className={cn(
-                          "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-[11px] font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
+                          "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-2xs font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
                           col.className,
                         )}
                       >
@@ -333,19 +333,19 @@ export function TrafficTable({
                     >
                       <td
                         className={cn(
-                          "border-b border-border/60 px-2 py-2 font-mono text-[11px] text-muted-foreground tabular-nums",
+                          "border-b border-border/60 px-2 py-2 font-mono text-2xs text-muted-foreground tabular-nums",
                           selected && "shadow-[inset_2px_0_0_0_var(--primary)]",
                         )}
                       >
                         {entry.id}
                       </td>
-                      <td className="border-b border-border/60 px-2 py-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+                      <td className="border-b border-border/60 px-2 py-2 font-mono text-2xs text-muted-foreground tabular-nums">
                         {formatClockTime(entry.time)}
                       </td>
                       <td className="border-b border-border/60 px-2 py-2">
                         <span
                           className={cn(
-                            "inline-flex items-center rounded-xs border px-2 py-1 font-mono text-[10.5px] leading-none font-semibold",
+                            "inline-flex items-center rounded-xs border px-2 py-1 font-mono text-2xs leading-none font-semibold",
                             methodBadgeStrong(isWs ? "WS" : entry.method),
                           )}
                         >
@@ -353,7 +353,7 @@ export function TrafficTable({
                         </span>
                       </td>
                       <td
-                        className="border-b border-border/60 px-2 py-2 font-mono text-[11.5px]"
+                        className="border-b border-border/60 px-2 py-2 font-mono text-2xs"
                         title={
                           entry.owner
                             ? `${entry.host}\n来源 owner: ${entry.owner}${entry.tab_id ? `\ntab_id: ${entry.tab_id}` : ""}`
@@ -374,11 +374,11 @@ export function TrafficTable({
                       <td className="border-b border-border/60 px-2 py-2" title={entry.url || entry.path}>
                         <div className="flex min-w-0 items-center gap-2 overflow-hidden">
                           {showProjectTags ? (
-                            <ProjectTag projectId={entry.project_id} className="max-w-[128px] shrink-0 text-[10px]" />
+                            <ProjectTag projectId={entry.project_id} className="max-w-[128px] shrink-0 text-2xs" />
                           ) : null}
                           <span
                             className={cn(
-                              "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 text-[10px] leading-none font-medium",
+                              "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 text-2xs leading-none font-medium",
                               trafficSourceBadgeClass(source),
                             )}
                             data-testid={`traffic-${source}-badge-${entry.id}`}
@@ -387,10 +387,7 @@ export function TrafficTable({
                           >
                             {trafficSourceLabel(source)}
                           </span>
-                          <span
-                            className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
-                            title={entry.url || entry.path}
-                          >
+                          <span className="min-w-0 flex-1 truncate font-mono text-2xs" title={entry.url || entry.path}>
                             {entry.path || "/"}
                           </span>
                           <VulnChips entryId={entry.id} vulns={vulnsByTraffic?.get(entry.id)} max={2} />
@@ -400,19 +397,19 @@ export function TrafficTable({
                         <StatusCell entry={entry} />
                       </td>
                       <td
-                        className="border-b border-border/60 px-2 py-2 text-right font-mono text-[11px] text-muted-foreground tabular-nums"
+                        className="border-b border-border/60 px-2 py-2 text-right font-mono text-2xs text-muted-foreground tabular-nums"
                         title={sizeTitle}
                         data-testid={`traffic-size-${entry.id}`}
                       >
                         {formatBytes(bodyBytes)}
                       </td>
                       <td
-                        className="truncate border-b border-border/60 px-2 py-2 font-mono text-[11px] text-muted-foreground"
+                        className="truncate border-b border-border/60 px-2 py-2 font-mono text-2xs text-muted-foreground"
                         title={entry.mime || undefined}
                       >
                         {entry.mime || "—"}
                       </td>
-                      <td className="border-b border-border/60 px-2 py-2 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                      <td className="border-b border-border/60 px-2 py-2 text-right font-mono text-2xs text-muted-foreground tabular-nums">
                         {entry.duration_ms !== null ? `${Math.round(entry.duration_ms)} ms` : "—"}
                       </td>
                     </tr>
@@ -423,7 +420,7 @@ export function TrafficTable({
           </div>
 
           <div
-            className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t bg-background px-3 py-2 text-[11px] text-muted-foreground"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t bg-background px-3 py-2 text-2xs text-muted-foreground"
             data-testid="traffic-table-footer"
           >
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -441,7 +438,7 @@ export function TrafficTable({
                 aria-label="上一页"
                 title="上一页"
                 data-testid="traffic-page-prev"
-                className="h-control-sm gap-1 px-2 text-[11px]"
+                className="h-control-sm gap-1 px-2 text-2xs"
               >
                 <ChevronLeft className="size-icon" aria-hidden="true" />
                 上一页
@@ -455,7 +452,7 @@ export function TrafficTable({
                 aria-label="下一页"
                 title="下一页"
                 data-testid="traffic-page-next"
-                className="h-control-sm gap-1 px-2 text-[11px]"
+                className="h-control-sm gap-1 px-2 text-2xs"
               >
                 下一页
                 <ChevronRight className="size-icon" aria-hidden="true" />

@@ -367,7 +367,7 @@ export function AssetFullCollectTab({
           </CardHeader>
           <CardContent className="space-y-3 px-5 py-4">
             {projectTargetCount === 0 && targets.length === 0 ? (
-              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200">
                 当前项目尚未配置域名、单个 IP 或 IP 段。可在下方临时添加目标开始收集，或前往
                 <AppLink href="/projects" className="mx-1 font-medium text-primary hover:underline">
                   项目页面
@@ -388,7 +388,7 @@ export function AssetFullCollectTab({
                   onClick={selectAll}
                   disabled={targets.length === 0 || selectedTargets.length === targets.length}
                   data-testid="full-collect-select-all"
-                  className="h-control-sm text-[11px]"
+                  className="h-control-sm text-2xs"
                 >
                   全选
                 </Button>
@@ -399,7 +399,7 @@ export function AssetFullCollectTab({
                   onClick={selectNone}
                   disabled={selectedTargets.length === 0}
                   data-testid="full-collect-select-none"
-                  className="h-control-sm text-[11px]"
+                  className="h-control-sm text-2xs"
                 >
                   全不选
                 </Button>
@@ -427,14 +427,14 @@ export function AssetFullCollectTab({
                           className="size-3.5 shrink-0 accent-primary"
                           aria-label={`选择目标 ${item.value}`}
                         />
-                        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] font-normal">
+                        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-2xs font-normal">
                           {TARGET_KIND_LABELS[item.kind]}
                         </Badge>
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={item.value}>
+                        <span className="min-w-0 flex-1 truncate font-mono text-2xs" title={item.value}>
                           {item.value}
                         </span>
                       </label>
-                      <span className="shrink-0 text-[10px] text-muted-foreground">
+                      <span className="shrink-0 text-2xs text-muted-foreground">
                         {item.source === "project" ? "项目范围" : "临时添加"}
                       </span>
                       {item.source === "manual" ? (
@@ -509,7 +509,7 @@ export function AssetFullCollectTab({
                 </Button>
               </div>
               {extraError ? (
-                <p className="text-[11px] text-destructive" role="alert" data-testid="full-collect-extra-error">
+                <p className="text-2xs text-destructive" role="alert" data-testid="full-collect-extra-error">
                   {extraError}
                 </p>
               ) : null}
@@ -517,7 +517,7 @@ export function AssetFullCollectTab({
 
             {error ? (
               <div
-                className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed text-destructive"
+                className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed text-destructive"
                 role="alert"
                 data-testid="full-collect-error"
               >
@@ -564,7 +564,7 @@ export function AssetFullCollectTab({
                 </Button>
               ) : null}
               {selectedTargets.length === 0 ? (
-                <span className="text-[11px] text-muted-foreground">请至少勾选或添加一个目标</span>
+                <span className="text-2xs text-muted-foreground">请至少勾选或添加一个目标</span>
               ) : null}
             </div>
           </CardContent>
@@ -593,7 +593,7 @@ export function AssetFullCollectTab({
               ) : null}
             </div>
             {task ? (
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
                 <span className="font-mono" title={task.id}>
                   任务 {task.id.length > 12 ? `${task.id.slice(0, 12)}…` : task.id}
                 </span>
@@ -605,13 +605,13 @@ export function AssetFullCollectTab({
                 {task.updated_at !== null ? <span>更新于 {formatDateTime(task.updated_at)}</span> : null}
               </div>
             ) : (
-              <p className="text-[11px] text-muted-foreground" data-testid="full-collect-idle-hint">
+              <p className="text-2xs text-muted-foreground" data-testid="full-collect-idle-hint">
                 尚未开始收集。确认左侧目标后点击「确认目标并开始收集」。
               </p>
             )}
             {task?.error ? (
               <p
-                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                 role="alert"
                 data-testid="full-collect-task-error"
               >
@@ -629,7 +629,7 @@ export function AssetFullCollectTab({
                   <React.Fragment key={reactKey}>
                     {showRoundHeader ? (
                       <li
-                        className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground"
+                        className="flex items-center gap-2 text-2xs font-medium text-muted-foreground"
                         data-testid={`full-collect-round-${step.round}`}
                       >
                         <span className="rounded bg-muted px-1.5 py-0.5">第 {step.round} 轮</span>
@@ -649,7 +649,7 @@ export function AssetFullCollectTab({
                         <span className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium">
                           <span
                             className={cn(
-                              "flex size-6 shrink-0 items-center justify-center rounded-full border text-[11px]",
+                              "flex size-6 shrink-0 items-center justify-center rounded-full border text-2xs",
                               STEP_STATUS_CLASSES[status],
                             )}
                           >
@@ -657,7 +657,7 @@ export function AssetFullCollectTab({
                           </span>
                           <span className="truncate">{label}</span>
                           {step.round > 1 ? (
-                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] font-normal">
+                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-2xs font-normal">
                               第 {step.round} 轮
                             </Badge>
                           ) : null}
@@ -671,14 +671,14 @@ export function AssetFullCollectTab({
                           {STEP_STATUS_LABELS[status]}
                         </Badge>
                         {step.result_count !== null ? (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                          <span className="shrink-0 text-2xs text-muted-foreground">
                             结果 <span className="font-medium text-foreground">{step.result_count}</span> 条
                           </span>
                         ) : null}
                       </div>
                       {step.error ? (
                         <p
-                          className="mt-2 rounded border border-destructive/25 bg-destructive/5 px-2 py-1.5 text-[11px] leading-relaxed break-words text-destructive"
+                          className="mt-2 rounded border border-destructive/25 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed break-words text-destructive"
                           role="alert"
                           data-testid={`full-collect-step-error-${step.name}-r${step.round}`}
                         >
@@ -686,7 +686,7 @@ export function AssetFullCollectTab({
                         </p>
                       ) : null}
                       {step.started_at !== null || step.finished_at !== null ? (
-                        <p className="mt-1.5 text-[10px] text-muted-foreground">
+                        <p className="mt-1.5 text-2xs text-muted-foreground">
                           {step.started_at !== null ? `开始 ${formatDateTime(step.started_at)}` : ""}
                           {step.started_at !== null && step.finished_at !== null ? " · " : ""}
                           {step.finished_at !== null ? `结束 ${formatDateTime(step.finished_at)}` : ""}
@@ -697,14 +697,14 @@ export function AssetFullCollectTab({
                           className="group mt-2 rounded-md border border-border/50 bg-muted/15 px-2.5 py-1.5"
                           data-testid={`full-collect-step-details-${step.name}-r${step.round}`}
                         >
-                          <summary className="cursor-pointer text-[11px] font-medium text-primary select-none">
+                          <summary className="cursor-pointer text-2xs font-medium text-primary select-none">
                             查看详情
                           </summary>
                           <dl className="mt-2 space-y-1">
                             {entries.map((entry) => (
                               <div
                                 key={entry.key}
-                                className="grid grid-cols-[minmax(0,0.4fr)_minmax(0,1fr)] gap-2 text-[11px]"
+                                className="grid grid-cols-[minmax(0,0.4fr)_minmax(0,1fr)] gap-2 text-2xs"
                               >
                                 <dt className="break-words text-muted-foreground">{entry.key}</dt>
                                 <dd className="break-words whitespace-pre-wrap text-foreground">{entry.value}</dd>

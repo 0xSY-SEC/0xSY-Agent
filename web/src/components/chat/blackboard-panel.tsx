@@ -150,13 +150,13 @@ export function BlackboardPanel({
           <ClipboardList className="size-icon text-sky-500" aria-hidden="true" />
           <span className="text-xs font-semibold">共享黑板</span>
           <span
-            className="rounded-xs bg-muted px-2 py-1 font-mono text-[10px] text-muted-foreground"
+            className="rounded-xs bg-muted px-2 py-1 font-mono text-2xs text-muted-foreground"
             data-testid="blackboard-version"
             title="黑板版本（每次写入 +1）"
           >
             v{board.version}
           </span>
-          <span className="text-[11px] text-muted-foreground" data-testid="blackboard-count">
+          <span className="text-2xs text-muted-foreground" data-testid="blackboard-count">
             {entries.length} 条
           </span>
           <Button
@@ -184,7 +184,7 @@ export function BlackboardPanel({
               placeholder="筛选 key / 标题 / 内容 / 标签…"
               aria-label="筛选黑板条目"
               data-testid="blackboard-search-input"
-              className="h-control-sm rounded-sm pr-8 pl-8 text-[11px]"
+              className="h-control-sm rounded-sm pr-8 pl-8 text-2xs"
             />
             {query ? (
               <button
@@ -202,7 +202,7 @@ export function BlackboardPanel({
             onChange={(e) => setKindFilter(e.target.value as BlackboardKind | "all")}
             aria-label="筛选黑板类型"
             data-testid="blackboard-kind-filter"
-            className="h-control-sm max-w-24 rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
+            className="h-control-sm max-w-24 rounded-sm border bg-background px-2 text-2xs text-foreground outline-none focus-visible:border-ring"
           >
             <option value="all">全部类型</option>
             {presentKinds.map((kind) => (
@@ -236,7 +236,7 @@ export function BlackboardPanel({
             data-testid="blackboard-error"
           >
             <p className="text-xs font-medium text-destructive">黑板加载失败</p>
-            <p className="text-[11px] break-all text-muted-foreground">{error}</p>
+            <p className="text-2xs break-all text-muted-foreground">{error}</p>
             <Button
               type="button"
               size="xs"
@@ -267,10 +267,7 @@ export function BlackboardPanel({
               data-testid="blackboard-entry-list"
             >
               {filtered.length === 0 ? (
-                <p
-                  className="px-2 py-4 text-center text-[11px] text-muted-foreground"
-                  data-testid="blackboard-no-match"
-                >
+                <p className="px-2 py-4 text-center text-2xs text-muted-foreground" data-testid="blackboard-no-match">
                   没有匹配的黑板条目
                 </p>
               ) : (
@@ -294,20 +291,20 @@ export function BlackboardPanel({
                           <div className="flex min-w-0 items-center gap-2">
                             <span
                               className={cn(
-                                "shrink-0 rounded-full border px-2 text-[10px] leading-4",
+                                "shrink-0 rounded-full border px-2 text-2xs leading-4",
                                 KIND_BADGE_CLASS[entry.kind],
                               )}
                             >
                               {BLACKBOARD_KIND_LABELS[entry.kind]}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-xs font-medium">{entry.title}</span>
-                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                            <span className="shrink-0 text-2xs text-muted-foreground">
                               {entry.updated_at_ms > 0
                                 ? formatRelativeTime(Math.floor(entry.updated_at_ms / 1000))
                                 : ""}
                             </span>
                           </div>
-                          <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                          <div className="flex min-w-0 items-center justify-between gap-2 text-2xs text-muted-foreground">
                             <span className="truncate font-mono">{entry.key}</span>
                             <span className="shrink-0">· {entry.author}</span>
                           </div>
@@ -326,7 +323,7 @@ export function BlackboardPanel({
                 <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={cn(
-                      "rounded-full border px-2 py-1 text-[10px] font-medium",
+                      "rounded-full border px-2 py-1 text-2xs font-medium",
                       KIND_BADGE_CLASS[selected.kind],
                     )}
                   >
@@ -334,7 +331,7 @@ export function BlackboardPanel({
                   </span>
                   <h3 className="min-w-0 flex-1 break-words text-sm font-semibold">{selected.title}</h3>
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
                   <span className="font-mono">{selected.key}</span>
                   <span>· 作者 {selected.author}</span>
                   {selected.updated_by && selected.updated_by !== selected.author ? (
@@ -347,7 +344,7 @@ export function BlackboardPanel({
                 {selected.tags.length > 0 ? (
                   <div className="mt-2 flex flex-wrap gap-1">
                     {selected.tags.map((tag) => (
-                      <span key={tag} className="rounded-full bg-muted px-2 py-1 text-[10px] text-muted-foreground">
+                      <span key={tag} className="rounded-full bg-muted px-2 py-1 text-2xs text-muted-foreground">
                         #{tag}
                       </span>
                     ))}
@@ -367,7 +364,7 @@ export function BlackboardPanel({
       </div>
 
       <div
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-1 text-[10px] text-muted-foreground"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-1 text-2xs text-muted-foreground"
         data-testid="blackboard-footer"
       >
         <span>

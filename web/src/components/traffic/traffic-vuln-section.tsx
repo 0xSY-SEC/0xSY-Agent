@@ -34,19 +34,19 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
       aria-label="AI 测试记录 / 漏洞标注"
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+        <div className="flex items-center gap-2 text-2xs font-medium text-muted-foreground">
           <ShieldAlert className="size-icon" aria-hidden="true" />
           <span>AI 测试记录 / 漏洞标注</span>
         </div>
         {list.length > 0 ? (
-          <Badge variant="secondary" className="font-mono text-[10px] tabular-nums" data-testid="traffic-vuln-count">
+          <Badge variant="secondary" className="font-mono text-2xs tabular-nums" data-testid="traffic-vuln-count">
             {list.length}
           </Badge>
         ) : null}
       </div>
 
       {list.length === 0 ? (
-        <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="traffic-vuln-empty">
+        <p className="text-2xs leading-relaxed text-muted-foreground" data-testid="traffic-vuln-empty">
           暂无 AI 测试标注（AI 测试流量后可通过 traffic_annotate 写入）
         </p>
       ) : (
@@ -69,7 +69,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                 <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={cn(
-                      "inline-flex items-center rounded-xs border px-2 py-1 text-[10px] leading-none font-medium",
+                      "inline-flex items-center rounded-xs border px-2 py-1 text-2xs leading-none font-medium",
                       vulnCategoryBadgeClass(vuln.category),
                     )}
                     data-testid={`traffic-vuln-category-${vuln.id}`}
@@ -78,7 +78,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                   </span>
                   <span
                     className={cn(
-                      "inline-flex items-center rounded-xs border px-2 py-1 text-[10px] leading-none font-medium",
+                      "inline-flex items-center rounded-xs border px-2 py-1 text-2xs leading-none font-medium",
                       vulnVerdictBadgeClass(vuln.verdict),
                     )}
                     data-testid={`traffic-vuln-verdict-${vuln.id}`}
@@ -87,7 +87,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                   </span>
                   {vuln.confidence ? (
                     <span
-                      className="rounded-xs bg-muted/60 px-2 py-1 text-[10px] text-muted-foreground"
+                      className="rounded-xs bg-muted/60 px-2 py-1 text-2xs text-muted-foreground"
                       title={`置信度: ${vuln.confidence}`}
                     >
                       置信度 {vuln.confidence}
@@ -95,7 +95,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                   ) : null}
                   {vuln.param ? (
                     <span
-                      className="max-w-[200px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-[10px]"
+                      className="max-w-[200px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-2xs"
                       title={`参数: ${vuln.param}`}
                       data-testid={`traffic-vuln-param-${vuln.id}`}
                     >
@@ -103,7 +103,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                     </span>
                   ) : null}
                   <span
-                    className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground"
+                    className="ml-auto shrink-0 font-mono text-2xs text-muted-foreground"
                     title={`更新于 ${formatDateTime(vuln.updated_at)}`}
                   >
                     {formatDateTime(vuln.updated_at)}
@@ -113,11 +113,11 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                 {payload ? (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-medium text-muted-foreground">Payload</span>
+                      <span className="text-2xs font-medium text-muted-foreground">Payload</span>
                       <CopyIconButton text={payload} label="复制 Payload" />
                     </div>
                     <pre
-                      className="scrollbar-thin max-h-40 overflow-auto rounded-xs border bg-muted/30 px-2 py-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-40 overflow-auto rounded-xs border bg-muted/30 px-2 py-2 font-mono text-2xs leading-relaxed break-all whitespace-pre-wrap select-text"
                       data-testid={`traffic-vuln-payload-${vuln.id}`}
                     >
                       {payload}
@@ -128,13 +128,13 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                 {poc ? (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-medium text-muted-foreground">
+                      <span className="text-2xs font-medium text-muted-foreground">
                         PoC（HTTP 报文 / curl，可直接粘贴重放）
                       </span>
                       <CopyIconButton text={poc} label="复制 PoC" />
                     </div>
                     <pre
-                      className="scrollbar-thin max-h-48 overflow-auto rounded-xs border bg-muted/30 px-2 py-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-48 overflow-auto rounded-xs border bg-muted/30 px-2 py-2 font-mono text-2xs leading-relaxed break-all whitespace-pre-wrap select-text"
                       data-testid={`traffic-vuln-poc-${vuln.id}`}
                     >
                       {poc}
@@ -144,14 +144,14 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
 
                 {note ? (
                   <p
-                    className="line-clamp-4 text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
+                    className="line-clamp-4 text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
                     data-testid={`traffic-vuln-note-${vuln.id}`}
                   >
                     {note}
                   </p>
                 ) : null}
 
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
                   <span data-testid={`traffic-vuln-author-${vuln.id}`}>作者: {vuln.author || "AI"}</span>
                   <span aria-hidden="true">·</span>
                   <span title={formatDateTime(vuln.updated_at)}>更新: {formatDateTime(vuln.updated_at) || "—"}</span>
@@ -169,7 +169,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                               size="xs"
                               onClick={() => onOpenEntry(id)}
                               data-testid={`traffic-vuln-related-${vuln.id}-${id}`}
-                              className="h-control-xs gap-1 px-2 font-mono text-[10px]"
+                              className="h-control-xs gap-1 px-2 font-mono text-2xs"
                               title={`打开关联流量 #${id}`}
                             >
                               #{id}

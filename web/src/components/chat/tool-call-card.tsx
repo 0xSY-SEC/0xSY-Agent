@@ -175,7 +175,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
           <span
             key={info.verb}
             className={cn(
-              "oxsy-label-swap shrink-0 text-[12.5px] font-medium whitespace-nowrap",
+              "oxsy-label-swap shrink-0 text-xs font-medium whitespace-nowrap",
               isError ? "text-soft-red" : "text-foreground/85",
             )}
           >
@@ -183,7 +183,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
           </span>
           <span
             className={cn(
-              "min-w-0 flex-1 truncate text-[11.5px] sm:text-[12px]",
+              "min-w-0 flex-1 truncate text-2xs sm:text-xs",
               info.mono && "font-mono",
               isError ? "text-soft-red/85" : "text-muted-foreground",
             )}
@@ -191,13 +191,13 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
             {info.object || "…"}
           </span>
           {info.hasDiff ? (
-            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
               {info.plus > 0 ? <span className="text-soft-green">+{info.plus}</span> : null}
               {info.minus > 0 ? <span className="text-soft-red">-{info.minus}</span> : null}
             </span>
           ) : null}
           {typeof item.durationMs === "number" && !running ? (
-            <span className="hidden shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground/50 sm:inline">
+            <span className="hidden shrink-0 font-mono text-2xs tabular-nums text-muted-foreground/50 sm:inline">
               {formatDuration(item.durationMs)}
             </span>
           ) : null}
@@ -214,7 +214,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
       <ToolScreenshotStrip content={item.content} nested />
 
       {agentSummary ? (
-        <div className="ml-4 flex items-center gap-2 py-1 pr-2 text-[11px] text-muted-foreground">
+        <div className="ml-4 flex items-center gap-2 py-1 pr-2 text-2xs text-muted-foreground">
           {openSheet ? (
             <button
               type="button"
@@ -252,7 +252,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
               variant="ghost"
               size="xs"
               onClick={openSheet}
-              className="shrink-0 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-2xs font-normal text-muted-foreground hover:text-foreground"
               aria-label={`查看对话：${agentRowTitle}`}
             >
               <MessageSquare className="size-icon" aria-hidden="true" />
@@ -305,7 +305,7 @@ function LiveSegmentLabel({ tools, liveSince }: { tools: ToolItem[]; liveSince: 
       {liveSince !== null ? (
         <RollText
           text={formatElapsed(elapsedSeconds)}
-          className="shrink-0 font-mono text-[11px] text-muted-foreground/65"
+          className="shrink-0 font-mono text-2xs text-muted-foreground/65"
         />
       ) : null}
     </span>
@@ -388,13 +388,13 @@ function ToolChainInner({
                 {groupLabel}
               </span>
               {errorCount > 0 ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-soft-red/10 px-2 py-1 text-[10px] font-medium text-soft-red">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-soft-red/10 px-2 py-1 text-2xs font-medium text-soft-red">
                   <CircleAlert className="size-icon" aria-hidden="true" />
                   {errorCount} 失败
                 </span>
               ) : null}
               {parallelBatches.length > 0 ? (
-                <span className="hidden shrink-0 text-[10.5px] text-muted-foreground/60 sm:inline">
+                <span className="hidden shrink-0 text-2xs text-muted-foreground/60 sm:inline">
                   并行 ×{Math.max(...parallelBatches.map((b) => b.size))}
                 </span>
               ) : null}

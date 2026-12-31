@@ -101,7 +101,7 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
   return (
     <div data-testid="plan-section" className="pt-1 pb-1">
       <div className="flex items-center justify-between gap-2 px-2 py-1">
-        <span className="flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
+        <span className="flex min-w-0 items-center gap-2 text-2xs font-medium text-muted-foreground">
           <ListTodo className="size-icon shrink-0" aria-hidden="true" />
           <span className="shrink-0">任务计划</span>
           {current ? (
@@ -112,7 +112,7 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
             <span className="shrink-0 font-normal text-emerald-600 dark:text-emerald-500">· 全部完成</span>
           ) : null}
         </span>
-        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground" data-testid="plan-progress">
+        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground" data-testid="plan-progress">
           {progress.completed}/{progress.total} 已完成
         </span>
       </div>
@@ -142,13 +142,13 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
             )}
           >
             <PlanStatusIcon status={item.status} className="size-icon icon-first-line" />
-            <span className="mt-px w-4 shrink-0 text-right text-[11px] leading-5 font-medium tabular-nums text-muted-foreground">
+            <span className="mt-px w-4 shrink-0 text-right text-2xs leading-5 font-medium tabular-nums text-muted-foreground">
               {number}.
             </span>
             <div className="min-w-0 flex-1">
               <div
                 className={cn(
-                  "text-[13px] leading-5 break-words",
+                  "text-sm leading-5 break-words",
                   item.status === "completed"
                     ? "text-muted-foreground line-through decoration-muted-foreground/50"
                     : "text-foreground",
@@ -159,7 +159,7 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
               </div>
               {item.note ? (
                 <div
-                  className="mt-1 text-[11px] leading-4 break-words text-muted-foreground"
+                  className="mt-1 text-2xs leading-4 break-words text-muted-foreground"
                   data-testid={`plan-item-note-${number - 1}`}
                 >
                   {item.note}
@@ -193,7 +193,7 @@ function SubagentGroupHeader({
     <div
       data-testid={testId}
       className={cn(
-        "flex h-control items-center justify-between gap-2 px-2 text-[11px] font-medium text-muted-foreground",
+        "flex h-control items-center justify-between gap-2 px-2 text-2xs font-medium text-muted-foreground",
         divided && "border-t border-border",
       )}
     >
@@ -254,19 +254,19 @@ function SubagentRow({
         <SubagentStatusIcon status={entry.status} className="size-icon shrink-0" />
         <span
           className={cn(
-            "shrink-0 text-[11px] leading-4",
+            "shrink-0 text-2xs leading-4",
             isRunning ? "font-medium text-foreground" : "text-muted-foreground",
           )}
           data-testid={`subagent-status-${entry.key}`}
         >
           {statusLabel}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">{title}</span>
+        <span className="min-w-0 flex-1 truncate text-sm leading-5 text-foreground">{title}</span>
         {showType ? (
           // Type name yields to the title instead of being clipped at a narrow fixed cap; the
           // `title` attribute still carries the full text for pathologically long custom names.
           <span
-            className="max-w-40 min-w-0 shrink truncate font-mono text-[11px] leading-4 text-muted-foreground"
+            className="max-w-40 min-w-0 shrink truncate font-mono text-2xs leading-4 text-muted-foreground"
             data-testid={`subagent-type-${entry.key}`}
             title={agentType}
           >
@@ -688,7 +688,7 @@ export function BackgroundTasksSection({
       <div data-testid="background-tasks-section">
         <Separator className="my-2" />
         <div className="flex items-center justify-between px-2 py-1">
-          <span className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+          <span className="flex items-center gap-2 text-2xs font-medium text-muted-foreground">
             <Terminal className="size-icon" aria-hidden="true" />
             后台命令
             {sessionBashTasks.length > 0 ? (
@@ -699,19 +699,19 @@ export function BackgroundTasksSection({
             prefetch={false}
             href="/tasks/?kind=bash"
             onClick={() => onRequestClose?.()}
-            className="text-[10px] text-muted-foreground transition-colors hover:text-foreground hover:underline"
+            className="text-2xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
           >
             任务看板
           </Link>
         </div>
 
         {loadError ? (
-          <p className="px-2 py-2 text-[11px] text-destructive" role="alert" data-testid="background-tasks-error">
+          <p className="px-2 py-2 text-2xs text-destructive" role="alert" data-testid="background-tasks-error">
             加载后台命令失败：{loadError}
           </p>
         ) : sessionBashTasks.length === 0 ? (
           showEmptyHint ? (
-            <p className="px-2 py-2 text-[11px] text-muted-foreground/75" data-testid="background-tasks-empty">
+            <p className="px-2 py-2 text-2xs text-muted-foreground/75" data-testid="background-tasks-empty">
               暂无后台命令
             </p>
           ) : null
@@ -746,7 +746,7 @@ export function BackgroundTasksSection({
                 prefetch={false}
                 href="/tasks/?kind=bash"
                 onClick={() => onRequestClose?.()}
-                className="px-2 py-2 text-center text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                className="px-2 py-2 text-center text-2xs text-muted-foreground hover:text-foreground hover:underline"
               >
                 查看全部 {sessionBashTasks.length} 个后台命令 →
               </Link>
@@ -780,19 +780,19 @@ export function SubagentChip({ entry, now, active = false, onSelect }: SubagentC
       title={`${statusLabel} · ${entry.agentType}${entry.description ? ` · ${entry.description}` : ""} · ${elapsed}`}
       aria-label={`打开子 Agent 对话：${entry.agentType}${entry.description ? ` · ${entry.description}` : ""}`}
       className={cn(
-        "glass inline-flex max-w-65 shrink-0 items-center gap-2 rounded-full px-3 py-1 text-left text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        "glass inline-flex max-w-65 shrink-0 items-center gap-2 rounded-full px-3 py-1 text-left text-2xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         active ? "border-primary/60 text-foreground ring-2 ring-primary/20" : "text-foreground/90",
         entry.status === "failed" && !active && "border-destructive/40",
       )}
     >
       <SubagentStatusIcon status={entry.status} className="size-icon" />
-      <span className="shrink-0 font-mono text-[11px] font-semibold">{entry.agentType}</span>
+      <span className="shrink-0 font-mono text-2xs font-semibold">{entry.agentType}</span>
       {entry.description ? (
-        <span className="max-w-33 min-w-0 truncate text-[11px] text-muted-foreground">{entry.description}</span>
+        <span className="max-w-33 min-w-0 truncate text-2xs text-muted-foreground">{entry.description}</span>
       ) : null}
       <span
         className={cn(
-          "shrink-0 font-mono text-[10px] tabular-nums",
+          "shrink-0 font-mono text-2xs tabular-nums",
           entry.status === "running" ? "text-foreground" : "text-muted-foreground",
         )}
       >

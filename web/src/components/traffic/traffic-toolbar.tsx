@@ -155,7 +155,7 @@ export function TrafficToolbar({
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
             <h1 className="text-base font-semibold tracking-tight">流量</h1>
-            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums" data-testid="traffic-count-badge">
+            <Badge variant="secondary" className="font-mono text-2xs tabular-nums" data-testid="traffic-count-badge">
               {filteredCount === totalCount ? totalCount : `${filteredCount}/${totalCount}`}
             </Badge>
           </div>
@@ -178,7 +178,7 @@ export function TrafficToolbar({
           </span>
           {totalCount >= TRAFFIC_RECENT_LIMIT || skippedCount > 0 || hasMore ? (
             <span
-              className="text-[11px] text-amber-700 dark:text-amber-300"
+              className="text-2xs text-amber-700 dark:text-amber-300"
               data-testid="traffic-limit-hint"
               title="后端 GET /api/traffic 默认只返回最近 500 条；可通过会话 / Owner / 来源 / 方法 / 搜索筛选缩小范围，或导出 HAR 获取完整记录"
             >
@@ -187,7 +187,7 @@ export function TrafficToolbar({
           ) : null}
           {skippedCount > 0 ? (
             <span
-              className="text-[11px] text-amber-700 dark:text-amber-300"
+              className="text-2xs text-amber-700 dark:text-amber-300"
               data-testid="traffic-skipped-hint"
               title="后端 GET /api/traffic 只返回最近的匹配记录，其余计入 skipped；可用筛选缩小范围，或导出 HAR 获取完整记录"
             >
@@ -201,7 +201,7 @@ export function TrafficToolbar({
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
-              "inline-flex items-center gap-1 text-[11px]",
+              "inline-flex items-center gap-1 text-2xs",
               connectionState === "connected"
                 ? "text-emerald-600 dark:text-emerald-400"
                 : "text-amber-600 dark:text-amber-400",

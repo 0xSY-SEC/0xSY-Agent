@@ -160,7 +160,7 @@ export function AssetCollectPanel({ projectId, sessionId, providerStatus, onTask
 
         {!hasScope ? (
           <p
-            className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+            className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
             role="status"
             data-testid="asset-collect-scope-hint"
           >
@@ -202,11 +202,11 @@ export function AssetCollectPanel({ projectId, sessionId, providerStatus, onTask
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             任务列表
-            <span className="font-mono text-[11px] font-normal text-muted-foreground" data-testid="asset-task-count">
+            <span className="font-mono text-2xs font-normal text-muted-foreground" data-testid="asset-task-count">
               当前范围 · {visibleTasks.length}
             </span>
           </h3>
-          <span className="text-[10px] text-muted-foreground">仅记录本次打开页面后启动的任务</span>
+          <span className="text-2xs text-muted-foreground">仅记录本次打开页面后启动的任务</span>
         </div>
         <AssetTaskList tasks={visibleTasks} onUpdate={handleUpdate} onRetryDueDiligence={handleRetryDueDiligence} />
       </div>

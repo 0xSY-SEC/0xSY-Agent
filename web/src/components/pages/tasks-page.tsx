@@ -597,7 +597,7 @@ export function TasksPage() {
                   显示 {filteredTasks.length} / 共 {tasks.length} 个
                 </span>
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground/80" data-testid="tasks-last-updated">
+              <span className="font-mono text-2xs text-muted-foreground/80" data-testid="tasks-last-updated">
                 {lastUpdatedAt
                   ? `更新于 ${new Date(lastUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}`
                   : "尚未同步"}

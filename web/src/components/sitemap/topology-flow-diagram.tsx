@@ -36,7 +36,7 @@ const TB_SIDE_W = 288;
 const FIT_MIN_ZOOM = 0.35;
 const FIT_MAX_ZOOM = 1;
 /**
- * Readability floor: card text is `text-xs`/`text-[10px]`, which becomes illegible below ~0.75.
+ * Readability floor: card text is `text-xs`/`text-2xs`, which becomes illegible below ~0.75.
  * Any fit result under this floor is clamped back up and the overflow scrolls instead.
  */
 const READABLE_MIN_ZOOM = 0.75;
@@ -168,13 +168,11 @@ function FlowStationCard({
             <span className="min-w-0 flex-1 truncate text-xs font-semibold" title={node.label}>
               {node.label}
             </span>
-            <span
-              className={cn("shrink-0 rounded-full px-2 py-1 text-[9px] leading-none font-medium", statusMeta.badge)}
-            >
+            <span className={cn("shrink-0 rounded-full px-2 py-1 text-2xs leading-none font-medium", statusMeta.badge)}>
               {statusMeta.label}
             </span>
           </div>
-          <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] leading-none text-muted-foreground">
+          <div className="mt-1 flex min-w-0 items-center gap-1 text-2xs leading-none text-muted-foreground">
             <span className={cn("shrink-0 font-medium", meta.accent)}>{meta.label}</span>
             {subtitle ? (
               <>
@@ -241,21 +239,21 @@ function FlowBoneCard({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1">
-            <span className="min-w-0 flex-1 truncate text-[11px] leading-4 font-semibold" title={node.label}>
+            <span className="min-w-0 flex-1 truncate text-2xs leading-4 font-semibold" title={node.label}>
               {node.label}
             </span>
             {group.edgeCount > 1 ? (
-              <span className="shrink-0 rounded-sm bg-muted px-1 text-[9px] leading-4 text-muted-foreground tabular-nums">
+              <span className="shrink-0 rounded-sm bg-muted px-1 text-2xs leading-4 text-muted-foreground tabular-nums">
                 ×{group.edgeCount}
               </span>
             ) : null}
           </div>
-          <div className="flex min-w-0 items-center gap-1 text-[10px] leading-4 text-muted-foreground">
+          <div className="flex min-w-0 items-center gap-1 text-2xs leading-4 text-muted-foreground">
             <span className={cn("shrink-0 font-medium", meta.accent)}>{meta.label}</span>
             <span aria-hidden="true">·</span>
             <span className="shrink-0">{statusMeta.label}</span>
           </div>
-          <div className="flex min-w-0 items-center gap-1 text-[10px] leading-4">
+          <div className="flex min-w-0 items-center gap-1 text-2xs leading-4">
             <span
               className="size-2 shrink-0 rounded-full"
               style={{ backgroundColor: edgeStatusMeta.color ?? edgeKindMeta.stroke }}
@@ -309,29 +307,25 @@ function FlowArrowCaption({
         className,
       )}
     >
-      <div className="flex items-center justify-center gap-1 text-[10px] leading-4 text-muted-foreground">
+      <div className="flex items-center justify-center gap-1 text-2xs leading-4 text-muted-foreground">
         <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: accent }} aria-hidden="true" />
         <span className="font-medium">
           {kindMeta.label} · {statusMeta.label}
         </span>
         {group.edgeCount > 1 ? (
-          <span className="shrink-0 rounded-sm bg-muted px-1 text-[9px] leading-4 tabular-nums">
-            ×{group.edgeCount}
-          </span>
+          <span className="shrink-0 rounded-sm bg-muted px-1 text-2xs leading-4 tabular-nums">×{group.edgeCount}</span>
         ) : null}
       </div>
-      <div className="mt-1 line-clamp-2 break-words text-[11px] leading-4 font-medium text-foreground">
-        {group.label}
-      </div>
+      <div className="mt-1 line-clamp-2 break-words text-2xs leading-4 font-medium text-foreground">{group.label}</div>
       {secondary.length > 0 ? (
         <div className="mt-1 space-y-1 border-t border-border/60 pt-1">
           {secondary.map((label) => (
-            <div key={label} className="truncate text-[10px] leading-4 text-muted-foreground" title={label}>
+            <div key={label} className="truncate text-2xs leading-4 text-muted-foreground" title={label}>
               {label}
             </div>
           ))}
           {hiddenCount > 0 ? (
-            <div className="text-[10px] leading-4 text-muted-foreground">+{hiddenCount} 条关系</div>
+            <div className="text-2xs leading-4 text-muted-foreground">+{hiddenCount} 条关系</div>
           ) : null}
         </div>
       ) : null}
@@ -354,7 +348,7 @@ function LrBoneTree({ boneRole, bones, selectedNodeId, queryActive, matchedIds, 
   const lastCenter = boneCenterY(bones.length - 1);
   return (
     <div className="relative w-full" style={{ height: contentHeight }}>
-      <div className="absolute top-0 left-6 text-[10px] leading-4 font-medium text-muted-foreground">
+      <div className="absolute top-0 left-6 text-2xs leading-4 font-medium text-muted-foreground">
         {boneRole === "in" ? `打入手段 · ${bones.length}` : `产出 / 后续 · ${bones.length}`}
       </div>
       {bones.map((bone, index) => (
@@ -427,10 +421,7 @@ function TbBoneTree({ boneRole, bones, selectedNodeId, queryActive, matchedIds, 
   const stubTo = isIncoming ? 268 : 32;
   return (
     <div className="relative" style={{ width: TB_SIDE_W, height: contentHeight }}>
-      <div
-        className="absolute top-0 text-[10px] leading-4 font-medium text-muted-foreground"
-        style={{ left: cardLeft }}
-      >
+      <div className="absolute top-0 text-2xs leading-4 font-medium text-muted-foreground" style={{ left: cardLeft }}>
         {isIncoming ? `打入手段 · ${bones.length}` : `产出 / 后续 · ${bones.length}`}
       </div>
       {bones.map((bone, index) => (
@@ -506,9 +497,9 @@ function FlowChainHeader({
     <div
       data-testid="topology-flow-chain-title"
       data-chain-id={chain.id}
-      className="flex min-w-0 flex-wrap items-center gap-2 text-[11px] leading-4 text-muted-foreground"
+      className="flex min-w-0 flex-wrap items-center gap-2 text-2xs leading-4 text-muted-foreground"
     >
-      <span className="shrink-0 rounded-sm border bg-muted/40 px-2 py-1 text-[10px] font-medium text-foreground/80">
+      <span className="shrink-0 rounded-sm border bg-muted/40 px-2 py-1 text-2xs font-medium text-foreground/80">
         流程 {index + 1}
       </span>
       <span className="min-w-0 break-words">{path}</span>

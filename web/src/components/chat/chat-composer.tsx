@@ -211,8 +211,8 @@ export const ChatComposer = React.memo(function ChatComposer({
                     </div>
                   )}
                   <div className="flex min-w-0 flex-col gap-1">
-                    <span className="max-w-28 truncate text-[11px] font-medium leading-tight">{att.file.name}</span>
-                    <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
+                    <span className="max-w-28 truncate text-2xs font-medium leading-tight">{att.file.name}</span>
+                    <span className="flex items-center gap-1 text-2xs leading-tight text-muted-foreground">
                       {isUploading ? (
                         <>
                           <Loader2 className="size-icon shrink-0 animate-spin" aria-hidden="true" />
@@ -261,7 +261,7 @@ export const ChatComposer = React.memo(function ChatComposer({
             disabled={isDisabled}
             placeholder={running ? "运行中：输入消息将排队发送，可立即打断…" : "给 0xSY Agent 发送消息…"}
             aria-label="消息输入框"
-            className="max-h-50 min-h-control-xs resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-[13.5px] leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent"
+            className="max-h-50 min-h-control-xs resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-sm leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent"
           />
         </div>
 
@@ -311,7 +311,7 @@ export const ChatComposer = React.memo(function ChatComposer({
               </div>
             ) : null}
             {usageText ? (
-              <span className="text-[11px] whitespace-nowrap text-muted-foreground/80 tabular-nums">{usageText}</span>
+              <span className="text-2xs whitespace-nowrap text-muted-foreground/80 tabular-nums">{usageText}</span>
             ) : null}
             {running ? (
               <>

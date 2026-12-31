@@ -75,7 +75,7 @@ export function NewFolderDialog({
             data-testid="file-new-folder-input"
           />
           {error ? (
-            <p role="alert" className="text-[11px] break-words text-destructive" data-testid="file-new-folder-error">
+            <p role="alert" className="text-2xs break-words text-destructive" data-testid="file-new-folder-error">
               {error}
             </p>
           ) : null}
@@ -156,7 +156,7 @@ export function RenameDialog({ target, name, error, busy, onOpenChange, onNameCh
             data-testid="file-rename-input"
           />
           {error ? (
-            <p role="alert" className="text-[11px] break-words text-destructive" data-testid="file-rename-error">
+            <p role="alert" className="text-2xs break-words text-destructive" data-testid="file-rename-error">
               {error}
             </p>
           ) : null}
@@ -225,7 +225,7 @@ export function DeleteDialog({ target, error, busy, onOpenChange, onConfirm }: D
         {error ? (
           <p
             role="alert"
-            className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+            className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
             data-testid="file-delete-error"
           >
             删除失败：{error}

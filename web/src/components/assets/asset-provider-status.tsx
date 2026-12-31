@@ -44,14 +44,14 @@ function ProviderRow({ provider }: { provider: AssetProviderInfo }) {
           <AppLink
             href={`/settings#provider-${provider.key}`}
             data-testid={`asset-provider-configure-${provider.key}`}
-            className="shrink-0 text-[11px] font-medium text-primary hover:underline"
+            className="shrink-0 text-2xs font-medium text-primary hover:underline"
             title={`前往设置页面配置 ${provider.label}`}
           >
             去配置
           </AppLink>
         ) : null}
       </div>
-      <p className="text-[11px] leading-relaxed text-muted-foreground">{provider.description}</p>
+      <p className="text-2xs leading-relaxed text-muted-foreground">{provider.description}</p>
     </div>
   );
 }
@@ -113,14 +113,14 @@ export function AssetProviderStatusPanel({ status, loading, error, onRetry }: As
         ) : status ? (
           <div className="space-y-2">
             {error ? (
-              <p className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300" role="status">
+              <p className="flex items-center gap-1 text-2xs text-amber-700 dark:text-amber-300" role="status">
                 <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
                 刷新失败，显示的是上次状态：{error}
               </p>
             ) : null}
             {configErrors.length > 0 ? (
               <div
-                className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
                 role="status"
                 data-testid="asset-provider-config-error"
               >
@@ -144,7 +144,7 @@ export function AssetProviderStatusPanel({ status, loading, error, onRetry }: As
                 ))}
               </div>
             ) : (
-              <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="asset-provider-none">
+              <p className="text-2xs leading-relaxed text-muted-foreground" data-testid="asset-provider-none">
                 暂无数据源配置状态。
               </p>
             )}

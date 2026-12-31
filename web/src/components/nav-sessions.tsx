@@ -453,13 +453,13 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             <div className="flex w-full min-w-0 items-center gap-2">
                               <span className="min-w-0 flex-1 truncate text-xs font-medium">{result.title}</span>
                               {result.match_count > 1 ? (
-                                <span className="shrink-0 rounded-full bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
+                                <span className="shrink-0 rounded-full bg-muted px-1 text-2xs leading-4 text-muted-foreground">
                                   · {result.match_count} 处
                                 </span>
                               ) : null}
                             </div>
                             {result.snippet ? (
-                              <p className="line-clamp-2 w-full text-[11px] leading-snug text-muted-foreground">
+                              <p className="line-clamp-2 w-full text-2xs leading-snug text-muted-foreground">
                                 {result.snippet}
                               </p>
                             ) : null}
@@ -534,7 +534,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             <Badge
                               variant="outline"
                               className={cn(
-                                "shrink-0 px-1 text-[10px] font-normal group-data-[collapsible=icon]:hidden",
+                                "shrink-0 px-1 text-2xs font-normal group-data-[collapsible=icon]:hidden",
                                 mode === "src"
                                   ? engagementModeBadgeClass(mode)
                                   : "border-border/70 bg-transparent text-muted-foreground",
@@ -545,7 +545,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             >
                               {engagementModeShortLabel(mode)}
                             </Badge>
-                            <span className="shrink-0 text-[10px] font-normal tabular-nums text-muted-foreground group-data-[collapsible=icon]:hidden">
+                            <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground group-data-[collapsible=icon]:hidden">
                               {formatRelativeTime(session.updated_at)}
                             </span>
                           </AppLink>
@@ -565,7 +565,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                 </SidebarMenu>
               </div>
               {scopedTotal > MAX_SESSIONS ? (
-                <p className="px-2 pt-2 text-[11px] text-sidebar-foreground/50 group-data-[collapsible=icon]:hidden">
+                <p className="px-2 pt-2 text-2xs text-sidebar-foreground/50 group-data-[collapsible=icon]:hidden">
                   仅显示最近 {MAX_SESSIONS} 条会话
                 </p>
               ) : null}

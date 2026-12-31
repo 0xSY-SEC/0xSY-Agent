@@ -166,12 +166,10 @@ function HeadersTable({ rows }: { rows: [string, string][] }) {
               className="border-b border-border/60 last:border-b-0 odd:bg-muted/20"
               data-testid="traffic-header-row"
             >
-              <td className="w-1/3 max-w-[180px] py-2 pr-3 pl-3 align-top font-mono text-[11.5px] break-all text-muted-foreground select-text">
+              <td className="w-1/3 max-w-[180px] py-2 pr-3 pl-3 align-top font-mono text-2xs break-all text-muted-foreground select-text">
                 {key}
               </td>
-              <td className="py-2 pr-3 align-top font-mono text-[11.5px] break-all text-foreground select-text">
-                {value}
-              </td>
+              <td className="py-2 pr-3 align-top font-mono text-2xs break-all text-foreground select-text">{value}</td>
             </tr>
           ))}
         </tbody>
@@ -273,7 +271,7 @@ export function BodySection({
         {partialBanner}
         {body.body_truncated ? <TruncatedBanner /> : null}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="font-mono text-[11px]">
+          <span className="font-mono text-2xs">
             {isImage ? mime : "Base64 二进制内容"} · {formatBytes(bytes)}
             {body.body_truncated ? "（部分）" : ""}
           </span>
@@ -285,7 +283,7 @@ export function BodySection({
                   onClick={() => setMode("default")}
                   aria-pressed={showImage}
                   className={cn(
-                    "rounded-xs px-2 py-1 text-[11px] transition-colors",
+                    "rounded-xs px-2 py-1 text-2xs transition-colors",
                     showImage ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -296,7 +294,7 @@ export function BodySection({
                   onClick={() => setMode("base64")}
                   aria-pressed={!showImage}
                   className={cn(
-                    "rounded-xs px-2 py-1 text-[11px] transition-colors",
+                    "rounded-xs px-2 py-1 text-2xs transition-colors",
                     !showImage ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -309,7 +307,7 @@ export function BodySection({
               variant="outline"
               size="xs"
               onClick={() => downloadBase64(raw, mime)}
-              className="h-control-xs gap-1 text-[11px]"
+              className="h-control-xs gap-1 text-2xs"
             >
               <Download className="size-icon" />
               下载
@@ -329,7 +327,7 @@ export function BodySection({
             />
           </div>
         ) : (
-          <pre className="scrollbar-thin max-h-72 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">
+          <pre className="scrollbar-thin max-h-72 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-2xs leading-relaxed break-all whitespace-pre-wrap">
             {raw}
           </pre>
         )}
@@ -348,10 +346,10 @@ export function BodySection({
       {partialBanner}
       {body.body_truncated ? <TruncatedBanner /> : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
           <span className="font-mono tabular-nums">{formatBytes(textBytes)}</span>
           {isJson ? (
-            <Badge variant="secondary" className="gap-1 font-mono text-[10px] font-normal">
+            <Badge variant="secondary" className="gap-1 font-mono text-2xs font-normal">
               <FileJson className="size-icon" />
               JSON
             </Badge>
@@ -365,7 +363,7 @@ export function BodySection({
                 onClick={() => setMode("default")}
                 aria-pressed={!showPreview}
                 className={cn(
-                  "rounded-xs px-2 py-1 text-[11px] transition-colors",
+                  "rounded-xs px-2 py-1 text-2xs transition-colors",
                   !showPreview ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -376,7 +374,7 @@ export function BodySection({
                 onClick={() => setMode("preview")}
                 aria-pressed={showPreview}
                 className={cn(
-                  "rounded-xs px-2 py-1 text-[11px] transition-colors",
+                  "rounded-xs px-2 py-1 text-2xs transition-colors",
                   showPreview ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -560,7 +558,7 @@ export function TrafficDetailPanel({
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
             <span
               className={cn(
-                "inline-flex items-center rounded-xs border px-2 py-1 font-mono text-[11px] leading-none font-semibold",
+                "inline-flex items-center rounded-xs border px-2 py-1 font-mono text-2xs leading-none font-semibold",
                 methodBadgeClass(isWsDetail ? "WS" : detail.method),
               )}
             >
@@ -582,11 +580,11 @@ export function TrafficDetailPanel({
                     : "—"}
               </span>
             )}
-            <span className="font-mono text-[11px] text-muted-foreground">
+            <span className="font-mono text-2xs text-muted-foreground">
               {detail.duration_ms !== null ? `${Math.round(detail.duration_ms)} ms` : "—"}
             </span>
             <span
-              className="font-mono text-[11px] text-muted-foreground"
+              className="font-mono text-2xs text-muted-foreground"
               title={sizeTitle}
               data-testid="traffic-detail-size"
             >
@@ -624,7 +622,7 @@ export function TrafficDetailPanel({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Badge
               variant="outline"
-              className={cn("gap-1 text-[10px] font-medium", trafficSourceBadgeClass(source))}
+              className={cn("gap-1 text-2xs font-medium", trafficSourceBadgeClass(source))}
               data-testid={`detail-badge-${source}`}
               data-source={source}
               title={sourceTitle}
@@ -642,7 +640,7 @@ export function TrafficDetailPanel({
             {isWsDetail ? (
               <Badge
                 variant="outline"
-                className="border-indigo-500/30 bg-indigo-500/10 text-[10px] font-medium text-indigo-700 dark:text-indigo-300"
+                className="border-indigo-500/30 bg-indigo-500/10 text-2xs font-medium text-indigo-700 dark:text-indigo-300"
                 data-testid="detail-badge-ws"
               >
                 WebSocket
@@ -650,17 +648,17 @@ export function TrafficDetailPanel({
             ) : null}
             {detail.session_id ? (
               <span
-                className="max-w-[180px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                className="max-w-[180px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-2xs text-muted-foreground"
                 title={`session_id: ${detail.session_id}`}
               >
                 {detail.session_id}
               </span>
             ) : null}
-            <ProjectTag projectId={detail.project_id} className="text-[10px]" />
+            <ProjectTag projectId={detail.project_id} className="text-2xs" />
             {detail.owner ? (
               <Badge
                 variant="outline"
-                className="gap-1 border-sky-500/30 bg-sky-500/10 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                className="gap-1 border-sky-500/30 bg-sky-500/10 text-2xs font-medium text-sky-700 dark:text-sky-300"
                 data-testid="detail-badge-owner"
                 title={`owner: ${detail.owner}${detail.tab_id ? `\ntab_id: ${detail.tab_id}` : ""}`}
               >
@@ -669,7 +667,7 @@ export function TrafficDetailPanel({
             ) : null}
             {detail.tab_id ? (
               <span
-                className="max-w-[140px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                className="max-w-[140px] truncate rounded-xs bg-muted/60 px-2 py-1 font-mono text-2xs text-muted-foreground"
                 title={`tab_id: ${detail.tab_id}${detail.owner ? `\nowner: ${detail.owner}` : ""}`}
                 data-testid="detail-tab-id"
               >
@@ -687,7 +685,7 @@ export function TrafficDetailPanel({
               disabled={exportingFormat !== null}
               onClick={() => void copyExport("curl")}
               data-testid="traffic-export-curl"
-              className="h-control-xs px-2 text-[11px]"
+              className="h-control-xs px-2 text-2xs"
             >
               {exportingFormat === "curl" ? <Loader2 className="size-icon animate-spin" /> : null}
               复制 cURL
@@ -699,13 +697,13 @@ export function TrafficDetailPanel({
               disabled={exportingFormat !== null}
               onClick={() => void copyExport("python")}
               data-testid="traffic-export-python"
-              className="h-control-xs px-2 text-[11px]"
+              className="h-control-xs px-2 text-2xs"
             >
               {exportingFormat === "python" ? <Loader2 className="size-icon animate-spin" /> : null}
               复制 Python
             </Button>
             {detail.session_id ? (
-              <Button asChild variant="outline" size="xs" className="h-control-xs gap-1 px-2 text-[11px]">
+              <Button asChild variant="outline" size="xs" className="h-control-xs gap-1 px-2 text-2xs">
                 <a
                   href={trafficHarDownloadUrl({
                     sessionId: detail.session_id,
@@ -734,7 +732,7 @@ export function TrafficDetailPanel({
                 disabled
                 data-testid="traffic-export-har"
                 title="当前条目没有 session_id，无法按会话导出；请使用「导出单条 HAR」"
-                className="h-control-xs gap-1 px-2 text-[11px]"
+                className="h-control-xs gap-1 px-2 text-2xs"
               >
                 <Download className="size-icon" />
                 导出当前会话 HAR
@@ -748,7 +746,7 @@ export function TrafficDetailPanel({
               onClick={() => void downloadSingleHar()}
               data-testid="traffic-export-har-single"
               title={`仅导出当前单条请求 #${detail.id} 的 HAR（/api/traffic/${detail.id}/export?format=har），不包含其它请求`}
-              className="h-control-xs gap-1 px-2 text-[11px]"
+              className="h-control-xs gap-1 px-2 text-2xs"
             >
               {exportingFormat === "har" ? (
                 <Loader2 className="size-icon animate-spin" />
@@ -795,7 +793,7 @@ export function TrafficDetailPanel({
         {tab === "request" ? (
           <>
             <section className="space-y-2">
-              <div className="text-[11px] font-medium text-muted-foreground">请求行</div>
+              <div className="text-2xs font-medium text-muted-foreground">请求行</div>
               <div
                 className="rounded-sm border bg-muted/35 px-3 py-2 font-mono text-xs break-all select-text"
                 data-testid="traffic-request-line"
@@ -804,14 +802,14 @@ export function TrafficDetailPanel({
               </div>
             </section>
             <section className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <div className="flex items-center justify-between text-2xs font-medium text-muted-foreground">
                 <span>Headers</span>
                 <span className="font-mono font-normal">{headerRows.length}</span>
               </div>
               <HeadersTable rows={headerRows} />
             </section>
             <section className="space-y-2">
-              <div className="text-[11px] font-medium text-muted-foreground">Body</div>
+              <div className="text-2xs font-medium text-muted-foreground">Body</div>
               <BodySection
                 key={`req-${detail.id}`}
                 body={detail.request}
@@ -847,7 +845,7 @@ export function TrafficDetailPanel({
             ) : null}
 
             <section className="space-y-2">
-              <div className="text-[11px] font-medium text-muted-foreground">状态行</div>
+              <div className="text-2xs font-medium text-muted-foreground">状态行</div>
               <div
                 className="rounded-sm border bg-muted/35 px-3 py-2 font-mono text-xs"
                 data-testid="traffic-status-line"
@@ -866,14 +864,14 @@ export function TrafficDetailPanel({
             {detail.response ? (
               <>
                 <section className="space-y-2">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                  <div className="flex items-center justify-between text-2xs font-medium text-muted-foreground">
                     <span>Headers</span>
                     <span className="font-mono font-normal">{headerRows.length}</span>
                   </div>
                   <HeadersTable rows={headerRows} />
                 </section>
                 <section className="space-y-2">
-                  <div className="text-[11px] font-medium text-muted-foreground">Body</div>
+                  <div className="text-2xs font-medium text-muted-foreground">Body</div>
                   <BodySection
                     key={`res-${detail.id}`}
                     body={detail.response}

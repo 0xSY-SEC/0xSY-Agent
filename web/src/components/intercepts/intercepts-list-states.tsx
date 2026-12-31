@@ -22,7 +22,7 @@ export function InterceptsListShell({
 }) {
   return (
     <Card className="gap-0 overflow-hidden py-0" data-testid="intercepts-list-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-2xs text-muted-foreground">
         <span data-testid="intercepts-count">
           共 {total.toLocaleString("zh-CN")} 条拦截记录
           {loadedCount > 0 ? ` · 已加载 ${loadedCount.toLocaleString("zh-CN")} 条` : ""}
@@ -32,7 +32,7 @@ export function InterceptsListShell({
 
       {error && loadedCount > 0 ? (
         <div
-          className="flex flex-wrap items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          className="flex flex-wrap items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-2xs text-amber-800 dark:text-amber-200"
           role="status"
           data-testid="intercepts-inline-error"
         >
@@ -152,7 +152,7 @@ export function InterceptsListFooter({
 }) {
   if (!hasMore) {
     return (
-      <div className="border-t px-4 py-2.5 text-center text-[11px] text-muted-foreground">
+      <div className="border-t px-4 py-2.5 text-center text-2xs text-muted-foreground">
         已加载全部 {total.toLocaleString("zh-CN")} 条记录
       </div>
     );
@@ -160,7 +160,7 @@ export function InterceptsListFooter({
   return (
     <div className="flex flex-col items-center gap-2 border-t px-4 py-3">
       {loadMoreError ? (
-        <p className="text-[11px] text-destructive" role="alert">
+        <p className="text-2xs text-destructive" role="alert">
           加载更早记录失败：{loadMoreError}
         </p>
       ) : null}
@@ -180,7 +180,7 @@ export function InterceptsListFooter({
         )}
         {loadingMore ? "加载中…" : "加载更早记录"}
       </Button>
-      <span className="text-[10px] text-muted-foreground">
+      <span className="text-2xs text-muted-foreground">
         已加载 {loadedCount.toLocaleString("zh-CN")} / {total.toLocaleString("zh-CN")} 条
       </span>
     </div>

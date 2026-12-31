@@ -126,7 +126,7 @@ function ReportSection({
       <h3 className="text-xs font-semibold text-foreground">
         {title}
         {typeof count === "number" ? (
-          <span className="ml-1 font-mono text-[10px] font-normal text-muted-foreground">（{count}）</span>
+          <span className="ml-1 font-mono text-2xs font-normal text-muted-foreground">（{count}）</span>
         ) : null}
       </h3>
       {children}
@@ -146,7 +146,7 @@ function RecordTable({
   emptyText: string;
 }) {
   if (items.length === 0) {
-    return <p className="text-[11px] text-muted-foreground">{emptyText}</p>;
+    return <p className="text-2xs text-muted-foreground">{emptyText}</p>;
   }
   const rowItems = keyedValues(items, (item) => {
     try {
@@ -158,8 +158,8 @@ function RecordTable({
   return (
     <div className="space-y-1.5">
       <div className="overflow-x-auto rounded-md border border-border/60">
-        <table className="w-full text-left text-[11px]">
-          <thead className="bg-muted/40 text-[10px] text-muted-foreground">
+        <table className="w-full text-left text-2xs">
+          <thead className="bg-muted/40 text-2xs text-muted-foreground">
             <tr>
               {columns.map((column) => (
                 <th key={column.key} className="px-2 py-1.5 font-medium whitespace-nowrap">
@@ -178,7 +178,7 @@ function RecordTable({
                 return (
                   <tr key={`${key}-record`} className="border-t border-border/50">
                     <td colSpan={columns.length} className="px-2 py-1.5">
-                      <pre className="scrollbar-thin max-h-40 overflow-auto font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-all">
+                      <pre className="scrollbar-thin max-h-40 overflow-auto font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all">
                         {formatAssetAttribute(item.record)}
                       </pre>
                     </td>
@@ -199,7 +199,7 @@ function RecordTable({
         </table>
       </div>
       {total > items.length ? (
-        <p className="text-[10px] text-muted-foreground">
+        <p className="text-2xs text-muted-foreground">
           仅展示前 {items.length} 条，共 {total} 条。
         </p>
       ) : null}
@@ -296,7 +296,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
         <p className="text-xs font-medium text-destructive">
           {error.notFound ? "尽调报告不存在或已被删除" : "加载尽调报告失败"}
         </p>
-        <p className="max-w-full text-[11px] break-words text-muted-foreground">{error.message}</p>
+        <p className="max-w-full text-2xs break-words text-muted-foreground">{error.message}</p>
         <Button type="button" variant="outline" size="sm" onClick={() => setRetryNonce((n) => n + 1)}>
           <RefreshCw className="size-icon" aria-hidden="true" />
           重试
@@ -352,7 +352,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                 {report.credit_code || "未获取"}
               </span>
             </p>
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-2xs text-muted-foreground">
               报告 ID <span className="font-mono">{report.report_id || reportId}</span>
               {report.entid ? (
                 <>
@@ -384,7 +384,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
           </Button>
         </div>
         {downloadError ? (
-          <p className="break-words text-[11px] text-destructive" role="alert" data-testid="dd-export-error">
+          <p className="break-words text-2xs text-destructive" role="alert" data-testid="dd-export-error">
             下载失败：{downloadError}
           </p>
         ) : null}
@@ -392,7 +392,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
 
       {report.partial || missingDimensions.length > 0 ? (
         <div
-          className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+          className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
           role="alert"
           data-testid="dd-partial-warning"
         >
@@ -412,7 +412,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
               <p>部分维度未获取，现有结论仅基于已获取的数据。</p>
             )}
             {report.warnings.length > 0 ? (
-              <ul className="list-disc space-y-0.5 pl-4 text-[10px]">
+              <ul className="list-disc space-y-0.5 pl-4 text-2xs">
                 {warningItems.map(({ item: warning, key }) => (
                   <li key={key} className="break-words">
                     {warning}
@@ -430,7 +430,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
             <span className="font-mono text-muted-foreground">
               风险得分 <span className="font-semibold text-foreground">{report.risk_score}</span>
             </span>
-            <span className="text-[11px] text-muted-foreground">评级依据汇总（{report.rating_basis.length} 项）</span>
+            <span className="text-2xs text-muted-foreground">评级依据汇总（{report.rating_basis.length} 项）</span>
           </div>
           <p
             className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
@@ -440,8 +440,8 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
           </p>
           {report.rating_basis.length > 0 ? (
             <div className="overflow-x-auto rounded-md border border-border/60 bg-background/50">
-              <table className="w-full text-left text-[11px]">
-                <thead className="bg-muted/40 text-[10px] text-muted-foreground">
+              <table className="w-full text-left text-2xs">
+                <thead className="bg-muted/40 text-2xs text-muted-foreground">
                   <tr>
                     <th className="px-2 py-1.5 font-medium">风险维度</th>
                     <th className="px-2 py-1.5 font-medium">是否获取</th>
@@ -473,7 +473,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
             </div>
           ) : null}
           {report.rating_rules ? (
-            <details className="text-[11px] text-muted-foreground">
+            <details className="text-2xs text-muted-foreground">
               <summary className="cursor-pointer select-none">评级规则</summary>
               <p className="mt-1 leading-relaxed break-words whitespace-pre-wrap">{report.rating_rules}</p>
             </details>
@@ -485,7 +485,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
         <dl className="grid grid-cols-1 gap-2 rounded-md border border-border/60 bg-muted/20 p-3 sm:grid-cols-2">
           {BASIC_INFO_FIELDS.map((field) => (
             <div key={field.key} className={cn("min-w-0 space-y-0.5", field.wide && "sm:col-span-2")}>
-              <dt className="text-[10px] text-muted-foreground">{field.label}</dt>
+              <dt className="text-2xs text-muted-foreground">{field.label}</dt>
               <dd className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                 {valueText(report.basic_info[field.key])}
               </dd>
@@ -493,7 +493,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
           ))}
           {extraBasicKeys.map((key) => (
             <div key={key} className="min-w-0 space-y-0.5">
-              <dt className="font-mono text-[10px] text-muted-foreground">{key}</dt>
+              <dt className="font-mono text-2xs text-muted-foreground">{key}</dt>
               <dd className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                 {valueText(report.basic_info[key])}
               </dd>
@@ -540,7 +540,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
 
       <ReportSection title="风险信息" testId="dd-risk-info">
         {riskEntries.length === 0 ? (
-          <p className="text-[11px] text-muted-foreground">暂无风险信息。</p>
+          <p className="text-2xs text-muted-foreground">暂无风险信息。</p>
         ) : (
           <div className="space-y-2">
             {riskEntries.map(({ key, entry }) => {
@@ -579,7 +579,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                       {count !== null ? ` · ${count} 条` : ""}
                     </Badge>
                     {severity || weight !== null ? (
-                      <span className="text-[10px] text-muted-foreground">
+                      <span className="text-2xs text-muted-foreground">
                         {severity ? `严重程度 ${severity}` : ""}
                         {severity && weight !== null ? " · " : ""}
                         {weight !== null ? `权重 ${weight}/条` : ""}
@@ -587,7 +587,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                     ) : null}
                   </div>
                   {recordError ? (
-                    <p className="break-words text-[11px] text-amber-700 dark:text-amber-300">
+                    <p className="break-words text-2xs text-amber-700 dark:text-amber-300">
                       未能获取原因：{recordError}
                     </p>
                   ) : null}
@@ -596,11 +596,11 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                       {recordItems.map(({ item: record, key: recordKey }) => (
                         <li key={recordKey} className="rounded-sm border border-border/50 bg-background/60 p-1.5">
                           {typeof record === "string" ? (
-                            <p className="text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground">
+                            <p className="text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                               {record}
                             </p>
                           ) : (
-                            <pre className="scrollbar-thin max-h-40 overflow-auto font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-all text-foreground">
+                            <pre className="scrollbar-thin max-h-40 overflow-auto font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-foreground">
                               {formatAssetAttribute(record)}
                             </pre>
                           )}
@@ -608,10 +608,10 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                       ))}
                     </ol>
                   ) : status === "ok" || status === "no_records" ? (
-                    <p className="text-[11px] text-muted-foreground">未发现记录。</p>
+                    <p className="text-2xs text-muted-foreground">未发现记录。</p>
                   ) : null}
                   {truncated && count !== null ? (
-                    <p className="text-[10px] text-muted-foreground">
+                    <p className="text-2xs text-muted-foreground">
                       共 {count} 条，仅列出前 {records.length} 条。
                     </p>
                   ) : null}
@@ -630,7 +630,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
 
       <ReportSection title="建议" testId="dd-suggestions">
         {report.suggestions.length === 0 ? (
-          <p className="text-[11px] text-muted-foreground">（无建议）</p>
+          <p className="text-2xs text-muted-foreground">（无建议）</p>
         ) : (
           <ol className="list-decimal space-y-1 rounded-md border border-border/60 bg-muted/20 p-3 pl-7 text-xs leading-relaxed text-foreground">
             {suggestionItems.map(({ item: suggestion, key }) => (

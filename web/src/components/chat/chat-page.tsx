@@ -822,7 +822,7 @@ export function ChatPage() {
         onClick={() => setSideTab("traffic")}
         aria-pressed={sideTab === "traffic"}
         data-testid="chat-side-tab-traffic"
-        className="text-[11px]"
+        className="text-2xs"
       >
         流量
       </Button>
@@ -833,7 +833,7 @@ export function ChatPage() {
         onClick={() => setSideTab("sitemap")}
         aria-pressed={sideTab === "sitemap"}
         data-testid="chat-side-tab-sitemap"
-        className="text-[11px]"
+        className="text-2xs"
       >
         路径图
       </Button>
@@ -844,7 +844,7 @@ export function ChatPage() {
         onClick={() => setSideTab("blackboard")}
         aria-pressed={sideTab === "blackboard"}
         data-testid="chat-side-tab-blackboard"
-        className="text-[11px]"
+        className="text-2xs"
       >
         黑板
       </Button>
@@ -855,7 +855,7 @@ export function ChatPage() {
         onClick={() => setSideTab("files")}
         aria-pressed={sideTab === "files"}
         data-testid="chat-side-tab-files"
-        className="text-[11px]"
+        className="text-2xs"
       >
         文件
       </Button>

@@ -241,7 +241,7 @@ export function ProviderSettingsPanel({ highlightKey = null }: ProviderSettingsP
           ) : statuses ? (
             <div className="space-y-3">
               {loadError ? (
-                <p className="text-[11px] text-amber-700 dark:text-amber-300" role="status">
+                <p className="text-2xs text-amber-700 dark:text-amber-300" role="status">
                   刷新失败，显示的是上次状态：{loadError}
                 </p>
               ) : null}
@@ -289,7 +289,7 @@ export function ProviderSettingsPanel({ highlightKey = null }: ProviderSettingsP
                           )}
                           {status.configured ? (
                             <span
-                              className="font-mono text-[11px] text-muted-foreground"
+                              className="font-mono text-2xs text-muted-foreground"
                               title="Key 末 4 位"
                               data-testid={`provider-hint-${key}`}
                             >
@@ -297,13 +297,13 @@ export function ProviderSettingsPanel({ highlightKey = null }: ProviderSettingsP
                             </span>
                           ) : null}
                         </div>
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">{def.description}</p>
+                        <p className="text-2xs leading-relaxed text-muted-foreground">{def.description}</p>
                         {result ? (
                           <p
                             role={result.ok ? "status" : "alert"}
                             data-testid={`provider-test-result-${key}`}
                             className={cn(
-                              "flex items-start gap-1 text-[11px] leading-relaxed",
+                              "flex items-start gap-1 text-2xs leading-relaxed",
                               result.ok ? "text-emerald-700 dark:text-emerald-300" : "text-destructive",
                             )}
                           >
@@ -416,13 +416,13 @@ export function ProviderSettingsPanel({ highlightKey = null }: ProviderSettingsP
             {saveError ? (
               <p
                 role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
                 data-testid="provider-key-error"
               >
                 保存失败：{saveError}
               </p>
             ) : (
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
+              <p className="text-2xs leading-relaxed text-muted-foreground">
                 Key 仅用于后端调用对应平台，页面不会显示完整 Key。
               </p>
             )}
@@ -477,7 +477,7 @@ export function ProviderSettingsPanel({ highlightKey = null }: ProviderSettingsP
           {clearError ? (
             <p
               role="alert"
-              className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed break-words text-destructive"
+              className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs leading-relaxed break-words text-destructive"
               data-testid="provider-clear-error"
             >
               清除失败：{clearError}

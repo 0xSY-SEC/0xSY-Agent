@@ -93,7 +93,7 @@ export function ClearOutputSchemaDialog({
           </DialogDescription>
         </DialogHeader>
         {outputSchemaSummary ? (
-          <pre className="max-h-40 overflow-auto border bg-muted/40 p-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">
+          <pre className="max-h-40 overflow-auto border bg-muted/40 p-2 font-mono text-2xs leading-relaxed break-all whitespace-pre-wrap">
             {outputSchemaSummary}
           </pre>
         ) : null}

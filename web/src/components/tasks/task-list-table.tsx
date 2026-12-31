@@ -121,7 +121,7 @@ function KindBadge({ kind }: { kind: TaskKind }) {
   return kind === "bash" ? (
     <Badge
       variant="outline"
-      className="border-amber-500/25 bg-amber-500/[0.07] font-mono text-[11px] font-medium text-amber-700 dark:text-amber-400"
+      className="border-amber-500/25 bg-amber-500/[0.07] font-mono text-2xs font-medium text-amber-700 dark:text-amber-400"
     >
       <Terminal className="size-icon" aria-hidden="true" />
       Bash
@@ -129,7 +129,7 @@ function KindBadge({ kind }: { kind: TaskKind }) {
   ) : (
     <Badge
       variant="outline"
-      className="border-blue-500/25 bg-blue-500/[0.07] text-[11px] font-medium text-blue-600 dark:text-blue-400"
+      className="border-blue-500/25 bg-blue-500/[0.07] text-2xs font-medium text-blue-600 dark:text-blue-400"
     >
       <Bot className="size-icon" aria-hidden="true" />
       Agent
@@ -159,7 +159,7 @@ function SessionInfo({ task, showProjectTag }: { task: TaskItem; showProjectTag:
       ) : (
         <span className="text-xs text-muted-foreground/80">来自当前进程会话</span>
       )}
-      {showProjectTag ? <ProjectTag projectId={task.project_id} className="mt-1 text-[10px]" /> : null}
+      {showProjectTag ? <ProjectTag projectId={task.project_id} className="mt-1 text-2xs" /> : null}
     </>
   );
 }
@@ -176,7 +176,7 @@ function TaskErrorToggle({ task, expanded, onToggle }: { task: TaskItem; expande
       aria-expanded={expanded}
       data-testid={`task-error-toggle-${task.id}`}
       title="点击展开/收起完整错误信息"
-      className="mt-1 flex max-w-full items-center gap-1 text-left text-[11px] text-red-600 hover:underline dark:text-red-400"
+      className="mt-1 flex max-w-full items-center gap-1 text-left text-2xs text-red-600 hover:underline dark:text-red-400"
     >
       <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
       <span className="min-w-0 truncate font-mono">{task.error}</span>
@@ -318,13 +318,13 @@ const TaskTableRow = React.memo(function TaskTableRow({
                 <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{primaryText}</span>
               </>
             ) : (
-              <span className="min-w-0 flex-1 truncate text-[13px] text-foreground">{primaryText}</span>
+              <span className="min-w-0 flex-1 truncate text-sm text-foreground">{primaryText}</span>
             )}
           </button>
-          <div className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground/80">
+          <div className="mt-1 flex items-center gap-2 text-2xs text-muted-foreground/80">
             <span className="max-w-full truncate">{secondaryText}</span>
             {task.kind === "agent" && task.agent_type ? (
-              <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
+              <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-2xs text-muted-foreground">
                 {task.agent_type}
               </span>
             ) : null}
@@ -449,15 +449,13 @@ const TaskCard = React.memo(function TaskCard({
               </span>
             </>
           ) : (
-            <span className="min-w-0 flex-1 text-[13px] leading-relaxed break-words text-foreground">
-              {primaryText}
-            </span>
+            <span className="min-w-0 flex-1 text-sm leading-relaxed break-words text-foreground">{primaryText}</span>
           )}
         </button>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
           <span className="min-w-0 max-w-full truncate">{secondaryText}</span>
           {task.kind === "agent" && task.agent_type ? (
-            <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
+            <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-2xs text-muted-foreground">
               {task.agent_type}
             </span>
           ) : null}
@@ -636,7 +634,7 @@ function TaskListTableInner({
   const pagination =
     pageCount > 1 ? (
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground"
+        className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2 text-2xs text-muted-foreground"
         data-testid="tasks-pagination"
       >
         <span className="font-mono tabular-nums" data-testid="tasks-pagination-info">
@@ -647,7 +645,7 @@ function TaskListTableInner({
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-2xs"
             disabled={safePage <= 0}
             onClick={() => goToPage(safePage - 1)}
             aria-label="上一页"
@@ -660,7 +658,7 @@ function TaskListTableInner({
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-2xs"
             disabled={safePage >= pageCount - 1}
             onClick={() => goToPage(safePage + 1)}
             aria-label="下一页"
@@ -676,7 +674,7 @@ function TaskListTableInner({
   if (narrow) {
     return (
       <div data-testid="tasks-card-list">
-        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-2xs text-muted-foreground">
           <span className="shrink-0">排序</span>
           <select
             value={sortKey}
@@ -687,7 +685,7 @@ function TaskListTableInner({
             }}
             aria-label="任务排序字段"
             data-testid="tasks-mobile-sort-select"
-            className="h-control-sm rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
+            className="h-control-sm rounded-sm border bg-background px-2 text-2xs text-foreground outline-none focus-visible:border-ring"
           >
             {(Object.keys(SORT_LABELS) as TaskSortKey[]).map((key) => (
               <option key={key} value={key}>
@@ -699,7 +697,7 @@ function TaskListTableInner({
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-sm gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-2xs"
             disabled={sortKey === "default"}
             onClick={() => setSortDir((prev) => (prev === "asc" ? "desc" : "asc"))}
             aria-label={sortDir === "asc" ? "当前升序，点击切换为降序" : "当前降序，点击切换为升序"}

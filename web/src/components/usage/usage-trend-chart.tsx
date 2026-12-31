@@ -104,7 +104,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
               按天堆叠输入（未缓存）、缓存读、缓存写与输出 Token，悬停或点击柱子查看当天明细。
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
             {legend.map((item) => (
               <span key={item.key} className="inline-flex items-center gap-2">
                 <span className={cn("size-2 rounded-full", item.dotClass)} aria-hidden="true" />
@@ -121,7 +121,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
           >
             <span className="font-medium tabular-nums">{active.day}</span>
             {pinnedDay && pinnedDay === active.day && !hoveredDay ? (
-              <span className="rounded-xs border border-border bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
+              <span className="rounded-xs border border-border bg-muted/50 px-2 py-1 text-2xs text-muted-foreground">
                 已固定 · 再次点击取消
               </span>
             ) : null}
@@ -172,7 +172,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
                   <span
                     key={tick.level}
                     data-testid={`usage-trend-y-${tick.level}`}
-                    className="absolute right-0 translate-y-1/2 text-[10px] leading-none tabular-nums text-muted-foreground"
+                    className="absolute right-0 translate-y-1/2 text-2xs leading-none tabular-nums text-muted-foreground"
                     style={{ bottom: `${tick.level}%` }}
                   >
                     {tick.label}
@@ -234,7 +234,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
                             ))}
                           </span>
                         </span>
-                        <span className="flex h-4 items-center justify-center text-[10px] tabular-nums text-muted-foreground">
+                        <span className="flex h-4 items-center justify-center text-2xs tabular-nums text-muted-foreground">
                           {showLabel ? shortDay(day.day) : ""}
                         </span>
                       </button>

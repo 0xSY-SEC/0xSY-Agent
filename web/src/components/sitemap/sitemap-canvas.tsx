@@ -102,7 +102,7 @@ function AiBadge({ trace }: { trace?: AiTraceInfo }) {
   }`;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0 text-2xs font-medium text-amber-700 dark:text-amber-300"
       title={title}
       data-testid="sitemap-ai-badge"
     >
@@ -273,11 +273,11 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="space-y-1 px-3 py-2 text-2xs text-muted-foreground">
           <div className="flex flex-wrap items-center gap-1">
             <span
               className={cn(
-                "rounded-full px-2 py-1 text-[10px] font-medium",
+                "rounded-full px-2 py-1 text-2xs font-medium",
                 meta?.control_mode === "human"
                   ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                   : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
@@ -285,9 +285,9 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
             >
               {meta?.control_mode === "human" ? "人接管中" : "Agent 控制中"}
             </span>
-            <span className="text-[10px]">{meta?.running ? "运行中" : "已关闭"}</span>
+            <span className="text-2xs">{meta?.running ? "运行中" : "已关闭"}</span>
           </div>
-          <div className="truncate font-mono text-[10px]">
+          <div className="truncate font-mono text-2xs">
             {node.stats.child_count} 站 · {node.stats.scripts} JS · {node.stats.endpoints} 接口
           </div>
         </div>
@@ -315,19 +315,19 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
-          <div className="font-mono text-[11px] text-foreground/85">
+        <div className="space-y-1 px-3 py-2 text-2xs text-muted-foreground">
+          <div className="font-mono text-2xs text-foreground/85">
             {node.stats.scripts} 个 JS · {node.stats.endpoints} 个接口
           </div>
           {node.stats.hidden > 0 || node.stats.unauthorized > 0 ? (
             <div className="flex flex-wrap items-center gap-1">
               {node.stats.hidden > 0 ? (
-                <span className="rounded-full bg-purple-500/12 px-2 py-1 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+                <span className="rounded-full bg-purple-500/12 px-2 py-1 text-2xs font-medium text-purple-700 dark:text-purple-300">
                   隐藏 {node.stats.hidden}
                 </span>
               ) : null}
               {node.stats.unauthorized > 0 ? (
-                <span className="rounded-full bg-orange-500/15 px-2 py-1 text-[10px] font-medium text-orange-700 dark:text-orange-300">
+                <span className="rounded-full bg-orange-500/15 px-2 py-1 text-2xs font-medium text-orange-700 dark:text-orange-300">
                   401/403: {node.stats.unauthorized}
                 </span>
               ) : null}
@@ -363,26 +363,26 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="space-y-1 px-3 py-2 text-2xs text-muted-foreground">
           <div className="flex flex-wrap items-center gap-1">
             <span
               className={cn(
-                "rounded-full px-2 py-1 text-[10px] font-medium",
+                "rounded-full px-2 py-1 text-2xs font-medium",
                 thirdParty ? "bg-muted text-muted-foreground" : "bg-teal-500/12 text-teal-700 dark:text-teal-300",
               )}
             >
               {thirdParty ? "第三方CDN" : "主包·本站"}
             </span>
             {sm?.truncated ? (
-              <span className="rounded-full bg-amber-500/15 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-300">
+              <span className="rounded-full bg-amber-500/15 px-2 py-1 text-2xs text-amber-700 dark:text-amber-300">
                 截断
               </span>
             ) : null}
-            <span className="ml-auto font-mono text-[10px]">
+            <span className="ml-auto font-mono text-2xs">
               {formatByteSize(sm?.size_bytes ?? node.stats.size_bytes)}
             </span>
           </div>
-          <div className="font-mono text-[10px]">提取 {sm?.endpoint_count ?? node.stats.endpoints} 条路径</div>
+          <div className="font-mono text-2xs">提取 {sm?.endpoint_count ?? node.stats.endpoints} 条路径</div>
         </div>
       </CardShell>
     );
@@ -414,7 +414,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
               <span
                 key={m}
                 className={cn(
-                  "shrink-0 rounded-full border px-2 py-1 font-mono text-[10px] font-semibold leading-4",
+                  "shrink-0 rounded-full border px-2 py-1 font-mono text-2xs font-semibold leading-4",
                   methodBadgeColor(m),
                 )}
               >
@@ -422,7 +422,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
               </span>
             ))
           ) : (
-            <span className="shrink-0 rounded-full border bg-muted px-2 py-1 font-mono text-[10px] leading-4 text-muted-foreground">
+            <span className="shrink-0 rounded-full border bg-muted px-2 py-1 font-mono text-2xs leading-4 text-muted-foreground">
               ?
             </span>
           )}
@@ -430,7 +430,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         </div>
         <AiBadge trace={showTrace ? trace : undefined} />
       </div>
-      <div className="flex flex-wrap items-center gap-1 px-3 pb-2 pl-8 text-[10px]">
+      <div className="flex flex-wrap items-center gap-1 px-3 pb-2 pl-8 text-2xs">
         {ep?.hidden ? (
           <span className="rounded-full bg-purple-500/12 px-2 py-1 font-medium text-purple-700 dark:text-purple-300">
             仅JS · 未请求
@@ -450,7 +450,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         ) : null}
         {ep?.asset ? <span className="rounded-full bg-muted px-2 py-1 text-muted-foreground">静态资源</span> : null}
         {ep && ep.query_keys.length > 0 ? (
-          <span className="truncate font-mono text-[10px] text-muted-foreground" title={ep.query_keys.join(", ")}>
+          <span className="truncate font-mono text-2xs text-muted-foreground" title={ep.query_keys.join(", ")}>
             ?{ep.query_keys.slice(0, 3).join(",")}
             {ep.query_keys.length > 3 ? "…" : ""}
           </span>
@@ -507,7 +507,7 @@ class SitemapCanvasBoundary extends React.Component<{ children: React.ReactNode 
           <div className="max-w-md break-all">{this.state.error.message}</div>
           <button
             type="button"
-            className="h-control-xs rounded-sm border px-3 py-1 text-[11px] text-foreground hover:bg-muted"
+            className="h-control-xs rounded-sm border px-3 py-1 text-2xs text-foreground hover:bg-muted"
             onClick={() => this.setState({ error: null })}
           >
             重试

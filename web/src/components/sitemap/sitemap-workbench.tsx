@@ -279,7 +279,7 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
           {compact ? null : <GripVertical className="size-icon shrink-0 text-muted-foreground/60" aria-hidden="true" />}
           <Waypoints className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
           <span className="truncate text-xs font-semibold">路径图</span>
-          <span className="hidden text-[11px] text-muted-foreground sm:inline">JS 路径 · 网络拓扑 · JS 情报</span>
+          <span className="hidden text-2xs text-muted-foreground sm:inline">JS 路径 · 网络拓扑 · JS 情报</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Button

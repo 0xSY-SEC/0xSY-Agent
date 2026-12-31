@@ -114,7 +114,7 @@ function LogDetailValue({ text, testId }: { text: string; testId?: string }) {
   return (
     <div className="min-w-0 space-y-1">
       <div
-        className="scrollbar-thin max-h-96 overflow-auto rounded-sm bg-background/50 px-2 py-1 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground"
+        className="scrollbar-thin max-h-96 overflow-auto rounded-sm bg-background/50 px-2 py-1 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
         data-testid={testId}
         data-expanded={isLong ? (expanded ? "true" : "false") : undefined}
       >
@@ -126,7 +126,7 @@ function LogDetailValue({ text, testId }: { text: string; testId?: string }) {
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
           data-testid={testId ? `${testId}-toggle` : undefined}
-          className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+          className="inline-flex items-center gap-1 text-2xs font-medium text-primary hover:underline"
         >
           {expanded ? (
             <>
@@ -172,7 +172,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span
-              className="font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+              className="font-mono text-2xs whitespace-nowrap text-muted-foreground"
               data-testid={`log-time-${log.id}`}
             >
               {log.time !== null ? formatDateTime(log.time) : "—"}
@@ -180,7 +180,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
             <Badge
               variant="outline"
               className={cn(
-                "shrink-0 px-1.5 py-0 text-[10px] font-normal",
+                "shrink-0 px-1.5 py-0 text-2xs font-normal",
                 LEVEL_BADGE_CLASSES[normalizeLogLevel(log.level)],
               )}
               data-testid={`log-level-${log.id}`}
@@ -190,13 +190,13 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
             </Badge>
             <Badge
               variant="outline"
-              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-2xs font-normal text-muted-foreground"
               data-testid={`log-category-${log.id}`}
             >
               {logCategoryLabel(log.category)}
             </Badge>
             <span
-              className="min-w-0 font-mono text-[11px] font-medium break-all text-foreground"
+              className="min-w-0 font-mono text-2xs font-medium break-all text-foreground"
               data-testid={`log-event-${log.id}`}
               title={log.event ? `${logEventLabel(log.event, log.category)}（${log.event}）` : undefined}
             >
@@ -214,7 +214,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
       {expanded ? (
         <div className="border-t border-border/40 bg-muted/10 px-4 py-3 pl-10" data-testid={`log-detail-${log.id}`}>
           {entries.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">该日志没有附加详情</p>
+            <p className="text-2xs text-muted-foreground">该日志没有附加详情</p>
           ) : (
             <dl className="space-y-2">
               {keyedEntries.map(({ entry, index, reactKey }) => (
@@ -222,7 +222,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
                   key={reactKey}
                   className="grid grid-cols-1 gap-1 sm:grid-cols-[minmax(0,160px)_minmax(0,1fr)] sm:gap-3"
                 >
-                  <dt className="font-mono text-[11px] break-all text-muted-foreground" title={entry.key}>
+                  <dt className="font-mono text-2xs break-all text-muted-foreground" title={entry.key}>
                     {entry.label}
                   </dt>
                   <dd className="min-w-0">
@@ -835,7 +835,7 @@ export function LogsPage() {
           />
         ) : (
           <span
-            className="inline-flex h-control-sm max-w-full items-center gap-1 rounded-sm border border-border/70 bg-muted/20 px-2 font-mono text-[11px] text-muted-foreground"
+            className="inline-flex h-control-sm max-w-full items-center gap-1 rounded-sm border border-border/70 bg-muted/20 px-2 font-mono text-2xs text-muted-foreground"
             data-testid="logs-task-id"
             title={taskId ?? undefined}
           >
@@ -926,7 +926,7 @@ export function LogsPage() {
               data-testid="logs-custom-from"
               className="h-control-sm w-[190px] text-xs"
             />
-            <span className="text-[11px] text-muted-foreground">至</span>
+            <span className="text-2xs text-muted-foreground">至</span>
             <Input
               type="datetime-local"
               value={customTo}
@@ -975,7 +975,7 @@ export function LogsPage() {
           </Button>
         ) : null}
         {loading ? (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+          <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground" role="status">
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             正在加载…
           </span>
@@ -984,7 +984,7 @@ export function LogsPage() {
 
       {customError ? (
         <p
-          className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-800 dark:text-amber-200"
           role="alert"
           data-testid="logs-custom-range-error"
         >
@@ -994,7 +994,7 @@ export function LogsPage() {
       ) : null}
 
       <Card className="gap-0 overflow-hidden py-0" data-testid="logs-list-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-2xs text-muted-foreground">
           <span data-testid="logs-count">
             共 {total.toLocaleString("zh-CN")} 条日志
             {items.length > 0 ? ` · 已加载 ${items.length.toLocaleString("zh-CN")} 条` : ""}
@@ -1004,7 +1004,7 @@ export function LogsPage() {
 
         {loadError && items.length > 0 ? (
           <div
-            className="flex flex-wrap items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+            className="flex flex-wrap items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-2xs text-amber-800 dark:text-amber-200"
             role="status"
             data-testid="logs-inline-error"
           >
@@ -1114,7 +1114,7 @@ export function LogsPage() {
                 {hasMore ? (
                   <div className="flex flex-col items-center gap-2 border-t px-4 py-3">
                     {loadMoreError ? (
-                      <p className="text-[11px] text-destructive" role="alert">
+                      <p className="text-2xs text-destructive" role="alert">
                         加载更早日志失败：{loadMoreError}
                       </p>
                     ) : null}
@@ -1134,7 +1134,7 @@ export function LogsPage() {
                       )}
                       {loadingMore ? "加载中…" : "加载更早日志"}
                     </Button>
-                    <span className="text-[10px] text-muted-foreground">
+                    <span className="text-2xs text-muted-foreground">
                       已加载 {items.length.toLocaleString("zh-CN")} / {total.toLocaleString("zh-CN")} 条
                     </span>
                   </div>

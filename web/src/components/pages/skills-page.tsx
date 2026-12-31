@@ -123,7 +123,7 @@ function SkillDetailSheet({
               </SheetTitle>
               <Badge
                 variant={builtin ? "default" : "outline"}
-                className={cn("h-control-xs px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
+                className={cn("h-control-xs px-2 text-2xs font-normal", !builtin && "text-muted-foreground")}
               >
                 {builtin ? "内置" : "自定义"}
               </Badge>
@@ -165,7 +165,7 @@ function SkillDetailSheet({
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="font-medium text-foreground">1. 斜杠命令（对话输入框）</p>
-                  <code className="mt-1 block font-mono text-[11px] break-all text-muted-foreground">
+                  <code className="mt-1 block font-mono text-2xs break-all text-muted-foreground">
                     {slashCommand} 你的补充说明
                   </code>
                 </div>
@@ -173,7 +173,7 @@ function SkillDetailSheet({
                   type="button"
                   variant="outline"
                   size="xs"
-                  className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
+                  className="h-control-sm shrink-0 gap-1 px-2 text-2xs"
                   onClick={() => void handleCopy("slash", slashCommand)}
                   data-testid="skill-detail-copy-slash"
                 >
@@ -189,7 +189,7 @@ function SkillDetailSheet({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <p className="font-medium text-foreground">2. 让 Agent 调用 skill 工具</p>
-                    <pre className="mt-1 overflow-x-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
+                    <pre className="mt-1 overflow-x-auto font-mono text-2xs leading-relaxed text-muted-foreground">
                       {toolInput}
                     </pre>
                   </div>
@@ -197,7 +197,7 @@ function SkillDetailSheet({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
+                    className="h-control-sm shrink-0 gap-1 px-2 text-2xs"
                     onClick={() => void handleCopy("tool", toolInput)}
                     data-testid="skill-detail-copy-tool"
                   >
@@ -227,7 +227,7 @@ function SkillDetailSheet({
                     允许使用的工具：
                     <span className="mt-1 flex flex-wrap gap-1">
                       {builtin.allowedTools.map((tool) => (
-                        <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-[10px]">
+                        <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-2xs">
                           {tool}
                         </code>
                       ))}
@@ -515,7 +515,7 @@ export function SkillsPage() {
                         </div>
                         <Badge
                           variant={builtin ? "default" : "outline"}
-                          className={cn("shrink-0 text-[11px] font-normal", !builtin && "text-muted-foreground")}
+                          className={cn("shrink-0 text-2xs font-normal", !builtin && "text-muted-foreground")}
                         >
                           {skillSourceLabel(skill)}
                         </Badge>
@@ -525,7 +525,7 @@ export function SkillsPage() {
                       <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
                         {skill.description || "暂无描述"}
                       </p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
                         <span className="rounded-full border bg-muted/40 px-2 py-1 font-mono">/{skill.name}</span>
                         <span>斜杠命令调用</span>
                       </div>

@@ -99,11 +99,11 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   return (
     <div className="group/code relative my-[0.85em] rounded-md bg-code-surface first:mt-0 last:mb-0">
       {language ? (
-        <div className="px-4 pt-3 pb-1 font-mono text-[11px] text-muted-foreground select-none">{language}</div>
+        <div className="px-4 pt-3 pb-1 font-mono text-2xs text-muted-foreground select-none">{language}</div>
       ) : null}
       <pre
         className={cn(
-          "scrollbar-thin overflow-x-auto px-4 pb-4 font-mono text-[12.5px] leading-[1.6]",
+          "scrollbar-thin overflow-x-auto px-4 pb-4 font-mono text-xs leading-[1.6]",
           language ? "pt-2" : "pt-4",
           wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre",
         )}
@@ -137,7 +137,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
           onClick={() => void handleCopy()}
           aria-label="复制代码"
           title="复制代码"
-          className="flex h-control-xs items-center gap-1 rounded-sm px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="flex h-control-xs items-center gap-1 rounded-sm px-2 text-2xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <IconSwap iconKey={copied ? "check" : "copy"}>
             {copied ? (
@@ -271,14 +271,14 @@ const markdownComponents: Components = {
   code: ({ children }) => <code>{children}</code>,
   table: ({ children }) => (
     <div className="scrollbar-thin my-[0.85em] overflow-x-auto first:mt-0 last:mb-0">
-      <table className="w-auto min-w-[55%] max-w-full border-collapse text-[14px] leading-[1.55]">{children}</table>
+      <table className="w-auto min-w-[55%] max-w-full border-collapse text-sm leading-[1.55]">{children}</table>
     </div>
   ),
   thead: ({ children }) => <thead className="border-b border-border">{children}</thead>,
   tbody: ({ children }) => <tbody className="[&>tr:last-child]:border-0">{children}</tbody>,
   tr: ({ children }) => <tr className="border-b border-border/50">{children}</tr>,
   th: ({ children }) => (
-    <th className="px-3 py-2 text-left align-top text-[13px] font-medium text-muted-foreground">{children}</th>
+    <th className="px-3 py-2 text-left align-top text-sm font-medium text-muted-foreground">{children}</th>
   ),
   td: ({ children }) => <td className="px-3 py-2 align-top [&>p]:my-0">{children}</td>,
   img: ({ src, alt, title }) => (

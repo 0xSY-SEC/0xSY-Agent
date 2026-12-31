@@ -121,7 +121,7 @@ export function DueDiligenceForm({ projectId, sessionId, providerStatus, onStart
             }}
           />
           {companyError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-dd-company-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-dd-company-error">
               {companyError}
             </p>
           ) : null}
@@ -166,11 +166,11 @@ export function DueDiligenceForm({ projectId, sessionId, providerStatus, onStart
             className="h-control-sm font-mono text-xs"
           />
           {entidError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-dd-entid-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-dd-entid-error">
               {entidError}
             </p>
           ) : (
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
+            <p className="text-2xs leading-relaxed text-muted-foreground">
               填入后直接使用该企业标识发起尽调，不再执行企业搜索；可从任务候选列表或其它记录中获取。
             </p>
           )}
@@ -193,26 +193,26 @@ export function DueDiligenceForm({ projectId, sessionId, providerStatus, onStart
             data-testid="asset-dd-max-queries"
             className="h-control-sm text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {DUE_DILIGENCE_LIMITS.max_queries.default}，范围 1 – {DUE_DILIGENCE_LIMITS.max_queries.max}
             ；留空使用默认值。
           </p>
           {maxQueriesError ? (
-            <p role="alert" className="text-[11px] text-destructive" data-testid="asset-dd-max-queries-error">
+            <p role="alert" className="text-2xs text-destructive" data-testid="asset-dd-max-queries-error">
               {maxQueriesError}
             </p>
           ) : null}
         </div>
       </div>
 
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
+      <p className="text-2xs leading-relaxed text-muted-foreground">
         输入中文企业名称，先确认企业主体再查询 11 个风鸟维度并生成结构化报告（写入「尽调报告」资产）。
         搜索结果有多个候选时任务会失败并展示候选企业，可直接在下方任务列表中点击候选重新发起；也可以在上方手工填写企业标识后重新发起。
       </p>
 
       {fengniaoUnconfigured ? (
         <p
-          className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+          className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
           role="status"
           data-testid="asset-dd-credential-hint"
         >

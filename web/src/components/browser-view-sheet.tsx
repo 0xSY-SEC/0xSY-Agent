@@ -186,7 +186,7 @@ function BrowserFrameViewport({
         <>
           <Loader2 className="size-icon-md animate-spin" aria-hidden="true" />
           <p>{sidecarMissing ? "等待浏览器环境准备…" : "正在等待浏览器画面帧…"}</p>
-          <p className="text-[11px] text-zinc-500">可在上方点击「接管浏览器」拉起实例并接管鼠标键盘</p>
+          <p className="text-2xs text-zinc-500">可在上方点击「接管浏览器」拉起实例并接管鼠标键盘</p>
         </>
       )}
     </div>
@@ -1012,7 +1012,7 @@ function BrowserViewSheetInner({
                 <Badge
                   variant={mode === "human" ? "default" : "secondary"}
                   className={cn(
-                    "text-[11px] font-medium",
+                    "text-2xs font-medium",
                     mode === "human" && "bg-amber-500 text-amber-950 hover:bg-amber-500",
                   )}
                   data-testid="browser-control-mode-badge"
@@ -1022,7 +1022,7 @@ function BrowserViewSheetInner({
                 </Badge>
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1 text-[11px]",
+                    "inline-flex items-center gap-1 text-2xs",
                     watching && connState === "connected"
                       ? "text-emerald-600 dark:text-emerald-400"
                       : "text-muted-foreground",
@@ -1439,7 +1439,7 @@ function BrowserViewSheetInner({
           )}
           {pasteNotice ? (
             <p
-              className="mt-1 text-[11px] text-sky-600 dark:text-sky-400"
+              className="mt-1 text-2xs text-sky-600 dark:text-sky-400"
               role="status"
               data-testid="browser-view-paste-notice"
             >

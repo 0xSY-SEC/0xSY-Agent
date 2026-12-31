@@ -57,7 +57,7 @@ function BrowserStatusChip({ status, onOpen }: { status: BrowserStatus | null; o
     >
       <Badge
         variant="outline"
-        className="max-w-full text-[11px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="max-w-full text-2xs font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         <Globe className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
         <span className="shrink-0">浏览器:</span>
@@ -98,7 +98,7 @@ export function ChatHeaderBar({
         {scopeBadge ? (
           <Badge
             variant="outline"
-            className="max-w-28 min-w-0 shrink border-border/80 bg-background/60 text-[10px] font-normal text-muted-foreground sm:max-w-48"
+            className="max-w-28 min-w-0 shrink border-border/80 bg-background/60 text-2xs font-normal text-muted-foreground sm:max-w-48"
             title={scopeBadge.tooltip}
             data-testid="chat-scope-badge"
           >
@@ -111,7 +111,7 @@ export function ChatHeaderBar({
           <div className="inline-flex min-w-0 shrink items-center gap-1" data-testid="chat-output-schema-badge">
             <Badge
               variant="outline"
-              className="max-w-28 min-w-0 shrink border-border/80 bg-background/60 text-[10px] font-normal text-muted-foreground sm:max-w-48"
+              className="max-w-28 min-w-0 shrink border-border/80 bg-background/60 text-2xs font-normal text-muted-foreground sm:max-w-48"
               title={`会话级结构化输出 Schema：${outputSchemaSummary}`}
             >
               <Braces className="size-icon shrink-0" aria-hidden="true" />
@@ -133,7 +133,7 @@ export function ChatHeaderBar({
           <button
             type="button"
             onClick={() => onOpenFiles()}
-            className="hidden h-control-xs min-w-0 shrink items-center gap-1 rounded-sm border border-border/70 bg-background/70 px-2 font-mono text-[10px] font-normal text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex"
+            className="hidden h-control-xs min-w-0 shrink items-center gap-1 rounded-sm border border-border/70 bg-background/70 px-2 font-mono text-2xs font-normal text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex"
             title={`当前对话工作目录：${effectiveCwd}（点击查看文件）`}
             data-testid="chat-cwd-chip"
           >
@@ -151,7 +151,7 @@ export function ChatHeaderBar({
             aria-label="流量"
             title="查看当前会话实时流量"
             data-testid="toggle-chat-traffic-btn"
-            className={cn("text-[11px] font-normal", !trafficOpen && "text-muted-foreground hover:text-foreground")}
+            className={cn("text-2xs font-normal", !trafficOpen && "text-muted-foreground hover:text-foreground")}
           >
             <Network className={cn("size-icon shrink-0", trafficOpen ? "" : "text-sky-500")} aria-hidden="true" />
             <span className="hidden sm:inline">流量</span>
@@ -159,7 +159,7 @@ export function ChatHeaderBar({
               <span
                 data-testid="chat-traffic-count-badge"
                 className={cn(
-                  "inline-flex min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-4 tabular-nums",
+                  "inline-flex min-w-4 items-center justify-center rounded-full px-1 font-mono text-2xs leading-4 tabular-nums",
                   trafficOpen
                     ? "bg-primary-foreground/20 text-primary-foreground"
                     : "bg-sky-500/15 text-sky-700 dark:text-sky-300",
@@ -179,7 +179,7 @@ export function ChatHeaderBar({
             title="打开 JS URL 路径图（可拖动浮窗）"
             data-testid="sitemap-open-btn"
             className={cn(
-              "text-[11px] font-normal",
+              "text-2xs font-normal",
               !sitemapFloatingOpen && "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -197,7 +197,7 @@ export function ChatHeaderBar({
             title="浏览器实时画面（查看 / 人机接管）"
             aria-label="浏览器画面"
             data-testid="open-browser-view-btn"
-            className="text-[11px] font-normal text-muted-foreground hover:text-foreground"
+            className="text-2xs font-normal text-muted-foreground hover:text-foreground"
           >
             <Monitor className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
             <span className="hidden sm:inline">浏览器画面</span>

@@ -147,7 +147,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
             return (
               <div key={item.id} className="flex justify-end">
                 <div
-                  className="max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-user-fg"
+                  className="max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-2 text-sm leading-relaxed break-words whitespace-pre-wrap text-chat-user-fg"
                   data-testid="subagent-transcript-user"
                 >
                   {item.text}
@@ -177,7 +177,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
           case "notice":
             return (
               <div key={item.id} className="flex justify-center">
-                <span className="inline-flex items-center rounded-full border bg-muted/50 px-3 py-1 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center rounded-full border bg-muted/50 px-3 py-1 text-2xs text-muted-foreground">
                   {item.text}
                 </span>
               </div>
@@ -222,19 +222,19 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
   return (
     <section className="space-y-2" data-testid="subagent-result">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+        <span className="flex flex-wrap items-center gap-2 text-2xs font-medium text-muted-foreground">
           <FileText className="size-icon" aria-hidden="true" />
           结果
           {parsed.partial ? (
             <Badge
               variant="outline"
               data-testid="subagent-partial-badge"
-              className="border-amber-500/40 bg-amber-500/10 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+              className="border-amber-500/40 bg-amber-500/10 text-2xs font-normal text-amber-700 dark:text-amber-300"
             >
               部分输出（任务未完成）
             </Badge>
           ) : isError ? (
-            <Badge variant="destructive" className="text-[10px]">
+            <Badge variant="destructive" className="text-2xs">
               错误
             </Badge>
           ) : null}
@@ -242,13 +242,13 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
         <CopyIconButton text={body} label="复制结果" />
       </div>
       {note ? (
-        <p className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+        <p className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 text-2xs leading-relaxed text-muted-foreground">
           {note}
         </p>
       ) : null}
       {(parsed.worktreeBranch || parsed.worktreePath) && !isError ? (
         <p
-          className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+          className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 font-mono text-2xs leading-relaxed break-all text-muted-foreground"
           data-testid="subagent-worktree"
         >
           worktree {parsed.worktreeBranch ? `分支 ${parsed.worktreeBranch}` : ""}
@@ -257,7 +257,7 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
         </p>
       ) : null}
       {isError && !parsed.partial ? (
-        <pre className="scrollbar-thin max-h-80 overflow-auto rounded-sm border border-destructive/30 bg-destructive/5 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-destructive">
+        <pre className="scrollbar-thin max-h-80 overflow-auto rounded-sm border border-destructive/30 bg-destructive/5 p-3 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-destructive">
           {body || "（无输出）"}
         </pre>
       ) : (
@@ -266,7 +266,7 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
         </div>
       )}
       {metaParts.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 text-2xs text-muted-foreground">
           {metaParts.map((part) => (
             <span key={part}>{part}</span>
           ))}
@@ -294,7 +294,7 @@ function OverviewMeta({
 }) {
   return (
     <div className={cn("min-w-0 space-y-1", className)}>
-      <dt className="text-[10px] text-muted-foreground">{label}</dt>
+      <dt className="text-2xs text-muted-foreground">{label}</dt>
       <dd className={cn("min-w-0 break-all text-foreground", mono && "font-mono tabular-nums")}>{children}</dd>
     </div>
   );
@@ -591,7 +591,7 @@ function SubagentSheetInner({
                   <Badge
                     variant={activeEntry.status === "failed" ? "destructive" : "outline"}
                     className={cn(
-                      "text-[10px] font-normal",
+                      "text-2xs font-normal",
                       activeEntry.status === "running" && "border-amber-500/40 text-foreground",
                       (activeEntry.status === "killed" || activeEntry.status === "unknown") && "text-muted-foreground",
                     )}
@@ -601,7 +601,7 @@ function SubagentSheetInner({
                     {subagentStatusLabel(activeEntry.status)}
                   </Badge>
                   <span
-                    className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                    className="font-mono text-2xs tabular-nums text-muted-foreground"
                     data-testid="subagent-sheet-elapsed"
                   >
                     {elapsedText}
@@ -610,7 +610,7 @@ function SubagentSheetInner({
                 <SheetDescription className="text-xs leading-relaxed text-muted-foreground">
                   子 Agent 执行记录 · 概览 / 工具调用 / 完整对话
                 </SheetDescription>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
                   {agentId ? (
                     <span className="max-w-full truncate font-mono" title={agentId}>
                       ID: {agentId}
@@ -660,7 +660,7 @@ function SubagentSheetInner({
                 className="scrollbar-thin flex shrink-0 items-center gap-2 overflow-x-auto border-b bg-muted/20 px-4 py-2 md:px-5"
                 data-testid="subagent-sheet-switcher"
               >
-                <span className="shrink-0 text-[10px] font-medium text-muted-foreground">切换</span>
+                <span className="shrink-0 text-2xs font-medium text-muted-foreground">切换</span>
                 {entries.map((entry) => (
                   <SubagentChip
                     key={entry.key}
@@ -700,7 +700,7 @@ function SubagentSheetInner({
                   >
                     {item.label}
                     {item.count !== undefined && item.count > 0 ? (
-                      <span className="rounded-full bg-muted px-2 font-mono text-[10px] tabular-nums text-muted-foreground">
+                      <span className="rounded-full bg-muted px-2 font-mono text-2xs tabular-nums text-muted-foreground">
                         {item.count}
                       </span>
                     ) : null}
@@ -723,7 +723,7 @@ function SubagentSheetInner({
                 <div className="flex min-w-0 flex-col gap-4">
                   {tab === "overview" ? (
                     <div className="space-y-4" data-testid="subagent-overview">
-                      <dl className="grid grid-cols-2 gap-x-3 gap-y-3 rounded-sm border bg-muted/20 p-3 text-[11px] sm:grid-cols-3">
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-3 rounded-sm border bg-muted/20 p-3 text-2xs sm:grid-cols-3">
                         <OverviewMeta label="类型" mono>
                           {activeEntry.agentType}
                         </OverviewMeta>
@@ -796,7 +796,7 @@ function SubagentSheetInner({
                     <div className="space-y-3" data-testid="subagent-tools-tab">
                       {toolItems.length > 0 ? (
                         <>
-                          <p className="text-[11px] text-muted-foreground">
+                          <p className="text-2xs text-muted-foreground">
                             共 {toolItems.length} 次工具调用
                             {showTranscript ? "（来自完整对话记录）" : "（来自实时事件）"}
                           </p>

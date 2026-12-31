@@ -9,7 +9,7 @@ export function ChatReconnectingBanner({ show }: { show: boolean }) {
     <>
       {show ? (
         <div
-          className="flex shrink-0 items-center justify-center gap-2 border-b bg-amber-500/10 px-4 py-1 text-[11px] text-amber-700 dark:text-amber-300"
+          className="flex shrink-0 items-center justify-center gap-2 border-b bg-amber-500/10 px-4 py-1 text-2xs text-amber-700 dark:text-amber-300"
           role="status"
           data-testid="events-reconnecting"
         >

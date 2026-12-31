@@ -40,7 +40,7 @@ export interface AssetDetailSheetProps {
 function MetaRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="min-w-0 space-y-0.5">
-      <dt className="text-[10px] text-muted-foreground">{label}</dt>
+      <dt className="text-2xs text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-all text-xs text-foreground">{children}</dd>
     </div>
   );
@@ -159,7 +159,7 @@ export function AssetDetailSheet({
               <p className="text-xs font-medium text-destructive">
                 {error.notFound ? "资产不存在或已被删除" : "加载资产详情失败"}
               </p>
-              <p className="max-w-full text-[11px] break-words text-muted-foreground">{error.message}</p>
+              <p className="max-w-full text-2xs break-words text-muted-foreground">{error.message}</p>
               {!error.notFound ? (
                 <Button type="button" variant="outline" size="sm" onClick={() => setRetryNonce((n) => n + 1)}>
                   <RefreshCw className="size-icon" aria-hidden="true" />
@@ -174,7 +174,7 @@ export function AssetDetailSheet({
               <div className="space-y-4" data-testid="asset-detail-content">
                 {error ? (
                   <p
-                    className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+                    className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-800 dark:text-amber-200"
                     role="status"
                   >
                     <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
@@ -182,7 +182,7 @@ export function AssetDetailSheet({
                   </p>
                 ) : null}
                 {loading ? (
-                  <div className="flex items-center gap-2 text-[11px] text-muted-foreground" role="status">
+                  <div className="flex items-center gap-2 text-2xs text-muted-foreground" role="status">
                     <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                     正在刷新详情…
                   </div>
@@ -194,7 +194,7 @@ export function AssetDetailSheet({
                     {isOutOfScopeAsset(detail) ? (
                       <Badge
                         variant="outline"
-                        className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-[10px] font-normal text-amber-800 dark:text-amber-200"
+                        className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                         data-testid="asset-detail-out-of-scope"
                         title="该资产来自项目范围，但已不在项目当前授权范围内"
                       >
@@ -216,19 +216,19 @@ export function AssetDetailSheet({
                 <section className="rounded-md border border-border/60 bg-muted/20 p-3">
                   <dl className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3">
                     <MetaRow label="资产 ID">
-                      <span className="font-mono text-[11px]" data-testid="asset-detail-id">
+                      <span className="font-mono text-2xs" data-testid="asset-detail-id">
                         {detail.id}
                       </span>
                     </MetaRow>
                     <MetaRow label="所属项目">{projectLabel}</MetaRow>
                     <MetaRow label="所属会话">{sessionLabel}</MetaRow>
                     <MetaRow label="首次发现">
-                      <span className="font-mono text-[11px]">
+                      <span className="font-mono text-2xs">
                         {detail.first_seen ? formatDateTime(detail.first_seen) : "—"}
                       </span>
                     </MetaRow>
                     <MetaRow label="最后更新">
-                      <span className="font-mono text-[11px]">
+                      <span className="font-mono text-2xs">
                         {detail.last_seen ? formatDateTime(detail.last_seen) : "—"}
                       </span>
                     </MetaRow>
@@ -244,12 +244,12 @@ export function AssetDetailSheet({
                     <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {attributes.map(([key, value]) => (
                         <div key={key} className="min-w-0 rounded-md border border-border/60 bg-muted/20 p-2">
-                          <dt className="truncate font-mono text-[10px] text-muted-foreground" title={key}>
+                          <dt className="truncate font-mono text-2xs text-muted-foreground" title={key}>
                             {key}
                           </dt>
                           <dd className="mt-1 min-w-0 break-words text-xs text-foreground">
                             {isComplexAttribute(value) ? (
-                              <pre className="scrollbar-thin max-h-40 overflow-auto rounded-xs bg-code-surface p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+                              <pre className="scrollbar-thin max-h-40 overflow-auto rounded-xs bg-code-surface p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all">
                                 {formatAssetAttribute(value)}
                               </pre>
                             ) : (
@@ -278,13 +278,13 @@ export function AssetDetailSheet({
                             <AssetSourceChannelBadge source={source.source} />
                             {source.detail ? (
                               <span
-                                className="max-w-full truncate font-mono text-[10px] text-muted-foreground"
+                                className="max-w-full truncate font-mono text-2xs text-muted-foreground"
                                 title={source.detail}
                               >
                                 {source.detail}
                               </span>
                             ) : null}
-                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                            <span className="ml-auto font-mono text-2xs text-muted-foreground">
                               查询时间：
                               {source.queried_at ? formatDateTime(source.queried_at) : "未知"}
                             </span>
@@ -294,7 +294,7 @@ export function AssetDetailSheet({
                               {source.summary}
                             </p>
                           ) : (
-                            <p className="mt-2 text-[11px] text-muted-foreground">（无摘要）</p>
+                            <p className="mt-2 text-2xs text-muted-foreground">（无摘要）</p>
                           )}
                         </li>
                       ))}

@@ -107,7 +107,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
   if (state.error && entries.length === 0) {
     return (
       <div
-        className="flex flex-col items-start gap-2 px-2 py-3 text-[11px] text-destructive"
+        className="flex flex-col items-start gap-2 px-2 py-3 text-2xs text-destructive"
         role="alert"
         data-testid={`file-tree-error-${path || "root"}`}
       >
@@ -120,7 +120,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
           variant="outline"
           size="xs"
           onClick={() => actions.onRetryDir(path)}
-          className="h-control-xs gap-1 px-2 text-[11px]"
+          className="h-control-xs gap-1 px-2 text-2xs"
         >
           <RefreshCw className="size-icon" aria-hidden="true" />
           重试
@@ -137,7 +137,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
       >
         <FolderOpen className="size-icon-lg text-muted-foreground/60" aria-hidden="true" />
         <p className="text-xs font-medium">{path ? "空文件夹" : "当前目录为空"}</p>
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
+        <p className="text-2xs leading-relaxed text-muted-foreground">
           {path ? "这个文件夹里还没有文件。" : "可使用上方按钮上传文件或新建文件夹。"}
         </p>
       </div>
@@ -150,7 +150,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
   return (
     <div className="min-w-0">
       {state.error ? (
-        <div className="flex flex-wrap items-center gap-2 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+        <div className="flex flex-wrap items-center gap-2 px-2 py-1 text-2xs text-amber-700 dark:text-amber-300">
           <span className="min-w-0 flex-1 break-words">刷新失败，显示的是上次结果：{state.error}</span>
           <button
             type="button"
@@ -197,7 +197,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium">{entry.name}</span>
                     {!isDir ? (
-                      <span className="block truncate text-[10px] text-muted-foreground">
+                      <span className="block truncate text-2xs text-muted-foreground">
                         {formatFileSize(entry.size)}
                         {entry.modified_ms > 0 ? ` · ${formatDateTime(entry.modified_ms)}` : ""}
                         {entry.symlink ? " · 链接" : ""}
@@ -268,7 +268,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
         })}
       </ul>
       {remaining > 0 ? (
-        <div className="flex items-center justify-between gap-2 px-2 pt-2 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-2 px-2 pt-2 text-2xs text-muted-foreground">
           <span>
             已显示 {visibleEntries.length} / {entries.length} 项
           </span>
@@ -278,7 +278,7 @@ function DirChildren({ path, depth, dirs, expanded, currentDir, ...actions }: Di
             size="xs"
             onClick={() => setVisibleCount((count) => count + RENDER_BATCH_SIZE)}
             data-testid={`file-tree-more-${path || "root"}`}
-            className="h-control-xs px-2 text-[11px]"
+            className="h-control-xs px-2 text-2xs"
           >
             显示更多
           </Button>

@@ -108,7 +108,7 @@ export function FilePreviewPanel({
             aria-label="返回文件树"
             title="返回文件树"
             data-testid="file-preview-back-btn"
-            className="h-control-xs shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            className="h-control-xs shrink-0 gap-1 px-2 text-2xs text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="size-icon" aria-hidden="true" />
             返回文件树
@@ -124,8 +124,8 @@ export function FilePreviewPanel({
                 {entry.name}
               </h2>
             </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-              <span className="max-w-full truncate font-mono text-[10px]" title={entry.path}>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
+              <span className="max-w-full truncate font-mono text-2xs" title={entry.path}>
                 {entry.path}
               </span>
               <span className="font-mono tabular-nums">{formatFileSize(read?.size ?? entry.size)}</span>
@@ -144,7 +144,7 @@ export function FilePreviewPanel({
           aria-label={`下载文件 ${entry.name}`}
           title="下载文件"
           data-testid="file-preview-download-btn"
-          className="h-control-xs shrink-0 gap-1 px-2 text-[11px]"
+          className="h-control-xs shrink-0 gap-1 px-2 text-2xs"
         >
           {downloading ? (
             <Loader2 className="size-icon animate-spin" aria-hidden="true" />
@@ -157,7 +157,7 @@ export function FilePreviewPanel({
 
       {stale ? (
         <div
-          className="mx-4 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          className="mx-4 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-800 dark:text-amber-200"
           role="status"
           data-testid="file-preview-stale"
         >
@@ -171,7 +171,7 @@ export function FilePreviewPanel({
             size="xs"
             onClick={onReload}
             data-testid="file-preview-reload-btn"
-            className="h-control-xs gap-1 px-2 text-[11px]"
+            className="h-control-xs gap-1 px-2 text-2xs"
           >
             <RefreshCw className="size-icon" aria-hidden="true" />
             重新加载
@@ -248,14 +248,14 @@ export function FilePreviewPanel({
         <>
           {read?.truncated ? (
             <div
-              className="mx-4 mt-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+              className="mx-4 mt-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
               data-testid="file-preview-truncated"
             >
               文件过大，仅显示前 {formatFileSize(read.limit_bytes || read.content.length)} 内容。
             </div>
           ) : null}
           <div className="scrollbar-thin min-h-0 flex-1 overflow-auto" data-testid="file-preview-text">
-            <pre className="min-h-full p-4 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
+            <pre className="min-h-full p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
               {read?.content || "（空文件）"}
             </pre>
           </div>

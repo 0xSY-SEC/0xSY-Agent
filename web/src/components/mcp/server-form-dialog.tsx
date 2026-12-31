@@ -441,7 +441,7 @@ export function McpServerFormDialog({ open, mode, server, onOpenChange, onSaved 
                 <Label htmlFor={switchId} className="cursor-pointer text-xs font-medium">
                   启用服务器
                 </Label>
-                <p className="text-[11px] text-muted-foreground">关闭后保存为已禁用（disabled），不会立即连接。</p>
+                <p className="text-2xs text-muted-foreground">关闭后保存为已禁用（disabled），不会立即连接。</p>
               </div>
               <Switch
                 id={switchId}

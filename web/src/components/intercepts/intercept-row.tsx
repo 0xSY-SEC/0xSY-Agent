@@ -72,14 +72,14 @@ export function InterceptRow({
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span
-              className="font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+              className="font-mono text-2xs whitespace-nowrap text-muted-foreground"
               data-testid={`intercept-time-${item.id}`}
             >
               {item.time !== null ? formatDateTime(item.time) : "—"}
             </span>
             <Badge
               variant="outline"
-              className={cn("shrink-0 px-1.5 py-0 text-[10px] font-normal", LEVEL_BADGE_CLASSES[item.level])}
+              className={cn("shrink-0 px-1.5 py-0 text-2xs font-normal", LEVEL_BADGE_CLASSES[item.level])}
               data-testid={`intercept-level-${item.id}`}
               data-level={item.level}
             >
@@ -87,14 +87,14 @@ export function InterceptRow({
             </Badge>
             <Badge
               variant="outline"
-              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-2xs font-normal text-muted-foreground"
               data-testid={`intercept-category-${item.id}`}
             >
               {interceptCategoryLabel(item.category)}
             </Badge>
             <Badge
               variant="outline"
-              className={cn("shrink-0 px-1.5 py-0 text-[10px] font-medium", OUTCOME_BADGE_CLASSES[item.outcome])}
+              className={cn("shrink-0 px-1.5 py-0 text-2xs font-medium", OUTCOME_BADGE_CLASSES[item.outcome])}
               data-testid={`intercept-outcome-${item.id}`}
               data-outcome={item.outcome}
             >
@@ -103,7 +103,7 @@ export function InterceptRow({
             {item.reused ? (
               <Badge
                 variant="outline"
-                className="shrink-0 border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+                className="shrink-0 border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0 text-2xs font-normal text-emerald-700 dark:text-emerald-300"
                 data-testid={`intercept-reused-${item.id}`}
                 title="沿用本会话之前的允许，不再弹出确认卡片"
               >
@@ -117,7 +117,7 @@ export function InterceptRow({
           >
             {formatInterceptOperation(item.operation, false)}
           </p>
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-2xs text-muted-foreground">
             <span className="min-w-0 break-all" data-testid={`intercept-target-${item.id}`}>
               <span className="text-muted-foreground/80">目标：</span>
               <span className="font-mono text-foreground/80">{item.target || "—"}</span>
@@ -139,7 +139,7 @@ export function InterceptRow({
               <dt className="text-muted-foreground">完整操作内容</dt>
               <dd className="min-w-0">
                 <pre
-                  className="scrollbar-thin max-h-80 overflow-auto rounded-sm bg-background/60 px-2.5 py-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground"
+                  className="scrollbar-thin max-h-80 overflow-auto rounded-sm bg-background/60 px-2.5 py-2 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
                   data-testid={`intercept-full-operation-${item.id}`}
                 >
                   {formatInterceptOperation(item.operation, true)}
@@ -152,7 +152,7 @@ export function InterceptRow({
                 <dd
                   className={cn(
                     "break-words text-foreground/90",
-                    field.mono && "font-mono text-[11px] break-all",
+                    field.mono && "font-mono text-2xs break-all",
                     field.value === "—" && "text-muted-foreground",
                   )}
                 >

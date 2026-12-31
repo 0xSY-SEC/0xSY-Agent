@@ -147,22 +147,22 @@ export function AssetTable({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <div className="flex min-w-0 items-center gap-2">
           <h2 className="text-sm font-semibold">资产列表</h2>
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums" data-testid="asset-table-total">
+          <span className="font-mono text-2xs text-muted-foreground tabular-nums" data-testid="asset-table-total">
             {loading ? "…" : total.toLocaleString("zh-CN")} 条
           </span>
           {loading && items.length > 0 ? (
-            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground" role="status">
+            <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground" role="status">
               <Loader2 className="size-icon animate-spin" aria-hidden="true" />
               刷新中…
             </span>
           ) : null}
         </div>
-        <span className="text-[10px] text-muted-foreground">点击表头对当前页排序</span>
+        <span className="text-2xs text-muted-foreground">点击表头对当前页排序</span>
       </div>
 
       {error && items.length > 0 ? (
         <div
-          className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-2xs text-amber-800 dark:text-amber-200"
           role="status"
           data-testid="asset-table-error-banner"
         >
@@ -291,7 +291,7 @@ export function AssetTable({
                     {isOutOfScopeAsset(item) ? (
                       <Badge
                         variant="outline"
-                        className="mt-1 border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-[10px] font-normal text-amber-800 dark:text-amber-200"
+                        className="mt-1 border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                         data-testid={`asset-out-of-scope-${item.id}`}
                         title="该资产来自项目范围，但已不在项目当前授权范围内"
                       >
@@ -299,13 +299,13 @@ export function AssetTable({
                       </Badge>
                     ) : null}
                     {item.label ? (
-                      <span className="block truncate text-[10px] text-muted-foreground" title={item.label}>
+                      <span className="block truncate text-2xs text-muted-foreground" title={item.label}>
                         {item.label}
                       </span>
                     ) : null}
                   </TableCell>
                   <TableCell className="hidden max-w-[220px] align-top py-2 md:table-cell">
-                    <div className="flex min-w-0 flex-col gap-1 text-[11px]">
+                    <div className="flex min-w-0 flex-col gap-1 text-2xs">
                       <span className="flex min-w-0 items-center gap-1">
                         <span className="shrink-0 text-muted-foreground">项目</span>
                         <span className="truncate" title={item.project_id ?? "未归属"}>
@@ -322,16 +322,16 @@ export function AssetTable({
                   </TableCell>
                   <TableCell className="align-top py-2">
                     <span
-                      className="inline-flex min-w-6 items-center justify-center rounded-full bg-muted px-2 font-mono text-[11px] text-muted-foreground tabular-nums"
+                      className="inline-flex min-w-6 items-center justify-center rounded-full bg-muted px-2 font-mono text-2xs text-muted-foreground tabular-nums"
                       title={`${item.sources.length} 条来源记录`}
                     >
                       {item.sources.length}
                     </span>
                   </TableCell>
-                  <TableCell className="hidden align-top py-2 font-mono text-[11px] whitespace-nowrap text-muted-foreground lg:table-cell">
+                  <TableCell className="hidden align-top py-2 font-mono text-2xs whitespace-nowrap text-muted-foreground lg:table-cell">
                     {item.first_seen ? formatDateTime(item.first_seen) : "—"}
                   </TableCell>
-                  <TableCell className="hidden align-top py-2 font-mono text-[11px] whitespace-nowrap text-muted-foreground sm:table-cell">
+                  <TableCell className="hidden align-top py-2 font-mono text-2xs whitespace-nowrap text-muted-foreground sm:table-cell">
                     {item.last_seen ? formatDateTime(item.last_seen) : "—"}
                   </TableCell>
                   <TableCell className="align-top py-2 text-right">
@@ -360,7 +360,7 @@ export function AssetTable({
 
       {total > 0 ? (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-[11px] text-muted-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-2xs text-muted-foreground"
           data-testid="asset-pagination"
         >
           <span className="font-mono tabular-nums">
@@ -375,7 +375,7 @@ export function AssetTable({
               onClick={() => onOffsetChange(Math.max(0, offset - limit))}
               aria-label="上一页"
               data-testid="asset-page-prev"
-              className="h-control-sm gap-1 text-[11px]"
+              className="h-control-sm gap-1 text-2xs"
             >
               <ChevronLeft className="size-icon" aria-hidden="true" />
               上一页
@@ -388,7 +388,7 @@ export function AssetTable({
               onClick={() => onOffsetChange(offset + limit)}
               aria-label="下一页"
               data-testid="asset-page-next"
-              className="h-control-sm gap-1 text-[11px]"
+              className="h-control-sm gap-1 text-2xs"
             >
               下一页
               <ChevronRight className="size-icon" aria-hidden="true" />

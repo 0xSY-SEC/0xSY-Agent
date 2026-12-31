@@ -82,7 +82,7 @@ function scriptBasename(scriptUrl: string): string {
 
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-3 gap-2 py-1 text-[11px] leading-relaxed">
+    <div className="grid grid-cols-3 gap-2 py-1 text-2xs leading-relaxed">
       <span className="text-muted-foreground">{label}</span>
       <div className="col-span-2 min-w-0 break-all text-foreground">{children}</div>
     </div>
@@ -368,12 +368,12 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
         <div className="space-y-1">
           <p className="break-all font-semibold leading-snug text-foreground">{node.label}</p>
           {node.title && node.title !== node.label ? (
-            <p className="break-all text-[11px] text-muted-foreground">{node.title}</p>
+            <p className="break-all text-2xs text-muted-foreground">{node.title}</p>
           ) : null}
         </div>
 
         {error ? (
-          <div className="flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-2 text-[11px] text-destructive">
+          <div className="flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-2 text-2xs text-destructive">
             <div className="flex items-start gap-2">
               <CircleAlert className="size-icon shrink-0 icon-first-line" />
               <span className="break-all">{error}</span>
@@ -392,7 +392,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
         ) : null}
 
         {loading && !detail ? (
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-2 text-2xs text-muted-foreground">
             <Loader2 className="size-icon shrink-0 animate-spin" />
             正在加载来源代码与流量样本…
           </div>
@@ -401,7 +401,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
         <div className="space-y-1 rounded-md border bg-muted/20 p-3">
           {resolvedUrl ? (
             <div className="space-y-1 pb-1">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between text-2xs text-muted-foreground">
                 <span>完整地址</span>
                 <button
                   type="button"
@@ -417,7 +417,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                   {copiedKey === "url" ? "已复制" : "复制"}
                 </button>
               </div>
-              <p className="font-mono text-[11px] break-all select-all text-foreground">{resolvedUrl}</p>
+              <p className="font-mono text-2xs break-all select-all text-foreground">{resolvedUrl}</p>
             </div>
           ) : null}
 
@@ -433,7 +433,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                         data-category={ep.category_tag}
                         title={`语义标签：${categoryTagLabel(ep.category_tag)} (${ep.category_tag})`}
                         className={cn(
-                          "rounded-full border px-2 py-1 font-mono text-[10px]",
+                          "rounded-full border px-2 py-1 font-mono text-2xs",
                           categoryTagBadgeClass(ep.category_tag),
                         )}
                       >
@@ -444,7 +444,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                       <span
                         data-testid="sitemap-detail-base-inferred"
                         title="路径由 JS 中推断的 baseURL 拼接得到"
-                        className="rounded-full border border-dashed border-border px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                        className="rounded-full border border-dashed border-border px-2 py-1 font-mono text-2xs text-muted-foreground"
                       >
                         base 推断
                       </span>
@@ -475,7 +475,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     {ep.query_keys.map((k) => (
                       <code
                         key={k}
-                        className="rounded-xs bg-background px-1 py-1 font-mono text-[10px] ring-1 ring-border"
+                        className="rounded-xs bg-background px-1 py-1 font-mono text-2xs ring-1 ring-border"
                       >
                         {k}
                       </code>
@@ -489,7 +489,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     {ep.param_hints.map((k) => (
                       <code
                         key={k}
-                        className="rounded-xs bg-amber-500/10 px-1 py-1 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                        className="rounded-xs bg-amber-500/10 px-1 py-1 font-mono text-2xs text-amber-700 dark:text-amber-300"
                       >
                         {k}
                       </code>
@@ -505,7 +505,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     : "字符串字面量"}
               </FieldRow>
               {ep.cross_origin ? (
-                <p className="mt-1 rounded-sm bg-blue-500/10 px-2 py-1 text-[11px] text-blue-700 dark:text-blue-300">
+                <p className="mt-1 rounded-sm bg-blue-500/10 px-2 py-1 text-2xs text-blue-700 dark:text-blue-300">
                   跨域接口：指向不同于当前网站的域
                 </p>
               ) : null}
@@ -522,7 +522,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
               {sm.endpoint_count !== undefined ? <FieldRow label="提取路径">{sm.endpoint_count} 条</FieldRow> : null}
               {sm.sourcemap ? (
                 <FieldRow label="SourceMap">
-                  <span className="font-mono text-[10px]">{sm.sourcemap}</span>
+                  <span className="font-mono text-2xs">{sm.sourcemap}</span>
                 </FieldRow>
               ) : null}
               {sm.traffic_id !== null ? <FieldRow label="抓包 ID">#{sm.traffic_id}</FieldRow> : null}
@@ -543,10 +543,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     {siteCategoryTags.map(({ tag, count }) => (
                       <span
                         key={tag}
-                        className={cn(
-                          "rounded-full border px-2 py-1 font-mono text-[10px]",
-                          categoryTagBadgeClass(tag),
-                        )}
+                        className={cn("rounded-full border px-2 py-1 font-mono text-2xs", categoryTagBadgeClass(tag))}
                       >
                         {categoryTagLabel(tag)} {count}
                       </span>
@@ -560,7 +557,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     {node.browser.control_mode === "human" ? "人接管中" : "Agent 控制中"}
                   </FieldRow>
                   <FieldRow label="实例 Key">
-                    <span className="font-mono text-[10px]">{node.browser.instance_key}</span>
+                    <span className="font-mono text-2xs">{node.browser.instance_key}</span>
                   </FieldRow>
                 </>
               ) : null}
@@ -570,7 +567,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
 
         {trace && trace.count > 0 ? (
           <div
-            className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-800 dark:text-amber-200"
+            className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-2xs text-amber-800 dark:text-amber-200"
             data-testid="sitemap-ai-trace-info"
           >
             <div className="flex items-center gap-2 font-medium">
@@ -583,7 +580,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
               {trace.lastTurn !== null && trace.lastTurn !== undefined ? `，最近在第 ${trace.lastTurn} 轮` : "，最近"}
               调用 <code className="font-mono font-semibold">{trace.lastTool}</code>。
             </p>
-            {trace.agentLabel ? <p className="text-[10px] opacity-80">来源：{trace.agentLabel}</p> : null}
+            {trace.agentLabel ? <p className="text-2xs opacity-80">来源：{trace.agentLabel}</p> : null}
           </div>
         ) : null}
 
@@ -643,7 +640,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
         {replayInfo ? (
           <div
             className={cn(
-              "space-y-2 rounded-md border p-3 text-[11px]",
+              "space-y-2 rounded-md border p-3 text-2xs",
               replayInfo.ok
                 ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-900 dark:text-emerald-200"
                 : "border-destructive/40 bg-destructive/5 text-destructive",
@@ -652,12 +649,12 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
           >
             <p className="font-medium">{replayInfo.text}</p>
             {replayInfo.entryId ? (
-              <p className="text-[10px] text-muted-foreground">
+              <p className="text-2xs text-muted-foreground">
                 新抓包条目 #{replayInfo.entryId}（可到流量面板查看完整报文）
               </p>
             ) : null}
             {replayInfo.body ? (
-              <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all bg-background/80 p-2 font-mono text-[10px] text-foreground">
+              <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all bg-background/80 p-2 font-mono text-2xs text-foreground">
                 {replayInfo.body}
               </pre>
             ) : null}
@@ -676,7 +673,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
             e.dataTransfer.effectAllowed = "copy";
           }}
           onClick={() => void handleCopyMarkdown()}
-          className="flex h-control-sm w-full cursor-grab items-center justify-center gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 text-[11px] font-medium text-foreground transition-colors hover:bg-primary/10 active:cursor-grabbing"
+          className="flex h-control-sm w-full cursor-grab items-center justify-center gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 text-2xs font-medium text-foreground transition-colors hover:bg-primary/10 active:cursor-grabbing"
         >
           <GripVertical className="size-icon shrink-0 text-muted-foreground" />
           按住拖到聊天输入框{selectedHintCount > 1 ? `（已选 ${selectedHintCount} 项）` : ""}
@@ -684,7 +681,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
 
         {sources.length > 0 ? (
           <div className="space-y-2">
-            <p className="text-[11px] font-semibold text-muted-foreground">
+            <p className="text-2xs font-semibold text-muted-foreground">
               来源 JS 与代码片段（{detail?.total_source_refs || sources.length} 处引用）
             </p>
             {uniqueSources.slice(0, 20).map((s) => {
@@ -694,7 +691,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                   <div className="flex items-center justify-between gap-1">
                     <button
                       type="button"
-                      className="min-w-0 flex-1 truncate text-left font-mono text-[11px] font-semibold text-foreground hover:underline"
+                      className="min-w-0 flex-1 truncate text-left font-mono text-2xs font-semibold text-foreground hover:underline"
                       title={`${s.script_url}（点击复制脚本 URL）`}
                       onClick={() => void handleCopy("src", s.script_url, "已复制脚本 URL")}
                     >
@@ -703,7 +700,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     {s.inferred_method ? (
                       <span
                         className={cn(
-                          "rounded-full border px-2 py-1 font-mono text-[10px]",
+                          "rounded-full border px-2 py-1 font-mono text-2xs",
                           methodBadgeClass(s.inferred_method),
                         )}
                       >
@@ -711,12 +708,12 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                       </span>
                     ) : null}
                   </div>
-                  <div className="text-[10px] text-muted-foreground">
+                  <div className="text-2xs text-muted-foreground">
                     {s.line > 0 ? `第 ${s.line} 行` : "位置未知"}
                     {s.column > 0 ? ` · 第 ${s.column} 列` : ""}
                   </div>
                   {s.snippet ? (
-                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xs bg-muted/60 p-2 font-mono text-[11px] leading-relaxed text-foreground">
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xs bg-muted/60 p-2 font-mono text-2xs leading-relaxed text-foreground">
                       {s.snippet}
                     </pre>
                   ) : null}
@@ -724,34 +721,32 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
               );
             })}
             {uniqueSources.length > 20 ? (
-              <p className="text-[10px] text-muted-foreground">仅展示前 20 处来源，完整列表可发给 AI 查看。</p>
+              <p className="text-2xs text-muted-foreground">仅展示前 20 处来源，完整列表可发给 AI 查看。</p>
             ) : null}
           </div>
         ) : null}
 
         {detail && detail.traffic_samples.length > 0 ? (
           <div className="space-y-2">
-            <p className="text-[11px] font-semibold text-muted-foreground">
+            <p className="text-2xs font-semibold text-muted-foreground">
               已观测请求（{detail.traffic_samples.length}）
             </p>
             {detail.traffic_samples.slice(0, 25).map((t) => (
-              <div key={t.id} className="flex flex-col gap-1 rounded-md border p-2 text-[11px]">
+              <div key={t.id} className="flex flex-col gap-1 rounded-md border p-2 text-2xs">
                 <div className="flex items-center gap-2">
-                  <span
-                    className={cn("rounded-full border px-2 py-1 font-mono text-[10px]", methodBadgeClass(t.method))}
-                  >
+                  <span className={cn("rounded-full border px-2 py-1 font-mono text-2xs", methodBadgeClass(t.method))}>
                     {t.method}
                   </span>
                   <span className={cn("font-mono font-semibold tabular-nums", statusColorClass(t.status))}>
                     {t.status ?? "—"}
                   </span>
-                  <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                  <span className="ml-auto font-mono text-2xs text-muted-foreground">
                     {formatClockTime(t.time)}
                     {t.duration_ms !== null ? ` · ${Math.round(t.duration_ms)}ms` : ""}
                   </span>
                   <button
                     type="button"
-                    className="inline-flex h-control-xs items-center rounded-sm px-2 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="inline-flex h-control-xs items-center rounded-sm px-2 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
                     data-testid="sitemap-sample-curl"
                     title="复制该次请求的 cURL"
                     onClick={() =>
@@ -761,7 +756,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
                     cURL
                   </button>
                 </div>
-                <p className="truncate font-mono text-[10px] text-muted-foreground" title={t.url}>
+                <p className="truncate font-mono text-2xs text-muted-foreground" title={t.url}>
                   {t.url}
                 </p>
               </div>
@@ -771,13 +766,13 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
 
         {uniqueRawSamples.filter((s) => s && s !== node.path).length > 0 ? (
           <div className="space-y-1">
-            <p className="text-[11px] font-semibold text-muted-foreground">原始提取字符串</p>
+            <p className="text-2xs font-semibold text-muted-foreground">原始提取字符串</p>
             <div className="space-y-1">
               {uniqueRawSamples
                 .filter((s) => s && s !== node.path)
                 .slice(0, 5)
                 .map((raw) => (
-                  <code key={raw} className="block break-all rounded-sm bg-muted/50 px-2 py-1 font-mono text-[10px]">
+                  <code key={raw} className="block break-all rounded-sm bg-muted/50 px-2 py-1 font-mono text-2xs">
                     {raw}
                   </code>
                 ))}

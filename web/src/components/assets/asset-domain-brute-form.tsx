@@ -154,7 +154,7 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
             <Label htmlFor="asset-brute-words" className="text-xs">
               自定义候选词（可选）
             </Label>
-            <span className="font-mono text-[10px] text-muted-foreground">
+            <span className="font-mono text-2xs text-muted-foreground">
               {words.length}/{DOMAIN_BRUTE_LIMITS.words_max}
             </span>
           </div>
@@ -168,7 +168,7 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
             aria-invalid={Boolean(wordsError)}
             className="min-h-16 font-mono text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             提供自定义词时始终参与生成；最多 {DOMAIN_BRUTE_LIMITS.words_max} 个。
           </p>
         </div>
@@ -190,25 +190,25 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
             data-testid="asset-brute-max-candidates"
             className="h-control-sm text-xs"
           />
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
             默认 {DOMAIN_BRUTE_LIMITS.max_candidates.default}，范围 1 – {DOMAIN_BRUTE_LIMITS.max_candidates.max}。
           </p>
         </div>
       </div>
       {wordsError ? (
-        <p role="alert" className="text-[11px] text-destructive" data-testid="asset-brute-words-error">
+        <p role="alert" className="text-2xs text-destructive" data-testid="asset-brute-words-error">
           {wordsError}
         </p>
       ) : null}
       {maxCandidatesError ? (
-        <p role="alert" className="text-[11px] text-destructive" data-testid="asset-brute-max-candidates-error">
+        <p role="alert" className="text-2xs text-destructive" data-testid="asset-brute-max-candidates-error">
           {maxCandidatesError}
         </p>
       ) : null}
 
       <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0" aria-label="候选生成方式">
         <legend className="sr-only">候选生成方式</legend>
-        <span className="text-[11px] text-muted-foreground">生成方式</span>
+        <span className="text-2xs text-muted-foreground">生成方式</span>
         {DOMAIN_BRUTE_SOURCES.map((option) => (
           <TaskPill
             key={option.id}
@@ -225,7 +225,7 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
 
       <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0" aria-label="爆破选项">
         <legend className="sr-only">爆破选项</legend>
-        <span className="text-[11px] text-muted-foreground">收集选项</span>
+        <span className="text-2xs text-muted-foreground">收集选项</span>
         <TaskPill
           active={statusProbe}
           disabled={starting}

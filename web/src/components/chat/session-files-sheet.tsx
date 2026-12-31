@@ -226,18 +226,18 @@ export function SessionFilesSheet({
           <SheetTitle className="flex items-center gap-2 text-sm">
             <FolderOpen className="size-icon text-sky-600 dark:text-sky-400" aria-hidden="true" />
             工作目录文件
-            <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
+            <span className="truncate font-mono text-2xs font-normal text-muted-foreground">
               {path ? `/${path}` : "/"}
             </span>
           </SheetTitle>
           <SheetDescription className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={root || undefined}>
+            <span className="min-w-0 flex-1 truncate font-mono text-2xs" title={root || undefined}>
               {root || "加载中…"}
             </span>
             <button
               type="button"
               onClick={() => void handleCopyPath()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-sm px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+              className="inline-flex shrink-0 items-center gap-1 rounded-sm px-2 py-1 text-2xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               title="复制路径"
             >
               {copied ? (
@@ -329,7 +329,7 @@ export function SessionFilesSheet({
                           )}
                           <span className="min-w-0 flex-1 truncate">{entry.name}</span>
                           {entry.kind === "file" ? (
-                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                            <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
                               {formatFileSize(entry.size)}
                             </span>
                           ) : null}
@@ -359,7 +359,7 @@ export function SessionFilesSheet({
                     {selectedPath}
                   </span>
                   {file ? (
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                    <span className="shrink-0 font-mono text-2xs text-muted-foreground tabular-nums">
                       {formatFileSize(file.size)}
                       {file.truncated ? "（已截断）" : ""}
                     </span>
@@ -382,7 +382,7 @@ export function SessionFilesSheet({
                         <Markdown text={file.content} />
                       </div>
                     ) : (
-                      <pre className="p-4 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
+                      <pre className="p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
                         {file.content || "（空文件）"}
                       </pre>
                     )

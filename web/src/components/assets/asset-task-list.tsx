@@ -157,7 +157,7 @@ function AssetTaskItem({
           {statusMeta.label}
         </Badge>
         <div className="ml-auto flex items-center gap-2">
-          <span className="font-mono text-[10px] text-muted-foreground" title={`任务 ID：${taskId}`}>
+          <span className="font-mono text-2xs text-muted-foreground" title={`任务 ID：${taskId}`}>
             #{shortTaskId(taskId)}
           </span>
           {active ? (
@@ -168,7 +168,7 @@ function AssetTaskItem({
               onClick={() => void handleCancel()}
               disabled={cancelling}
               data-testid={`asset-task-cancel-${taskId}`}
-              className="h-control-xs gap-1 text-[11px]"
+              className="h-control-xs gap-1 text-2xs"
             >
               {cancelling ? (
                 <Loader2 className="size-icon animate-spin" aria-hidden="true" />
@@ -183,7 +183,7 @@ function AssetTaskItem({
 
       {tracked.note ? (
         <p
-          className="break-words text-[11px] leading-relaxed text-muted-foreground"
+          className="break-words text-2xs leading-relaxed text-muted-foreground"
           data-testid={`asset-task-note-${taskId}`}
         >
           {tracked.note}
@@ -212,7 +212,7 @@ function AssetTaskItem({
             style={{ width: `${task.progress.percent}%` }}
           />
         </div>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
           <span className="tabular-nums" data-testid={`asset-task-counts-${taskId}`}>
             {task.progress.done}
             {task.progress.total > 0 ? ` / ${task.progress.total}` : ""} · {task.progress.percent}%
@@ -227,7 +227,7 @@ function AssetTaskItem({
 
       {task.error ? (
         <p
-          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[11px] leading-relaxed break-words whitespace-pre-wrap text-destructive"
+          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
           role="alert"
           data-testid={`asset-task-error-${taskId}`}
         >
@@ -241,7 +241,7 @@ function AssetTaskItem({
           className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5"
           data-testid={`asset-dd-candidates-${taskId}`}
         >
-          <p className="text-[11px] font-medium text-amber-900 dark:text-amber-100">
+          <p className="text-2xs font-medium text-amber-900 dark:text-amber-100">
             企业搜索返回多个候选，请选择要尽调的企业（点击后自动带上标识重新发起）：
           </p>
           <div className="flex flex-col gap-1">
@@ -258,7 +258,7 @@ function AssetTaskItem({
                   {candidate.name}
                 </span>
                 <span
-                  className="max-w-[45%] shrink-0 truncate font-mono text-[10px] text-muted-foreground"
+                  className="max-w-[45%] shrink-0 truncate font-mono text-2xs text-muted-foreground"
                   title={candidate.entid}
                 >
                   {candidate.entid}
@@ -272,7 +272,7 @@ function AssetTaskItem({
             ))}
           </div>
           {candidateError ? (
-            <p className="break-words text-[11px] text-destructive" role="alert">
+            <p className="break-words text-2xs text-destructive" role="alert">
               重新发起失败：{candidateError}
             </p>
           ) : null}
@@ -280,18 +280,18 @@ function AssetTaskItem({
       ) : null}
 
       {pollError ? (
-        <p className="break-words text-[11px] text-amber-700 dark:text-amber-300" role="status">
+        <p className="break-words text-2xs text-amber-700 dark:text-amber-300" role="status">
           进度刷新失败（将自动重试）：{pollError}
         </p>
       ) : null}
 
       {task.status === "completed" ? (
-        <p className="text-[11px] text-emerald-700 dark:text-emerald-300" role="status">
+        <p className="text-2xs text-emerald-700 dark:text-emerald-300" role="status">
           {assetTaskKindLabel(tracked.kind)}完成，结果已写入资产列表。
         </p>
       ) : null}
       {task.status === "cancelled" ? (
-        <p className="text-[11px] text-muted-foreground" role="status">
+        <p className="text-2xs text-muted-foreground" role="status">
           任务已取消，已产生的部分结果会保留在资产列表中。
         </p>
       ) : null}
@@ -308,7 +308,7 @@ export interface AssetTaskListProps {
 export function AssetTaskList({ tasks, onUpdate, onRetryDueDiligence }: AssetTaskListProps) {
   if (tasks.length === 0) {
     return (
-      <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="asset-task-empty">
+      <p className="text-2xs leading-relaxed text-muted-foreground" data-testid="asset-task-empty">
         当前范围内暂无本次打开页面后启动的任务。启动后的任务会在这里显示进度、状态与错误信息。
       </p>
     );

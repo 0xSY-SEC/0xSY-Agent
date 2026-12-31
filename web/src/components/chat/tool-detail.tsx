@@ -56,7 +56,7 @@ export function CopyIconButton({ text, label }: { text: string; label: string })
 function SectionLabel({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <span className="text-[10.5px] font-medium tracking-wider text-muted-foreground/80">{children}</span>
+      <span className="text-2xs font-medium tracking-wider text-muted-foreground/80">{children}</span>
       {action}
     </div>
   );
@@ -105,11 +105,11 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
         </div>
       </div>
       {extraKeys.length > 0 ? (
-        <details className="text-[11px] text-muted-foreground">
+        <details className="text-2xs text-muted-foreground">
           <summary className="w-fit cursor-pointer select-none rounded-sm px-2 py-1 hover:bg-muted/50 hover:text-foreground">
             其他参数（{extraKeys.length}）
           </summary>
-          <pre className="scrollbar-thin mt-1 max-h-48 overflow-auto rounded-md bg-code-surface p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+          <pre className="scrollbar-thin mt-1 max-h-48 overflow-auto rounded-md bg-code-surface p-3 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all">
             {inputText}
           </pre>
         </details>
@@ -125,7 +125,7 @@ function DiffDetail({ item }: { item: ToolItem }) {
   const rows = diff.lines.map((line, idx) => ({ ...line, key: `d-${idx}` }));
   return (
     <div className="overflow-hidden rounded-md border border-border/50">
-      <div className="scrollbar-thin max-h-80 overflow-auto py-1 font-mono text-[11.5px] leading-[1.55]">
+      <div className="scrollbar-thin max-h-80 overflow-auto py-1 font-mono text-2xs leading-[1.55]">
         {rows.map((line) => (
           <div
             key={line.key}
@@ -144,7 +144,7 @@ function DiffDetail({ item }: { item: ToolItem }) {
         ))}
       </div>
       {diff.truncated ? (
-        <div className="border-t border-border/40 bg-muted/20 px-3 py-1 text-[10.5px] text-muted-foreground/70">
+        <div className="border-t border-border/40 bg-muted/20 px-3 py-1 text-2xs text-muted-foreground/70">
           仅显示部分差异，完整内容请查看文件或原始参数
         </div>
       ) : null}
@@ -184,8 +184,8 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
             <dl className="grid grid-cols-[minmax(64px,auto)_1fr] gap-x-3 gap-y-2 rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs">
               {scalarEntries.map(([k, v]) => (
                 <React.Fragment key={k}>
-                  <dt className="font-mono text-[11.5px] text-muted-foreground/75">{k}</dt>
-                  <dd className="min-w-0 break-words font-mono text-[11.5px] text-foreground/90">
+                  <dt className="font-mono text-2xs text-muted-foreground/75">{k}</dt>
+                  <dd className="min-w-0 break-words font-mono text-2xs text-foreground/90">
                     {v === null ? "null" : String(v)}
                   </dd>
                 </React.Fragment>

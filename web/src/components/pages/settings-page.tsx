@@ -341,7 +341,7 @@ export function SettingsPage() {
                       {meta ? (
                         <Badge
                           variant={meta.coordinator_mode ? "default" : "secondary"}
-                          className="text-[11px] font-normal"
+                          className="text-2xs font-normal"
                         >
                           {meta.coordinator_mode ? "已启用" : "未启用"}
                         </Badge>
@@ -353,7 +353,7 @@ export function SettingsPage() {
                       {meta ? (
                         <div className="flex flex-col gap-1 sm:items-end">
                           <EngagementModeBadge mode={defaultEngagementMode} />
-                          <p className="max-w-md text-[11px] leading-relaxed text-muted-foreground">
+                          <p className="max-w-md text-2xs leading-relaxed text-muted-foreground">
                             {engagementModeDescription(defaultEngagementMode)}
                             （后端默认模式；新建会话时可选择，未手动选择时使用）
                           </p>

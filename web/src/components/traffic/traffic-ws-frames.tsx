@@ -73,18 +73,18 @@ export function WsFramesPanel({
               )}
             >
               {opt.label}
-              <span className="font-mono text-[10px] tabular-nums opacity-70">{opt.count}</span>
+              <span className="font-mono text-2xs tabular-nums opacity-70">{opt.count}</span>
             </button>
           ))}
         </div>
-        <span className="font-mono text-[11px] text-muted-foreground" data-testid="ws-frame-count">
+        <span className="font-mono text-2xs text-muted-foreground" data-testid="ws-frame-count">
           共 {frames.length} 帧
         </span>
       </div>
 
       {truncated ? (
         <div
-          className="rounded-sm border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+          className="rounded-sm border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-700 dark:text-amber-300"
           data-testid="ws-frames-cap-notice"
           role="status"
         >
@@ -116,10 +116,10 @@ export function WsFramesPanel({
                 data-opcode={frame.opcode}
                 className="overflow-hidden rounded-lg border"
               >
-                <div className="flex flex-wrap items-center gap-2 border-b bg-muted/25 px-3 py-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2 border-b bg-muted/25 px-3 py-1 text-2xs">
                   <span
                     className={cn(
-                      "inline-flex items-center gap-1 rounded-xs px-2 py-1 font-mono text-[10.5px] font-semibold",
+                      "inline-flex items-center gap-1 rounded-xs px-2 py-1 font-mono text-2xs font-semibold",
                       isSent
                         ? "bg-blue-500/10 text-blue-600 dark:text-blue-400"
                         : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
@@ -134,7 +134,7 @@ export function WsFramesPanel({
                   </span>
                   {frame.truncated ? (
                     <span
-                      className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-1 py-1 font-mono text-[10px] leading-none font-semibold text-amber-700 dark:text-amber-300"
+                      className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-1 py-1 font-mono text-2xs leading-none font-semibold text-amber-700 dark:text-amber-300"
                       data-testid="ws-frame-truncated-badge"
                       title="该帧内容在抓包时已被截断，仅包含前段数据"
                     >
@@ -148,7 +148,7 @@ export function WsFramesPanel({
                       size="xs"
                       onClick={() => toggleExpand(frame.key)}
                       data-testid="ws-frame-expand"
-                      className="ml-auto h-control-xs px-2 text-[10px]"
+                      className="ml-auto h-control-xs px-2 text-2xs"
                     >
                       {isExpanded ? "收起" : "展开全部"}
                     </Button>

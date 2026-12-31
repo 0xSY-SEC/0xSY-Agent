@@ -57,7 +57,7 @@ export function TaskStatusBadge({ status, className }: { status: TaskStatus; cla
   return (
     <Badge
       variant="outline"
-      className={cn("text-[11px] font-medium whitespace-nowrap", badgeTone[status], className)}
+      className={cn("text-2xs font-medium whitespace-nowrap", badgeTone[status], className)}
       data-testid={`task-status-badge-${status}`}
     >
       {status === "pending" ? (

@@ -138,7 +138,7 @@ export function WebTokenGate() {
 
             <div
               id="web-token-hint"
-              className="space-y-2 rounded-md bg-muted/50 px-3 py-3 text-[11px] leading-relaxed text-muted-foreground"
+              className="space-y-2 rounded-md bg-muted/50 px-3 py-3 text-2xs leading-relaxed text-muted-foreground"
             >
               <p>
                 令牌查看位置：服务端 <code className="font-mono text-foreground">OXSY_HOME</code> 目录下的{" "}

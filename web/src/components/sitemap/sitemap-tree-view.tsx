@@ -208,7 +208,7 @@ function RiskChips({ entry, max = 3 }: { entry: SitemapTreeEntry; max?: number }
           key={key}
           title={`${RISK_LABELS[key]}风险 ${count} 次`}
           className={cn(
-            "rounded-full border px-2 py-1 font-mono text-[10px] leading-4",
+            "rounded-full border px-2 py-1 font-mono text-2xs leading-4",
             index === 0 ? "hidden @sm:inline" : index === 1 ? "hidden @[520px]:inline" : "hidden @[640px]:inline",
             RISK_CHIP_CLASS[key],
           )}
@@ -263,7 +263,7 @@ function PanelMessage(props: {
       {props.icon}
       <p className="text-xs font-medium text-foreground">{props.title}</p>
       {props.description ? (
-        <p className="max-w-xs text-[11px] leading-relaxed text-muted-foreground">{props.description}</p>
+        <p className="max-w-xs text-2xs leading-relaxed text-muted-foreground">{props.description}</p>
       ) : null}
       {props.children}
     </div>
@@ -280,7 +280,7 @@ function SelectionBar(props: {
 }) {
   if (props.count <= 0) return null;
   return (
-    <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-primary/5 px-3 py-2 text-[11px]">
+    <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-primary/5 px-3 py-2 text-2xs">
       <span className="text-muted-foreground">
         已选 <span className="font-semibold text-foreground">{props.count}</span> 个端点
       </span>
@@ -299,7 +299,7 @@ function SelectionBar(props: {
           <Button
             type="button"
             size="xs"
-            className="h-control-xs gap-1 text-[11px]"
+            className="h-control-xs gap-1 text-2xs"
             disabled={props.sending}
             data-testid={props.sendTestId}
             onClick={props.onSend}
@@ -340,7 +340,7 @@ function EndpointTagBadges({ endpoint, className }: { endpoint: SitemapEndpointM
           data-category={endpoint.category_tag}
           title={`语义标签：${categoryTagLabel(endpoint.category_tag)} (${endpoint.category_tag})`}
           className={cn(
-            "rounded-full border px-2 py-1 font-mono text-[9px] leading-4",
+            "rounded-full border px-2 py-1 font-mono text-2xs leading-4",
             categoryTagBadgeClass(endpoint.category_tag),
           )}
         >
@@ -351,7 +351,7 @@ function EndpointTagBadges({ endpoint, className }: { endpoint: SitemapEndpointM
         <span
           data-testid="sitemap-base-inferred-badge"
           title="路径由 JS 中推断的 baseURL 拼接得到"
-          className="rounded-full border border-dashed border-border px-2 py-1 font-mono text-[9px] leading-4 text-muted-foreground"
+          className="rounded-full border border-dashed border-border px-2 py-1 font-mono text-2xs leading-4 text-muted-foreground"
         >
           base 推断
         </span>
@@ -456,16 +456,13 @@ function TreeRow(props: TreeRowProps) {
 
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <span
-          className={cn(
-            "max-w-[58%] shrink-0 truncate font-medium text-foreground",
-            !isGroup && "font-mono text-[11px]",
-          )}
+          className={cn("max-w-[58%] shrink-0 truncate font-medium text-foreground", !isGroup && "font-mono text-2xs")}
           title={label}
         >
           {label}
         </span>
         {showPath ? (
-          <span className="min-w-0 truncate font-mono text-[10px] text-muted-foreground" title={entry.path}>
+          <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground" title={entry.path}>
             {entry.path}
           </span>
         ) : null}
@@ -478,7 +475,7 @@ function TreeRow(props: TreeRowProps) {
         {trace && trace.count > 0 ? (
           <span
             title={`AI 触达 ${trace.count} 次`}
-            className="hidden items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-700 @sm:inline-flex dark:text-amber-300"
+            className="hidden items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-2xs text-amber-700 @sm:inline-flex dark:text-amber-300"
           >
             <Sparkles className="size-icon shrink-0" />
             {trace.count}
@@ -487,7 +484,7 @@ function TreeRow(props: TreeRowProps) {
         <RiskChips entry={entry} max={props.hideToggle ? 2 : 3} />
         {entry.count > 0 ? (
           <span
-            className="rounded-full bg-muted px-2 py-1 font-mono text-[10px] tabular-nums text-foreground/80"
+            className="rounded-full bg-muted px-2 py-1 font-mono text-2xs tabular-nums text-foreground/80"
             title={`${entry.count} 条路径 · 已请求 ${entry.requested_count} · 隐藏 ${entry.hidden_count}`}
           >
             {entry.count}
@@ -495,7 +492,7 @@ function TreeRow(props: TreeRowProps) {
         ) : null}
         {entry.unauthorized_count > 0 ? (
           <span
-            className="hidden rounded-full border border-red-500/30 bg-red-500/10 px-2 py-1 font-mono text-[10px] text-red-700 @[520px]:inline dark:text-red-300"
+            className="hidden rounded-full border border-red-500/30 bg-red-500/10 px-2 py-1 font-mono text-2xs text-red-700 @[520px]:inline dark:text-red-300"
             title="401/403 未授权响应数"
           >
             401/403 {entry.unauthorized_count}
@@ -503,7 +500,7 @@ function TreeRow(props: TreeRowProps) {
         ) : null}
         {entry.hidden_count > 0 ? (
           <span
-            className="hidden rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-[10px] text-purple-700 @[520px]:inline dark:text-purple-300"
+            className="hidden rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-2xs text-purple-700 @[520px]:inline dark:text-purple-300"
             title="仅 JS 提取、尚未实际请求的入口"
           >
             隐藏 {entry.hidden_count}
@@ -1112,7 +1109,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           <div
             key={`${key}|loading`}
             data-testid="sitemap-tree-loading"
-            className="flex items-center gap-2 py-2 text-[11px] text-muted-foreground"
+            className="flex items-center gap-2 py-2 text-2xs text-muted-foreground"
             style={{ paddingLeft: depth * 16 + 32 }}
           >
             <Loader2 className="size-icon shrink-0 animate-spin" />
@@ -1123,14 +1120,14 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         out.push(
           <div
             key={`${key}|error`}
-            className="flex items-center gap-2 py-2 text-[11px] text-destructive"
+            className="flex items-center gap-2 py-2 text-2xs text-destructive"
             style={{ paddingLeft: depth * 16 + 32 }}
           >
             <CircleAlert className="size-icon shrink-0" />
             <span className="min-w-0 flex-1 break-all">{err}</span>
             <button
               type="button"
-              className="inline-flex h-control-xs items-center rounded-sm border px-2 text-[10px] text-foreground transition-colors hover:bg-muted"
+              className="inline-flex h-control-xs items-center rounded-sm border px-2 text-2xs text-foreground transition-colors hover:bg-muted"
               onClick={() => void loadLevel({ key, prefix, script })}
             >
               重试
@@ -1145,7 +1142,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
       out.push(
         <div
           key={`${key}|empty`}
-          className="py-2 text-[11px] text-muted-foreground"
+          className="py-2 text-2xs text-muted-foreground"
           style={{ paddingLeft: depth * 16 + 32 }}
         >
           此目录下暂无匹配项
@@ -1192,14 +1189,14 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
       out.push(
         <div
           key={`${key}|error-append`}
-          className="flex items-center gap-2 py-2 text-[11px] text-destructive"
+          className="flex items-center gap-2 py-2 text-2xs text-destructive"
           style={{ paddingLeft: depth * 16 + 32 }}
         >
           <CircleAlert className="size-icon shrink-0" />
           <span className="min-w-0 flex-1 break-all">{err}</span>
           <button
             type="button"
-            className="inline-flex h-control-xs items-center rounded-sm border px-2 text-[10px] text-foreground transition-colors hover:bg-muted"
+            className="inline-flex h-control-xs items-center rounded-sm border px-2 text-2xs text-foreground transition-colors hover:bg-muted"
             onClick={() => void loadLevel({ key, prefix, script, append: true })}
           >
             重试
@@ -1219,7 +1216,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           data-path={prefix}
           disabled={isLoading}
           onClick={() => void loadLevel({ key, prefix, script, append: true })}
-          className="flex w-full items-center gap-2 rounded-sm py-2 text-left text-[11px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
+          className="flex w-full items-center gap-2 rounded-sm py-2 text-left text-2xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
           style={{ paddingLeft: depth * 16 + 32 }}
         >
           {isLoading ? <Loader2 className="size-icon shrink-0 animate-spin" /> : <ChevronDown className="size-icon" />}
@@ -1280,31 +1277,29 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           </button>
           <FileCode2 className="size-icon shrink-0 text-teal-500" />
           <span
-            className="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-foreground"
+            className="min-w-0 flex-1 truncate font-mono text-2xs font-medium text-foreground"
             title={node.url || node.label}
           >
             {filename}
           </span>
           <span className="flex min-w-0 shrink items-center gap-1">
             {node.script?.third_party ? (
-              <span className="hidden rounded-full border border-border bg-muted/50 px-2 py-1 text-[9px] text-muted-foreground @sm:inline">
+              <span className="hidden rounded-full border border-border bg-muted/50 px-2 py-1 text-2xs text-muted-foreground @sm:inline">
                 第三方
               </span>
             ) : null}
             {size > 0 ? (
-              <span className="hidden font-mono text-[10px] text-muted-foreground @sm:inline">
-                {formatByteSize(size)}
-              </span>
+              <span className="hidden font-mono text-2xs text-muted-foreground @sm:inline">{formatByteSize(size)}</span>
             ) : null}
             <span
-              className="rounded-full bg-muted px-2 py-1 font-mono text-[10px] tabular-nums text-foreground/80"
+              className="rounded-full bg-muted px-2 py-1 font-mono text-2xs tabular-nums text-foreground/80"
               title={`提取 ${node.stats.endpoints} 条路径`}
             >
               {node.stats.endpoints}
             </span>
             {node.stats.hidden > 0 ? (
               <span
-                className="hidden rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-[10px] text-purple-700 @[520px]:inline dark:text-purple-300"
+                className="hidden rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-2xs text-purple-700 @[520px]:inline dark:text-purple-300"
                 title="隐藏入口数"
               >
                 隐藏 {node.stats.hidden}
@@ -1350,16 +1345,16 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
       data-rows={rowCount}
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-[11px]">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-2xs">
         <Globe className="size-icon shrink-0 text-emerald-500" />
         <span
-          className="min-w-0 max-w-[220px] truncate font-mono text-[11px] font-medium text-foreground"
+          className="min-w-0 max-w-[220px] truncate font-mono text-2xs font-medium text-foreground"
           title={siteOrigin}
         >
           {siteOrigin || "未选择网站"}
         </span>
         {queryActive ? (
-          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-300">
+          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-2xs text-amber-700 dark:text-amber-300">
             搜索 {trimmedQuery}
           </span>
         ) : (
@@ -1370,7 +1365,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
               data-testid="sitemap-tree-by-dir"
               onClick={() => setTreeBy("dir")}
               className={cn(
-                "h-control-xs rounded-sm px-2 text-[10px] font-medium transition-colors",
+                "h-control-xs rounded-sm px-2 text-2xs font-medium transition-colors",
                 treeBy === "dir" ? "bg-muted text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -1382,7 +1377,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
               data-testid="sitemap-tree-by-js"
               onClick={() => setTreeBy("js")}
               className={cn(
-                "h-control-xs rounded-sm px-2 text-[10px] font-medium transition-colors",
+                "h-control-xs rounded-sm px-2 text-2xs font-medium transition-colors",
                 treeBy === "js" ? "bg-muted text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -1393,12 +1388,12 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         {categoryTag !== "all" ? (
           <span
             data-testid="sitemap-tree-category-chip"
-            className={cn("rounded-full border px-2 py-1 text-[10px]", categoryTagBadgeClass(categoryTag))}
+            className={cn("rounded-full border px-2 py-1 text-2xs", categoryTagBadgeClass(categoryTag))}
           >
             语义 {categoryTagLabel(categoryTag)}
           </span>
         ) : null}
-        <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2 text-[10px] text-muted-foreground">
+        <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2 text-2xs text-muted-foreground">
           {queryActive && searchFeed.meta ? (
             <>
               <span>
@@ -1442,7 +1437,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
       </div>
 
       {enabled === false ? (
-        <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1 text-[10px] text-amber-800 dark:text-amber-200">
+        <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1 text-2xs text-amber-800 dark:text-amber-200">
           网站路径采集当前未在后端启用，请在服务端开启后刷新。
         </div>
       ) : null}
@@ -1471,7 +1466,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
             </PanelMessage>
           ) : (
             <>
-              <div className="flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between px-2 py-1 text-2xs text-muted-foreground">
                 <span>
                   找到{" "}
                   <span className="font-mono font-medium text-foreground">
@@ -1515,12 +1510,12 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
                     );
                   })}
                   {searchFeed.loadMoreError ? (
-                    <div className="flex items-center gap-2 px-2 py-2 text-[11px] text-destructive">
+                    <div className="flex items-center gap-2 px-2 py-2 text-2xs text-destructive">
                       <CircleAlert className="size-icon shrink-0" />
                       <span className="min-w-0 flex-1 break-all">{searchFeed.loadMoreError}</span>
                       <button
                         type="button"
-                        className="inline-flex h-control-xs items-center rounded-sm border px-2 text-[10px] text-foreground transition-colors hover:bg-muted"
+                        className="inline-flex h-control-xs items-center rounded-sm border px-2 text-2xs text-foreground transition-colors hover:bg-muted"
                         onClick={() => void searchFeed.loadMore()}
                       >
                         重试
@@ -1535,7 +1530,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
                       data-depth="0"
                       disabled={searchFeed.loadingMore}
                       onClick={() => void searchFeed.loadMore()}
-                      className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[11px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
+                      className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-2xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
                     >
                       {searchFeed.loadingMore ? (
                         <Loader2 className="size-icon shrink-0 animate-spin" />
@@ -1600,12 +1595,12 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
               <>
                 {scripts.map((node) => renderScriptRow(node))}
                 {scriptsError ? (
-                  <div className="flex items-center gap-2 px-2 py-2 text-[11px] text-destructive">
+                  <div className="flex items-center gap-2 px-2 py-2 text-2xs text-destructive">
                     <CircleAlert className="size-icon shrink-0" />
                     <span className="min-w-0 flex-1 break-all">{scriptsError}</span>
                     <button
                       type="button"
-                      className="inline-flex h-control-xs items-center rounded-sm border px-2 text-[10px] text-foreground transition-colors hover:bg-muted"
+                      className="inline-flex h-control-xs items-center rounded-sm border px-2 text-2xs text-foreground transition-colors hover:bg-muted"
                       onClick={() => void loadScripts(true)}
                     >
                       重试
@@ -1618,7 +1613,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
                     data-testid="sitemap-tree-scripts-load-more"
                     disabled={scriptsLoadingMore}
                     onClick={() => void loadScripts(true)}
-                    className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[11px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
+                    className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-2xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-60"
                   >
                     {scriptsLoadingMore ? (
                       <Loader2 className="size-icon shrink-0 animate-spin" />
@@ -1737,7 +1732,7 @@ function PathListRow(props: {
         props.onActivate(event.ctrlKey || event.metaKey);
       }}
       className={cn(
-        "group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-[11px] transition-colors hover:bg-muted/50 @[560px]:grid-cols-[minmax(160px,1fr)_132px_104px_112px]",
+        "group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-2xs transition-colors hover:bg-muted/50 @[560px]:grid-cols-[minmax(160px,1fr)_132px_104px_112px]",
         props.selected && "bg-primary/10 hover:bg-primary/15",
       )}
     >
@@ -1762,18 +1757,18 @@ function PathListRow(props: {
           <span className="size-icon shrink-0" />
         )}
         <div className="min-w-0 flex-1">
-          <p className="truncate font-mono text-[11px] text-foreground" title={entry.path}>
+          <p className="truncate font-mono text-2xs text-foreground" title={entry.path}>
             {entry.path || entry.name}
           </p>
           {entry.name && entry.name !== entry.path ? (
-            <p className="truncate text-[10px] text-muted-foreground">{entry.name}</p>
+            <p className="truncate text-2xs text-muted-foreground">{entry.name}</p>
           ) : null}
         </div>
         <EndpointTagBadges endpoint={ep} className="hidden @sm:inline-flex" />
         {trace && trace.count > 0 ? (
           <span
             title={`AI 触达 ${trace.count} 次`}
-            className="hidden shrink-0 items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-700 @sm:inline-flex dark:text-amber-300"
+            className="hidden shrink-0 items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-2xs text-amber-700 @sm:inline-flex dark:text-amber-300"
           >
             <Sparkles className="size-icon shrink-0" />
             {trace.count}
@@ -1783,21 +1778,21 @@ function PathListRow(props: {
       <div className="hidden min-w-0 flex-wrap items-center gap-1 overflow-hidden @[560px]:flex">
         <RiskChips entry={entry} max={2} />
       </div>
-      <div className="flex min-w-0 items-center gap-1 text-[10px]">
+      <div className="flex min-w-0 items-center gap-1 text-2xs">
         {statusNode}
         {entry.unauthorized_count > 0 ? (
           <span
-            className="rounded-full border border-red-500/30 bg-red-500/10 px-2 py-1 font-mono text-[9px] text-red-700 dark:text-red-300"
+            className="rounded-full border border-red-500/30 bg-red-500/10 px-2 py-1 font-mono text-2xs text-red-700 dark:text-red-300"
             title="401/403 未授权响应数"
           >
             {entry.unauthorized_count}
           </span>
         ) : null}
       </div>
-      <div className="hidden min-w-0 items-center gap-1 overflow-hidden text-[10px] @[560px]:flex">
+      <div className="hidden min-w-0 items-center gap-1 overflow-hidden text-2xs @[560px]:flex">
         {entry.hidden_count > 0 ? (
           <span
-            className="rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-[9px] text-purple-700 dark:text-purple-300"
+            className="rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-1 font-mono text-2xs text-purple-700 dark:text-purple-300"
             title="来自 JS 静态提取的来源数"
           >
             JS {entry.hidden_count}
@@ -1805,7 +1800,7 @@ function PathListRow(props: {
         ) : null}
         {entry.requested_count > 0 ? (
           <span
-            className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[9px] text-emerald-700 dark:text-emerald-300"
+            className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-2xs text-emerald-700 dark:text-emerald-300"
             title="真实流量观测次数"
           >
             流量 {entry.requested_count}
@@ -1912,28 +1907,28 @@ export function SitemapPathList(props: SitemapPathListProps) {
       data-offset={currentOffset}
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-[11px]">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-2xs">
         <Globe className="size-icon shrink-0 text-emerald-500" />
         <span
-          className="min-w-0 max-w-[220px] truncate font-mono text-[11px] font-medium text-foreground"
+          className="min-w-0 max-w-[220px] truncate font-mono text-2xs font-medium text-foreground"
           title={siteOrigin}
         >
           {siteOrigin || "未选择网站"}
         </span>
         {trimmedQuery ? (
-          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-300">
+          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-2xs text-amber-700 dark:text-amber-300">
             筛选 {trimmedQuery}
           </span>
         ) : null}
         {categoryTag !== "all" ? (
           <span
             data-testid="sitemap-list-category-chip"
-            className={cn("rounded-full border px-2 py-1 text-[10px]", categoryTagBadgeClass(categoryTag))}
+            className={cn("rounded-full border px-2 py-1 text-2xs", categoryTagBadgeClass(categoryTag))}
           >
             语义 {categoryTagLabel(categoryTag)}
           </span>
         ) : null}
-        <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2 text-[10px] text-muted-foreground">
+        <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2 text-2xs text-muted-foreground">
           {meta ? (
             <>
               <span>
@@ -1990,7 +1985,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
       ) : (
         <div className="mx-auto min-h-0 w-full max-w-[760px] flex-1 overflow-auto">
           <div className="w-full">
-            <div className="sticky top-0 z-[1] grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b bg-muted/30 px-3 py-2 text-[10px] font-medium text-muted-foreground @[560px]:grid-cols-[minmax(160px,1fr)_132px_104px_112px]">
+            <div className="sticky top-0 z-[1] grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b bg-muted/30 px-3 py-2 text-2xs font-medium text-muted-foreground @[560px]:grid-cols-[minmax(160px,1fr)_132px_104px_112px]">
               <span>路径</span>
               <span className="hidden @[560px]:inline">风险标签</span>
               <span>状态</span>
@@ -2031,8 +2026,8 @@ export function SitemapPathList(props: SitemapPathListProps) {
         clearTestId="sitemap-list-clear-selection"
       />
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2 text-[11px]">
-        <span data-testid="sitemap-list-info" className="font-mono text-[10px] text-muted-foreground">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-muted/20 px-3 py-2 text-2xs">
+        <span data-testid="sitemap-list-info" className="font-mono text-2xs text-muted-foreground">
           {meta ? `${rangeStart}–${rangeEnd} / 共 ${meta.total} 条` : "—"}
         </span>
         <div className="flex items-center gap-1">
@@ -2040,7 +2035,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-xs gap-1 px-2 text-[10px] font-normal"
+            className="h-control-xs gap-1 px-2 text-2xs font-normal"
             data-testid="sitemap-list-prev"
             disabled={!canPrev}
             onClick={handlePrev}
@@ -2052,7 +2047,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
             type="button"
             variant="outline"
             size="xs"
-            className="h-control-xs gap-1 px-2 text-[10px] font-normal"
+            className="h-control-xs gap-1 px-2 text-2xs font-normal"
             data-testid="sitemap-list-next"
             disabled={!canNext}
             onClick={handleNext}

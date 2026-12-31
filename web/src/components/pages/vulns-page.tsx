@@ -78,7 +78,7 @@ const VULNS_PAGE_SIZE = 50;
 
 /** Single-colour type badge (only verdict badges keep semantic colours). */
 const CATEGORY_BADGE_CLASS =
-  "inline-flex h-control-xs shrink-0 items-center rounded-full border border-border bg-muted/50 px-2 text-[11px] leading-none font-medium whitespace-nowrap text-muted-foreground";
+  "inline-flex h-control-xs shrink-0 items-center rounded-full border border-border bg-muted/50 px-2 text-2xs leading-none font-medium whitespace-nowrap text-muted-foreground";
 
 interface ListFilters {
   verdict: VerdictFilter;
@@ -150,7 +150,7 @@ function StatTile({
   return (
     <Card className="gap-1 py-3 sm:gap-2 sm:py-4" data-testid={`${testId}-card`}>
       <CardHeader className="px-2 sm:px-4">
-        <CardDescription className="flex items-center justify-between gap-1 text-[10px] font-medium sm:gap-2 sm:text-xs">
+        <CardDescription className="flex items-center justify-between gap-1 text-2xs font-medium sm:gap-2 sm:text-xs">
           <span className="truncate">{label}</span>
           <span className={cn("hidden size-2 shrink-0 rounded-full sm:inline-block", tone)} aria-hidden="true" />
         </CardDescription>
@@ -168,7 +168,7 @@ function StatTile({
 function DetailField({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
   return (
     <div className={cn("min-w-0 space-y-1", className)}>
-      <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
+      <dt className="text-2xs font-medium text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-xs">{children}</dd>
     </div>
   );
@@ -182,7 +182,7 @@ function TrafficLinkButton({ id }: { id: number }) {
     <AppLink
       href={href}
       data-testid={`vulns-related-${id}`}
-      className="inline-flex h-control-xs items-center gap-1 rounded-sm border bg-background px-2 font-mono text-[11px] font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
+      className="inline-flex h-control-xs items-center gap-1 rounded-sm border bg-background px-2 font-mono text-2xs font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
       title={`在流量页定位并查看流量 #${id}`}
     >
       #{id}
@@ -192,7 +192,7 @@ function TrafficLinkButton({ id }: { id: number }) {
 }
 
 const CHIP_CLASS =
-  "inline-flex h-control-xs shrink-0 items-center gap-2 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+  "inline-flex h-control-xs shrink-0 items-center gap-2 rounded-full border px-2 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
 
 function filterChipClass(selected: boolean): string {
   return cn(
@@ -1220,7 +1220,7 @@ export function VulnsPage() {
                                 <span className={CATEGORY_BADGE_CLASS} data-testid={`vulns-cell-category-${item.id}`}>
                                   {categoryText}
                                 </span>
-                                <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                                <div className="mt-1 font-mono text-2xs text-muted-foreground">
                                   #{item.id} ·{" "}
                                   {isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}
                                 </div>
@@ -1229,7 +1229,7 @@ export function VulnsPage() {
                               <TableCell className="py-3 align-top">
                                 <span
                                   className={cn(
-                                    "inline-flex h-control-xs items-center rounded-full border px-2 text-[11px] leading-none font-medium whitespace-nowrap",
+                                    "inline-flex h-control-xs items-center rounded-full border px-2 text-2xs leading-none font-medium whitespace-nowrap",
                                     vulnVerdictBadgeClass(item.verdict),
                                   )}
                                   data-testid={`vulns-cell-verdict-${item.id}`}
@@ -1237,7 +1237,7 @@ export function VulnsPage() {
                                   {vulnVerdictLabel(item.verdict)}
                                 </span>
                                 {item.confidence ? (
-                                  <div className="mt-1 text-[10px] text-muted-foreground">置信度 {item.confidence}</div>
+                                  <div className="mt-1 text-2xs text-muted-foreground">置信度 {item.confidence}</div>
                                 ) : null}
                               </TableCell>
                               <TableCell className="max-w-60 py-3 align-top">
@@ -1245,7 +1245,7 @@ export function VulnsPage() {
                                   {item.method ? (
                                     <span
                                       className={cn(
-                                        "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-[10px] leading-none font-semibold",
+                                        "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-2xs leading-none font-semibold",
                                         methodBadgeClass(item.method),
                                       )}
                                     >
@@ -1253,7 +1253,7 @@ export function VulnsPage() {
                                     </span>
                                   ) : null}
                                   <span
-                                    className="min-w-0 truncate font-mono text-[11.5px]"
+                                    className="min-w-0 truncate font-mono text-2xs"
                                     title={`${item.method ?? ""} ${item.url || item.path || ""}`.trim()}
                                     data-testid={`vulns-cell-target-${item.id}`}
                                   >
@@ -1262,7 +1262,7 @@ export function VulnsPage() {
                                 </div>
                                 {item.url && item.url !== targetPath ? (
                                   <div
-                                    className="mt-1 truncate font-mono text-[10px] text-muted-foreground"
+                                    className="mt-1 truncate font-mono text-2xs text-muted-foreground"
                                     title={item.url}
                                   >
                                     {item.url}
@@ -1274,7 +1274,7 @@ export function VulnsPage() {
                                   <div className="space-y-1">
                                     {item.param ? (
                                       <div
-                                        className="truncate font-mono text-[11px]"
+                                        className="truncate font-mono text-2xs"
                                         title={item.param}
                                         data-testid={`vulns-cell-param-${item.id}`}
                                       >
@@ -1283,7 +1283,7 @@ export function VulnsPage() {
                                     ) : null}
                                     {item.payload ? (
                                       <div
-                                        className="truncate font-mono text-[11px] text-muted-foreground"
+                                        className="truncate font-mono text-2xs text-muted-foreground"
                                         title={item.payload}
                                         data-testid={`vulns-cell-payload-${item.id}`}
                                       >
@@ -1292,7 +1292,7 @@ export function VulnsPage() {
                                     ) : null}
                                     {item.poc ? (
                                       <div
-                                        className="truncate font-mono text-[10px] text-muted-foreground"
+                                        className="truncate font-mono text-2xs text-muted-foreground"
                                         title={item.poc}
                                         data-testid={`vulns-cell-poc-${item.id}`}
                                       >
@@ -1329,7 +1329,7 @@ export function VulnsPage() {
                                     }}
                                     title={`在对话页打开会话 ${item.session_id}`}
                                     data-testid={`vulns-cell-session-${item.id}`}
-                                    className="inline-flex max-w-30 items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
+                                    className="inline-flex max-w-30 items-center gap-1 truncate font-mono text-2xs text-sky-600 hover:underline dark:text-sky-400"
                                   >
                                     {shortVulnSessionId(item.session_id)}
                                   </AppLink>
@@ -1344,7 +1344,7 @@ export function VulnsPage() {
                                 {formatRelativeTime(item.updated_at) || "—"}
                               </TableCell>
                               <TableCell className="py-3 pr-4 text-right align-top text-muted-foreground">
-                                <span className="inline-flex items-center gap-1 text-[11px]">
+                                <span className="inline-flex items-center gap-1 text-2xs">
                                   <span className="sr-only">查看详情</span>
                                   <ChevronRight className="ml-auto size-icon" aria-hidden="true" />
                                 </span>
@@ -1358,7 +1358,7 @@ export function VulnsPage() {
                 </Card>
                 {!initialLoading && total > 0 ? (
                   <div
-                    className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground"
+                    className="flex flex-wrap items-center justify-between gap-2 text-2xs text-muted-foreground"
                     data-testid="vulns-pagination"
                   >
                     <span className="tabular-nums" data-testid="vulns-pagination-info">
@@ -1374,7 +1374,7 @@ export function VulnsPage() {
                         aria-label="上一页"
                         title="上一页"
                         data-testid="vulns-page-prev"
-                        className="h-control-sm gap-1 px-2 text-[11px]"
+                        className="h-control-sm gap-1 px-2 text-2xs"
                       >
                         <ChevronLeft className="size-icon" aria-hidden="true" />
                         上一页
@@ -1388,7 +1388,7 @@ export function VulnsPage() {
                         aria-label="下一页"
                         title="下一页"
                         data-testid="vulns-page-next"
-                        className="h-control-sm gap-1 px-2 text-[11px]"
+                        className="h-control-sm gap-1 px-2 text-2xs"
                       >
                         下一页
                         <ChevronRight className="size-icon" aria-hidden="true" />
@@ -1415,7 +1415,7 @@ export function VulnsPage() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="secondary" className="h-control-xs rounded-full px-2 font-mono text-[11px]">
+                      <Badge variant="secondary" className="h-control-xs rounded-full px-2 font-mono text-2xs">
                         #{selectedRecord.id}
                       </Badge>
                       <span className={CATEGORY_BADGE_CLASS}>
@@ -1423,7 +1423,7 @@ export function VulnsPage() {
                       </span>
                       <span
                         className={cn(
-                          "inline-flex h-control-xs items-center rounded-full border px-2 text-[11px] leading-none font-medium",
+                          "inline-flex h-control-xs items-center rounded-full border px-2 text-2xs leading-none font-medium",
                           vulnVerdictBadgeClass(selectedRecord.verdict),
                         )}
                         data-testid="vulns-detail-verdict"
@@ -1431,7 +1431,7 @@ export function VulnsPage() {
                         {vulnVerdictLabel(selectedRecord.verdict)}
                       </span>
                       {selectedRecord.confidence ? (
-                        <span className="inline-flex h-control-xs items-center rounded-full bg-muted/60 px-2 text-[11px] text-muted-foreground">
+                        <span className="inline-flex h-control-xs items-center rounded-full bg-muted/60 px-2 text-2xs text-muted-foreground">
                           置信度 {selectedRecord.confidence}
                         </span>
                       ) : null}
@@ -1487,12 +1487,12 @@ export function VulnsPage() {
                     )}
                   </DetailField>
                   <DetailField label="创建时间">
-                    <span className="font-mono text-[11px]" title={formatDateTime(selectedRecord.created_at)}>
+                    <span className="font-mono text-2xs" title={formatDateTime(selectedRecord.created_at)}>
                       {formatDateTime(selectedRecord.created_at) || "—"}
                     </span>
                   </DetailField>
                   <DetailField label="更新时间">
-                    <span className="font-mono text-[11px]" title={formatRelativeTime(selectedRecord.updated_at)}>
+                    <span className="font-mono text-2xs" title={formatRelativeTime(selectedRecord.updated_at)}>
                       {formatDateTime(selectedRecord.updated_at) || "—"}
                     </span>
                   </DetailField>
@@ -1501,7 +1501,7 @@ export function VulnsPage() {
                       {selectedRecord.method ? (
                         <span
                           className={cn(
-                            "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-[10px] leading-none font-semibold",
+                            "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-2xs leading-none font-semibold",
                             methodBadgeClass(selectedRecord.method),
                           )}
                         >
@@ -1513,7 +1513,7 @@ export function VulnsPage() {
                     {selectedRecord.url ? (
                       <div className="mt-1 flex items-start gap-1">
                         <span
-                          className="min-w-0 flex-1 font-mono text-[11px] break-all text-muted-foreground"
+                          className="min-w-0 flex-1 font-mono text-2xs break-all text-muted-foreground"
                           data-testid="vulns-detail-url"
                         >
                           {selectedRecord.url}
@@ -1528,7 +1528,7 @@ export function VulnsPage() {
                   <h3 className="text-xs font-medium text-muted-foreground">参数</h3>
                   {selectedRecord.param ? (
                     <span
-                      className="inline-flex max-w-full rounded-xs border bg-muted/40 px-2 py-1 font-mono text-[11.5px] break-all"
+                      className="inline-flex max-w-full rounded-xs border bg-muted/40 px-2 py-1 font-mono text-2xs break-all"
                       data-testid="vulns-detail-param"
                     >
                       {selectedRecord.param}
@@ -1547,7 +1547,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.poc ? (
                     <pre
-                      className="scrollbar-thin max-h-80 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre select-text"
+                      className="scrollbar-thin max-h-80 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-2xs leading-relaxed whitespace-pre select-text"
                       data-testid="vulns-detail-poc"
                     >
                       {selectedRecord.poc}
@@ -1566,7 +1566,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.payload ? (
                     <pre
-                      className="scrollbar-thin max-h-72 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-72 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap select-text"
                       data-testid="vulns-detail-payload"
                     >
                       {selectedRecord.payload}
@@ -1594,24 +1594,24 @@ export function VulnsPage() {
                   <h3 className="text-xs font-medium text-muted-foreground">关联流量</h3>
                   <div className="flex flex-wrap items-center gap-2" data-testid="vulns-detail-related">
                     {isManualTrafficId(selectedRecord.traffic_id) ? (
-                      <span className="text-[11px] text-muted-foreground" data-testid="vulns-detail-manual">
+                      <span className="text-2xs text-muted-foreground" data-testid="vulns-detail-manual">
                         手动记录 · 无关联抓包（由 curl/bash 等抓包库之外的测试记录）
                       </span>
                     ) : (
                       <>
-                        <span className="text-[11px] text-muted-foreground">主流量</span>
+                        <span className="text-2xs text-muted-foreground">主流量</span>
                         <TrafficLinkButton id={selectedRecord.traffic_id} />
                       </>
                     )}
                     {selectedRecord.related_traffic_ids.length > 0 ? (
-                      <span className="text-[11px] text-muted-foreground">关联</span>
+                      <span className="text-2xs text-muted-foreground">关联</span>
                     ) : null}
                     {selectedRecord.related_traffic_ids.map((id) => (
                       <TrafficLinkButton key={id} id={id} />
                     ))}
                   </div>
                   {isManualTrafficId(selectedRecord.traffic_id) ? null : (
-                    <p className="text-[10px] leading-relaxed text-muted-foreground">
+                    <p className="text-2xs leading-relaxed text-muted-foreground">
                       点击流量编号在流量页直接定位并查看该请求详情；流量详情面板会展示本条 AI 测试标注。
                     </p>
                   )}
@@ -1620,7 +1620,7 @@ export function VulnsPage() {
 
               <div className="glass-bar flex shrink-0 flex-col gap-2 border-t px-4 py-3">
                 <div className="flex flex-wrap items-center gap-1" data-testid="vulns-verdict-edit">
-                  <span className="text-[11px] text-muted-foreground">标记为</span>
+                  <span className="text-2xs text-muted-foreground">标记为</span>
                   {VULN_VERDICTS.map((verdict) => {
                     const active = selectedRecord.verdict === verdict.value;
                     return (
@@ -1633,7 +1633,7 @@ export function VulnsPage() {
                         aria-pressed={active}
                         onClick={() => void handleSetVerdict(verdict.value)}
                         data-testid={`vulns-verdict-set-${verdict.value}`}
-                        className="h-control-sm flex-1 px-2 text-[11px] sm:h-control-xs sm:flex-none"
+                        className="h-control-sm flex-1 px-2 text-2xs sm:h-control-xs sm:flex-none"
                       >
                         {verdictSaving === verdict.value ? <Loader2 className="size-icon animate-spin" /> : null}
                         {verdict.label}

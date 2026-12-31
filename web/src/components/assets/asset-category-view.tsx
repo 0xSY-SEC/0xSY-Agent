@@ -195,7 +195,7 @@ export function AssetCategoryView({
   return (
     <div className="space-y-2" data-testid="asset-category-view">
       {error ? (
-        <p className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300" role="status">
+        <p className="flex items-center gap-1 text-2xs text-amber-700 dark:text-amber-300" role="status">
           <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
           统计刷新失败，显示的是上次结果：{error}
         </p>
@@ -225,7 +225,7 @@ export function AssetCategoryView({
               <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{group.label}</span>
               <Badge
                 variant="secondary"
-                className="shrink-0 font-mono text-[11px] font-normal tabular-nums"
+                className="shrink-0 font-mono text-2xs font-normal tabular-nums"
                 data-testid={`asset-category-count-${group.key}`}
               >
                 {count.toLocaleString("zh-CN")}
@@ -234,30 +234,30 @@ export function AssetCategoryView({
             {open ? (
               <div className="border-t border-border/50 px-3 py-2" data-testid={`asset-category-body-${group.key}`}>
                 {state?.loading ? (
-                  <div className="flex items-center gap-2 py-3 text-[11px] text-muted-foreground" role="status">
+                  <div className="flex items-center gap-2 py-3 text-2xs text-muted-foreground" role="status">
                     <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                     正在加载…
                   </div>
                 ) : state?.error ? (
-                  <div className="flex flex-wrap items-center gap-2 py-1 text-[11px] text-destructive" role="alert">
+                  <div className="flex flex-wrap items-center gap-2 py-1 text-2xs text-destructive" role="alert">
                     <span className="min-w-0 flex-1 break-words">加载失败：{state.error}</span>
                     <Button
                       type="button"
                       variant="outline"
                       size="xs"
                       onClick={() => void loadGroup(group.key)}
-                      className="h-control-xs text-[11px]"
+                      className="h-control-xs text-2xs"
                     >
                       重试
                     </Button>
                   </div>
                 ) : visibleItems.length === 0 ? (
-                  <p className="py-2 text-[11px] text-muted-foreground">该分类暂无资产。</p>
+                  <p className="py-2 text-2xs text-muted-foreground">该分类暂无资产。</p>
                 ) : (
                   <div className="space-y-1.5">
                     <div className="overflow-x-auto rounded-sm border border-border/50">
-                      <table className="w-full text-left text-[11px]">
-                        <thead className="bg-muted/40 text-[10px] text-muted-foreground">
+                      <table className="w-full text-left text-2xs">
+                        <thead className="bg-muted/40 text-2xs text-muted-foreground">
                           <tr>
                             <th className="px-2 py-1.5 font-medium">类型</th>
                             <th className="px-2 py-1.5 font-medium">标识值</th>
@@ -289,12 +289,12 @@ export function AssetCategoryView({
                                 </span>
                                 <span className="flex flex-wrap items-center gap-1">
                                   {item.label && item.label !== item.value ? (
-                                    <span className="truncate text-[10px] text-muted-foreground">{item.label}</span>
+                                    <span className="truncate text-2xs text-muted-foreground">{item.label}</span>
                                   ) : null}
                                   {isOutOfScopeAsset(item) ? (
                                     <Badge
                                       variant="outline"
-                                      className="border-dashed px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                                      className="border-dashed px-1.5 py-0 text-2xs font-normal text-muted-foreground"
                                     >
                                       已不在范围内
                                     </Badge>
@@ -320,7 +320,7 @@ export function AssetCategoryView({
                       </table>
                     </div>
                     {state && state.total > state.items.length ? (
-                      <p className="text-[10px] text-muted-foreground">
+                      <p className="text-2xs text-muted-foreground">
                         仅展示前 {state.items.length} 条，共 {state.total} 条。
                       </p>
                     ) : null}

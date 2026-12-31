@@ -43,7 +43,7 @@ export function InterceptsStatsBar({ stats, loading = false }: { stats: Intercep
           data-testid={`intercepts-stat-${item.key}`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-muted-foreground">{item.label}</span>
+            <span className="text-2xs text-muted-foreground">{item.label}</span>
             <span className={cn("size-2 shrink-0 rounded-full", item.dotClass)} aria-hidden="true" />
           </div>
           {stats ? (

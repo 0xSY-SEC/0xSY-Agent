@@ -97,7 +97,7 @@ export function SendTrafficToAgentButton({ detail, onLocalSend, className }: Sen
       title="生成数据包上下文报告（截断/非标准图片不内嵌）放入输入框，确认后再发送"
       aria-label="发给 Agent 分析"
       data-testid="traffic-send-to-agent"
-      className={cn("h-control-xs shrink-0 gap-1 px-2 text-[11px]", className)}
+      className={cn("h-control-xs shrink-0 gap-1 px-2 text-2xs", className)}
     >
       {sending ? <Loader2 className="size-icon animate-spin" /> : <Sparkles className="size-icon text-sky-500" />}
       发给 Agent 分析

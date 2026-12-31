@@ -326,7 +326,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
   return (
     <aside
       data-testid="sitemap-detail"
-      className="absolute top-3 right-3 bottom-3 z-10 flex w-80 max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-xl border bg-background/95 shadow-xl backdrop-blur"
+      className="glass absolute top-3 right-3 bottom-3 z-10 flex w-80 max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-xl"
       aria-label="节点详情"
     >
       <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
@@ -673,7 +673,7 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
             e.dataTransfer.effectAllowed = "copy";
           }}
           onClick={() => void handleCopyMarkdown()}
-          className="flex h-control-sm w-full cursor-grab items-center justify-center gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 text-2xs font-medium text-foreground transition-colors hover:bg-primary/10 active:cursor-grabbing"
+          className="flex h-control-sm w-full cursor-grab items-center justify-center gap-2 rounded-sm border border-dashed border-primary/40 bg-primary/5 px-3 text-2xs font-medium text-foreground transition-colors hover:bg-primary/10 active:cursor-grabbing"
         >
           <GripVertical className="size-icon shrink-0 text-muted-foreground" />
           按住拖到聊天输入框{selectedHintCount > 1 ? `（已选 ${selectedHintCount} 项）` : ""}

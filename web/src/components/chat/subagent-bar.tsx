@@ -239,7 +239,7 @@ function SubagentRow({
   return (
     <div
       className={cn(
-        "flex h-control items-center gap-2 rounded-lg pr-2 transition-colors hover:bg-accent focus-within:bg-accent",
+        "flex h-control items-center gap-2 rounded-sm pr-2 transition-colors hover:bg-accent focus-within:bg-accent",
         active && "bg-accent/70",
       )}
     >
@@ -249,7 +249,7 @@ function SubagentRow({
         data-testid={`subagent-row-${entry.key}`}
         title={tooltip}
         aria-label={ariaLabel}
-        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-left outline-none focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left outline-none focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
       >
         <SubagentStatusIcon status={entry.status} className="size-icon shrink-0" />
         <span

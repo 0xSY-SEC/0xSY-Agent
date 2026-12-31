@@ -908,7 +908,7 @@ export function ChatPage() {
     >
       {dragActive ? (
         <div
-          className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-background/70 p-4 backdrop-blur-[1px]"
+          className="glass-overlay pointer-events-none absolute inset-0 z-30 flex items-center justify-center p-4"
           data-testid="attachment-drop-overlay"
           aria-hidden="true"
         >

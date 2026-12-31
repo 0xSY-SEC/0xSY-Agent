@@ -203,10 +203,10 @@ export const ChatComposer = React.memo(function ChatComposer({
                     <img
                       src={att.previewUrl}
                       alt={att.file.name}
-                      className="size-control-lg shrink-0 rounded-xs border bg-background object-cover"
+                      className="size-control-lg shrink-0 rounded-sm border bg-background object-cover"
                     />
                   ) : (
-                    <div className="flex size-control-lg shrink-0 items-center justify-center rounded-xs border bg-background text-muted-foreground">
+                    <div className="flex size-control-lg shrink-0 items-center justify-center rounded-sm border bg-background text-muted-foreground">
                       <FileText className="size-icon-md" aria-hidden="true" />
                     </div>
                   )}

@@ -487,7 +487,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                   title={option.hint}
                   data-testid={`dictionary-scope-${option.value}`}
                   className={cn(
-                    "h-control-sm rounded px-3 text-xs transition-colors",
+                    "h-control-sm rounded-sm px-3 text-xs transition-colors",
                     scope === option.value
                       ? "bg-primary text-primary-foreground"
                       : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -623,7 +623,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
           {initialLoading ? (
             <div className="space-y-2" role="status" aria-label="正在加载字典">
               {[0, 1, 2, 3].map((index) => (
-                <Skeleton key={index} className="h-10 w-full rounded-md" />
+                <Skeleton key={index} className="h-control w-full rounded-sm" />
               ))}
             </div>
           ) : entries.length === 0 ? (

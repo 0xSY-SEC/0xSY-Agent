@@ -234,7 +234,7 @@ export function ProjectEnvSettingsPanel() {
             <div className="space-y-2" role="status" aria-label="正在检查 Docker 与基础镜像状态">
               <Skeleton className="h-5 w-48" />
               <Skeleton className="h-5 w-64" />
-              <Skeleton className="h-9 w-36" />
+              <Skeleton className="h-control w-36" />
             </div>
           ) : runtimeError && !runtime ? (
             <div

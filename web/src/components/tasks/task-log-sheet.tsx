@@ -546,7 +546,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   className="h-control-sm gap-1 text-xs"
                 >
                   {copiedAll ? (
-                    <Check className="size-icon text-emerald-600" aria-hidden="true" />
+                    <Check className="size-icon text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                   ) : (
                     <Copy className="size-icon" aria-hidden="true" />
                   )}
@@ -644,7 +644,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   aria-label="回到底部"
                   title="回到底部"
                   data-testid="task-log-jump-bottom"
-                  className="absolute right-4 bottom-4 z-10 gap-1 rounded-full border bg-background/95 text-foreground shadow-md hover:bg-accent hover:text-accent-foreground"
+                  className="absolute right-4 bottom-4 z-10 gap-1 rounded-full text-foreground hover:bg-accent hover:text-accent-foreground"
                 >
                   <ArrowDown className="size-icon" aria-hidden="true" />
                   回到底部

@@ -198,7 +198,7 @@ export function InterceptsFilterBar({
               type="button"
               onClick={() => onKeywordInputChange("")}
               aria-label="清除关键词"
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded-xs p-1 text-muted-foreground hover:text-foreground"
             >
               <X className="size-icon" aria-hidden="true" />
             </button>

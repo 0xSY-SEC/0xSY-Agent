@@ -162,9 +162,9 @@ export function ProjectEnvConfigCard() {
       <CardContent className="space-y-4 px-5 py-4">
         {configLoading && !config ? (
           <div className="space-y-3" role="status" aria-label="正在加载项目环境配置">
-            <Skeleton className="h-9 w-full" />
-            <Skeleton className="h-9 w-full" />
-            <Skeleton className="h-9 w-40" />
+            <Skeleton className="h-control w-full" />
+            <Skeleton className="h-control w-full" />
+            <Skeleton className="h-control w-40" />
           </div>
         ) : configError && !config ? (
           <div

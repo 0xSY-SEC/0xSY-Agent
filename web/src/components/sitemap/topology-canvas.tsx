@@ -18,6 +18,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
 } from "@xyflow/react";
+import { useTheme } from "next-themes";
 import * as React from "react";
 import {
   EDGE_KIND_META,
@@ -81,7 +82,7 @@ const HANDLE_CLASS = "!size-2 !border-0 !bg-slate-400/60";
 const DIM_OPACITY = 0.15;
 const EDGE_INTERACTION_WIDTH = 24;
 
-const KIND_MINIMAP_COLORS: Record<TopologyNodeKind, string> = {
+const KIND_MINIMAP_COLORS_LIGHT: Record<TopologyNodeKind, string> = {
   domain: "#a855f7",
   dc: "#f43f5e",
   host: "#3b82f6",
@@ -94,8 +95,23 @@ const KIND_MINIMAP_COLORS: Record<TopologyNodeKind, string> = {
   other: "#94a3b8",
 };
 
-function minimapNodeColor(node: TopologyFlowNode): string {
-  return KIND_MINIMAP_COLORS[node.data.node.kind] ?? KIND_MINIMAP_COLORS.other;
+// 深色主题下提高明度，避免缩略图节点在暗底上发闷。
+const KIND_MINIMAP_COLORS_DARK: Record<TopologyNodeKind, string> = {
+  domain: "#c084fc",
+  dc: "#fb7185",
+  host: "#60a5fa",
+  network: "#22d3ee",
+  user: "#34d399",
+  group: "#fbbf24",
+  credential: "#fb923c",
+  vuln: "#f87171",
+  flag: "#facc15",
+  other: "#cbd5e1",
+};
+
+function minimapNodeColor(node: TopologyFlowNode, dark: boolean): string {
+  const palette = dark ? KIND_MINIMAP_COLORS_DARK : KIND_MINIMAP_COLORS_LIGHT;
+  return palette[node.data.node.kind] ?? palette.other;
 }
 
 function TopologyHandles({ direction }: { direction: "LR" | "TB" }) {
@@ -344,6 +360,11 @@ function styleEdge(incoming: TopologyFlowEdge, hovered: boolean, route?: Topolog
 
 function TopologyCanvasInner(props: TopologyCanvasProps) {
   const { nodes, edges, direction, fitSignal } = props;
+  const { resolvedTheme } = useTheme();
+  const minimapColor = React.useCallback(
+    (node: TopologyFlowNode) => minimapNodeColor(node, resolvedTheme === "dark"),
+    [resolvedTheme],
+  );
   const { fitView } = useReactFlow<TopologyFlowNode, TopologyFlowEdge>();
   const lastFitRef = React.useRef<number>(-1);
   const [hoveredEdgeId, setHoveredEdgeId] = React.useState<string | null>(null);
@@ -494,7 +515,7 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
             pannable
             zoomable
             ariaLabel="拓扑缩略图"
-            nodeColor={minimapNodeColor}
+            nodeColor={minimapColor}
             nodeStrokeColor="transparent"
             nodeStrokeWidth={0}
             nodeBorderRadius={4}

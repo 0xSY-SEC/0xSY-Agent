@@ -15,6 +15,7 @@ import {
   useReactFlow,
 } from "@xyflow/react";
 import { ChevronDown, ChevronRight, FileCode2, Globe, GripVertical, Loader2, Monitor, Sparkles } from "lucide-react";
+import { useTheme } from "next-themes";
 import * as React from "react";
 import { SITEMAP_DRAG_MIME, type SitemapNode, type SitemapNodeKind, serializeSitemapDrag } from "@/lib/sitemap";
 import { formatByteSize } from "@/lib/sitemap-layout";
@@ -468,13 +469,27 @@ const nodeTypes = {
   loadMore: SitemapCardNode,
 };
 
-function minimapNodeColor(n: Node): string {
+const MINIMAP_COLORS_LIGHT: Record<string, string> = {
+  browser: "#0ea5e9",
+  site: "#10b981",
+  script: "#14b8a6",
+  endpoint: "#8b5cf6",
+  other: "#94a3b8",
+};
+
+// 深色主题下提高明度，避免缩略图节点在暗底上发闷。
+const MINIMAP_COLORS_DARK: Record<string, string> = {
+  browser: "#38bdf8",
+  site: "#34d399",
+  script: "#2dd4bf",
+  endpoint: "#a78bfa",
+  other: "#cbd5e1",
+};
+
+function minimapNodeColor(n: Node, dark: boolean): string {
   const kind = typeof n.data?.kind === "string" ? n.data.kind : "";
-  if (kind === "browser") return "#0ea5e9";
-  if (kind === "site") return "#10b981";
-  if (kind === "script") return "#14b8a6";
-  if (kind === "endpoint") return "#8b5cf6";
-  return "#94a3b8";
+  const palette = dark ? MINIMAP_COLORS_DARK : MINIMAP_COLORS_LIGHT;
+  return palette[kind] ?? palette.other;
 }
 
 function nextNodesChanged(prev: SitemapFlowNode[], next: SitemapFlowNode[]): boolean {
@@ -521,6 +536,8 @@ class SitemapCanvasBoundary extends React.Component<{ children: React.ReactNode 
 
 function SitemapCanvasInner(props: SitemapCanvasProps) {
   const { fitView } = useReactFlow<SitemapFlowNode>();
+  const { resolvedTheme } = useTheme();
+  const minimapColor = React.useCallback((n: Node) => minimapNodeColor(n, resolvedTheme === "dark"), [resolvedTheme]);
   const { nodes, fitSignal, fitFocusIds, direction, showAiTrace } = props;
   const lastFitRef = React.useRef<number>(-1);
   const onNodeChangesRef = React.useRef(props.onNodeChanges);
@@ -651,7 +668,9 @@ function SitemapCanvasInner(props: SitemapCanvasProps) {
           position="bottom-right"
           pannable
           zoomable
-          nodeColor={minimapNodeColor}
+          nodeColor={minimapColor}
+          bgColor="var(--card)"
+          maskColor="color-mix(in oklab, var(--background) 72%, transparent)"
           className="!h-24 !w-36 opacity-85"
         />
       </ReactFlow>

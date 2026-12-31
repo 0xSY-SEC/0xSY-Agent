@@ -418,7 +418,7 @@ export function UsageBreakdown({
                   onClick={() => setTab(key)}
                   data-testid={`usage-tab-${key}`}
                   className={cn(
-                    "inline-flex h-control-sm items-center gap-2 rounded-xs px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                    "inline-flex h-control-sm items-center gap-2 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                     selected
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",

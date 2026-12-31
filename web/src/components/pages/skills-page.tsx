@@ -178,7 +178,7 @@ function SkillDetailSheet({
                   data-testid="skill-detail-copy-slash"
                 >
                   {copied === "slash" ? (
-                    <Check className="size-icon text-emerald-600" />
+                    <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <Copy className="size-icon" />
                   )}
@@ -202,7 +202,7 @@ function SkillDetailSheet({
                     data-testid="skill-detail-copy-tool"
                   >
                     {copied === "tool" ? (
-                      <Check className="size-icon text-emerald-600" />
+                      <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
                     ) : (
                       <Copy className="size-icon" />
                     )}
@@ -258,7 +258,11 @@ function SkillDetailSheet({
               className="h-control gap-2 text-xs"
               onClick={() => void handleCopy("slash", slashCommand)}
             >
-              {copied === "slash" ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
+              {copied === "slash" ? (
+                <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <Copy className="size-icon" />
+              )}
               复制 {slashCommand}
             </Button>
           </div>
@@ -551,7 +555,11 @@ export function SkillsPage() {
                         title={`复制 /${skill.name}`}
                         data-testid={`skill-copy-${skill.name}`}
                       >
-                        {copiedName === skill.name ? <Check className="text-emerald-600" /> : <Copy />}
+                        {copiedName === skill.name ? (
+                          <Check className="text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy />
+                        )}
                       </Button>
                       <Button asChild variant="outline" size="icon-sm" className="size-control-sm" title="打开对话使用">
                         <Link prefetch={false} href="/chat/" aria-label={`在对话中使用 ${skill.name}`}>

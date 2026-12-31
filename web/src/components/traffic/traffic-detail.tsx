@@ -385,6 +385,7 @@ export function BodySection({
           <CopyIconButton text={display} label="复制 Body" />
         </div>
       </div>
+      {/* 例外（REGU-14）：HTML 响应预览固定白底；未自带文字/背景色的 HTML 默认黑字，深色主题下仍需白底保证可读。 */}
       {showPreview ? (
         <iframe
           sandbox=""

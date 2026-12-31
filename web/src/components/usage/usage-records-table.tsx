@@ -204,7 +204,11 @@ function RecordDetailRow({
             onClick={() => void handleCopy()}
             data-testid={`usage-record-copy-${record.id}`}
           >
-            {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
+            {copied ? (
+              <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Copy className="size-icon" />
+            )}
             复制 JSON
           </Button>
         </div>

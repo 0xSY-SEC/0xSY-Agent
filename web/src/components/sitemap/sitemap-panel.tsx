@@ -1994,7 +1994,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
                 {overviewLoading && browsers.length === 0 && !overviewError ? (
                   <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2">
-                    <div className="flex items-center gap-2 rounded-full border bg-background/90 px-4 py-2 text-xs text-muted-foreground shadow">
+                    <div className="glass flex items-center gap-2 rounded-full px-4 py-2 text-xs text-muted-foreground">
                       <Loader2 className="size-icon shrink-0 animate-spin" />
                       正在加载路径图…
                     </div>
@@ -2003,7 +2003,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
                 {!overviewLoading && !overviewError && browsers.length === 0 ? (
                   <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 w-80 -translate-x-1/2 -translate-y-1/2 px-4">
-                    <div className="flex flex-col items-center gap-2 rounded-lg border bg-background/85 p-5 text-center shadow-sm backdrop-blur">
+                    <div className="glass flex flex-col items-center gap-2 rounded-lg p-5 text-center">
                       <Waypoints className="size-icon-lg shrink-0 text-sky-500" />
                       <p className="text-sm font-medium">暂无收录的路径节点</p>
                       <p className="text-xs leading-relaxed text-muted-foreground">
@@ -2016,7 +2016,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             )}
 
             {overviewError ? (
-              <div className="pointer-events-auto absolute top-1/2 left-1/2 z-10 w-72 -translate-x-1/2 -translate-y-1/2 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg">
+              <div className="glass-strong pointer-events-auto absolute top-1/2 left-1/2 z-10 w-72 -translate-x-1/2 -translate-y-1/2 space-y-2 rounded-xl p-4 text-center">
                 <p className="text-xs font-medium text-destructive">路径图加载失败</p>
                 <p className="text-2xs break-all text-muted-foreground">{overviewError}</p>
                 <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>

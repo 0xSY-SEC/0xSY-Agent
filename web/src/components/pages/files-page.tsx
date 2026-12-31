@@ -408,10 +408,10 @@ export function FilesPage() {
           >
             {listLoading && entries.length === 0 ? (
               <div className="flex flex-col gap-2 p-3" role="status" data-testid="files-list-loading">
-                <Skeleton className="h-8 w-full" />
-                <Skeleton className="h-8 w-5/6" />
-                <Skeleton className="h-8 w-4/6" />
-                <Skeleton className="h-8 w-3/4" />
+                <Skeleton className="h-control-sm w-full" />
+                <Skeleton className="h-control-sm w-5/6" />
+                <Skeleton className="h-control-sm w-4/6" />
+                <Skeleton className="h-control-sm w-3/4" />
               </div>
             ) : listError ? (
               <div

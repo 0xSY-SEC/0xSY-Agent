@@ -291,7 +291,7 @@ export function TrafficTable({
                         scope="col"
                         aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
                         className={cn(
-                          "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-2xs font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
+                          "sticky top-0 z-10 border-b border-border bg-muted px-2 py-2 text-2xs font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)]",
                           col.className,
                         )}
                       >

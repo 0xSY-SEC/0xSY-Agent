@@ -248,7 +248,11 @@ export function McpServerCard({
               title="复制"
               className="relative flex size-control-sm shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-foreground"
             >
-              {copiedTarget ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
+              {copiedTarget ? (
+                <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <Copy className="size-icon" />
+              )}
             </button>
           ) : null}
         </div>
@@ -283,7 +287,7 @@ export function McpServerCard({
         <div className="border-b bg-muted/20 px-5 py-2">
           <TabsPrimitive.List
             aria-label={`${server.name} 能力`}
-            className="inline-flex h-control-sm items-center gap-1 rounded-md bg-muted p-1 text-muted-foreground"
+            className="inline-flex h-control-sm items-center gap-1 rounded-sm bg-muted p-1 text-muted-foreground"
           >
             <TabsPrimitive.Trigger value="tools" className={tabTriggerClass}>
               工具
@@ -354,7 +358,11 @@ export function McpServerCard({
                         onClick={() => void handleCopyPrompt(command)}
                         className="shrink-0"
                       >
-                        {copiedPrompt === command ? <Check className="text-emerald-600" /> : <Copy />}
+                        {copiedPrompt === command ? (
+                          <Check className="text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy />
+                        )}
                         复制命令
                       </Button>
                     </div>

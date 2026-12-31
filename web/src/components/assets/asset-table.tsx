@@ -178,7 +178,7 @@ export function AssetTable({
       {(initialLoading || loading) && items.length === 0 && !error ? (
         <div className="space-y-2 p-4" role="status" aria-label="正在加载资产列表" data-testid="asset-table-loading">
           {["r1", "r2", "r3", "r4", "r5", "r6"].map((key) => (
-            <Skeleton key={key} className="h-10 w-full rounded-md" />
+            <Skeleton key={key} className="h-control w-full rounded-sm" />
           ))}
         </div>
       ) : error && items.length === 0 ? (

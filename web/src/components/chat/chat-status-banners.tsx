@@ -88,7 +88,7 @@ export function ScrollToBottomButton({
         tabIndex={showScrollDown ? 0 : -1}
         data-testid="scroll-to-bottom-btn"
         className={cn(
-          "flex size-control items-center justify-center rounded-full border border-border/70 bg-popover/95 text-foreground/80 shadow-lg transition-all duration-200 ease-out hover:scale-105 hover:text-foreground",
+          "glass flex size-control items-center justify-center rounded-full text-foreground/80 transition-all duration-200 ease-out hover:scale-105 hover:text-foreground",
           showScrollDown
             ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
             : "pointer-events-none translate-y-2 scale-95 opacity-0",

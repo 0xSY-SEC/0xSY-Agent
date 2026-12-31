@@ -83,7 +83,7 @@ export function WebTokenGate() {
             size="sm"
             variant="outline"
             onClick={() => openTokenLoginDialog("输入 Web 访问令牌以恢复后端连接")}
-            className="glass-strong gap-2 shadow-lg"
+            className="glass-strong gap-2"
             data-testid="web-token-reopen-btn"
           >
             <KeyRound className="size-icon" aria-hidden="true" />

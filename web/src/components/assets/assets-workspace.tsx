@@ -79,7 +79,7 @@ export function AssetsWorkspace({ project }: AssetsWorkspaceProps) {
               onClick={() => setTab(item.value)}
               data-testid={`assets-tab-${item.value}`}
               className={cn(
-                "inline-flex h-control items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors",
+                "inline-flex h-control items-center gap-2 rounded-sm px-3 text-xs font-medium transition-colors",
                 active
                   ? "bg-background text-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-background/60 hover:text-foreground",

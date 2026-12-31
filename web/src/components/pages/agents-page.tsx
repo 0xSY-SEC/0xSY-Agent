@@ -269,7 +269,11 @@ function AgentDetailSheet({
                   onClick={() => void handleCopy()}
                   data-testid="agent-detail-copy"
                 >
-                  {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
+                  {copied ? (
+                    <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="size-icon" />
+                  )}
                   复制
                 </Button>
               </div>
@@ -590,7 +594,11 @@ export function AgentsPage() {
                         title="复制 agent 工具委派参数"
                         data-testid={`agent-copy-${agent.name}`}
                       >
-                        {copiedName === agent.name ? <Check className="text-emerald-600" /> : <Copy />}
+                        {copiedName === agent.name ? (
+                          <Check className="text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy />
+                        )}
                       </Button>
                       <Button
                         asChild

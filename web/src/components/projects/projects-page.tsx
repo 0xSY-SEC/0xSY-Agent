@@ -199,7 +199,7 @@ export function ProjectsPage() {
                   </div>
                 </div>
                 <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-8 w-full" />
+                <Skeleton className="h-control-sm w-full" />
                 <div className="grid grid-cols-3 gap-2">
                   <Skeleton className="h-12 rounded-md" />
                   <Skeleton className="h-12 rounded-md" />

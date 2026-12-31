@@ -83,7 +83,7 @@ function ToolRow({
           title="复制工具名"
           data-testid={`tool-copy-${tool.name}`}
         >
-          {copied ? <Check className="text-emerald-600" /> : <Copy />}
+          {copied ? <Check className="text-emerald-600 dark:text-emerald-400" /> : <Copy />}
         </Button>
       </div>
 

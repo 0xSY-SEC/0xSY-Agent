@@ -57,7 +57,11 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
             aria-label={`复制${title}示例`}
             data-testid={testId}
           >
-            {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
+            {copied ? (
+              <Check className="size-icon text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Copy className="size-icon" />
+            )}
             复制
           </Button>
         </div>

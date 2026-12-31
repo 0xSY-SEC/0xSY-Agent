@@ -224,7 +224,7 @@ function TaskActions({
         title="在日志中心查看该任务日志"
         aria-label="在日志中心查看该任务日志"
         data-testid={`task-log-center-link-${task.id}`}
-        className="inline-flex h-control-sm shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="inline-flex h-control-sm shrink-0 items-center justify-center gap-1 rounded-sm px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         <ExternalLink className="size-icon" aria-hidden="true" />
         任务日志
@@ -353,7 +353,7 @@ const TaskTableRow = React.memo(function TaskTableRow({
             {formatTaskUsage(task)}
           </span>
         </TableCell>
-        <TableCell className="sticky right-0 z-10 bg-background/95 px-3 py-3 text-right shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
+        <TableCell className="sticky right-0 z-10 border-l border-border bg-background px-3 py-3 text-right">
           <div className="flex items-center justify-end gap-2">
             <TaskActions
               task={task}
@@ -766,7 +766,7 @@ function TaskListTableInner({
               sortDir={sortDir}
               onToggle={() => toggleSort("usage")}
             />
-            <TableHead className="sticky right-0 z-20 h-control w-[176px] bg-background/95 px-3 text-right text-xs text-muted-foreground shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
+            <TableHead className="sticky right-0 z-20 h-control w-[176px] border-l border-border bg-background px-3 text-right text-xs text-muted-foreground">
               操作
             </TableHead>
           </TableRow>

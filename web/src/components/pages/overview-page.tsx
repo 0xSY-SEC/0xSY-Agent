@@ -80,7 +80,7 @@ function StatCard({
             data-testid={testId}
             className="rounded-sm outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-ring/60"
           >
-            {loading ? <Skeleton className="h-8 w-14" /> : value}
+            {loading ? <Skeleton className="h-control-sm w-14" /> : value}
           </AppLink>
         </CardTitle>
       </CardHeader>

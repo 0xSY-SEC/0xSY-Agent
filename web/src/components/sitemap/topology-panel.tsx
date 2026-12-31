@@ -500,7 +500,7 @@ function TopologyNodeDetail({
       aria-modal="true"
       aria-label={`节点详情：${node.label}`}
       tabIndex={-1}
-      className="absolute z-10 flex max-h-[48%] flex-col overflow-hidden rounded-xl border bg-background/95 shadow-lg backdrop-blur inset-x-2 top-auto bottom-2 @[640px]:inset-x-auto @[640px]:top-3 @[640px]:right-3 @[640px]:bottom-[140px] @[640px]:left-auto @[640px]:w-[320px] @[640px]:max-h-none @[640px]:max-w-[calc(100%-24px)]"
+      className="glass absolute z-10 flex max-h-[48%] flex-col overflow-hidden rounded-xl inset-x-2 top-auto bottom-2 @[640px]:inset-x-auto @[640px]:top-3 @[640px]:right-3 @[640px]:bottom-[140px] @[640px]:left-auto @[640px]:w-[320px] @[640px]:max-h-none @[640px]:max-w-[calc(100%-24px)]"
     >
       <div className="flex shrink-0 items-start gap-2 border-b px-3 py-3">
         <span className={cn("flex size-icon-lg shrink-0 items-center justify-center rounded-md border", meta.badge)}>
@@ -1001,7 +1001,7 @@ export function TopologyPanel({
   if (!sessionId) {
     body = (
       <div data-testid="topology-no-session" className="flex h-full w-full items-center justify-center p-4">
-        <div className="flex max-w-sm flex-col items-center gap-2 rounded-lg border bg-background/85 p-5 text-center shadow-sm">
+        <div className="glass flex max-w-sm flex-col items-center gap-2 rounded-lg p-5 text-center">
           <GripVertical className="size-icon-md shrink-0 text-muted-foreground/60" aria-hidden="true" />
           <p className="text-sm font-medium">请先打开一个会话</p>
           <p className="text-xs leading-relaxed text-muted-foreground">
@@ -1013,7 +1013,7 @@ export function TopologyPanel({
   } else if (state.loading && !topology) {
     body = (
       <div className="flex h-full w-full items-center justify-center p-4">
-        <div className="inline-flex items-center gap-2 rounded-full border bg-background/90 px-4 py-2 text-xs text-muted-foreground shadow-sm">
+        <div className="glass inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs text-muted-foreground">
           <Loader2 className="size-icon shrink-0 animate-spin" />
           正在加载网络拓扑…
         </div>
@@ -1022,10 +1022,7 @@ export function TopologyPanel({
   } else if (state.error && !topology) {
     body = (
       <div className="flex h-full w-full items-center justify-center p-4">
-        <div
-          data-testid="topology-error"
-          className="w-72 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg"
-        >
+        <div data-testid="topology-error" className="glass-strong w-72 space-y-2 rounded-xl p-4 text-center">
           <p className="text-xs font-medium text-destructive">网络拓扑加载失败</p>
           <p className="text-2xs break-all text-muted-foreground">{state.error}</p>
           <Button
@@ -1046,7 +1043,7 @@ export function TopologyPanel({
       <div className="flex h-full w-full items-center justify-center p-4">
         <div
           data-testid="topology-empty"
-          className="flex max-w-md flex-col items-center gap-2 rounded-lg border bg-background/85 p-5 text-center shadow-sm"
+          className="glass flex max-w-md flex-col items-center gap-2 rounded-lg p-5 text-center"
         >
           <Network className="size-icon-lg shrink-0 text-sky-500" aria-hidden="true" />
           <p className="text-sm font-medium">暂无网络拓扑</p>
@@ -1090,7 +1087,7 @@ export function TopologyPanel({
             data-testid="topology-flow-empty"
             className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4"
           >
-            <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-2 rounded-lg border bg-background/95 p-5 text-center shadow-sm">
+            <div className="glass pointer-events-auto flex max-w-sm flex-col items-center gap-2 rounded-lg p-5 text-center">
               <Network className="size-icon-md shrink-0 text-sky-500" aria-hidden="true" />
               <p className="text-sm font-medium">当前流程视图没有可展示的关系</p>
               <p className="text-xs leading-relaxed text-muted-foreground">
@@ -1111,7 +1108,7 @@ export function TopologyPanel({
         {baseNodes.length > 0 && visibleNodes.length === 0 ? (
           <div
             data-testid="topology-filter-empty"
-            className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-background/90 px-4 py-3 text-center text-xs text-muted-foreground shadow-sm"
+            className="glass pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-xl px-4 py-3 text-center text-xs text-muted-foreground"
           >
             当前类型筛选已隐藏全部节点
           </div>
@@ -1304,7 +1301,7 @@ export function TopologyPanel({
                 图例
               </button>
               {legendOpen ? (
-                <div className="absolute top-full right-0 z-20 mt-1 w-max max-w-[min(320px,calc(100cqw_-_24px))] rounded-xl border bg-background/95 p-2 shadow-lg backdrop-blur">
+                <div className="glass-strong absolute top-full right-0 z-20 mt-1 w-max max-w-[min(320px,calc(100cqw_-_24px))] rounded-xl p-2">
                   <TopologyLegend />
                 </div>
               ) : null}

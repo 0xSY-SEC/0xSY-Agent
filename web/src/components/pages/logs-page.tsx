@@ -956,7 +956,7 @@ export function LogsPage() {
               type="button"
               onClick={() => setKeywordInput("")}
               aria-label="清除关键词"
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded-xs p-1 text-muted-foreground hover:text-foreground"
             >
               <X className="size-icon" aria-hidden="true" />
             </button>
@@ -1023,7 +1023,7 @@ export function LogsPage() {
               size="sm"
               onClick={flushPendingLogs}
               data-testid="logs-pending-new-btn"
-              className="absolute top-2 left-1/2 z-20 h-control-sm -translate-x-1/2 gap-1 rounded-full px-3 text-xs shadow-md"
+              className="absolute top-2 left-1/2 z-20 h-control-sm -translate-x-1/2 gap-1 rounded-full px-3 text-xs"
             >
               <ChevronDown className="size-icon" aria-hidden="true" />有 {pendingNewLogs.length} 条新日志，点击查看
             </Button>

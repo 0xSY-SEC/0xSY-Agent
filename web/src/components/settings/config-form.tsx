@@ -2,6 +2,7 @@
 
 import {
   Brain,
+  Globe,
   ListRestart,
   Loader2,
   RotateCcw,
@@ -38,6 +39,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ApiError, getModelLimits } from "@/lib/api";
 import { type AppConfig, type ConfigPatch, RISK_GATE_LEVEL_OPTIONS, updateConfig } from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
+import { DEFAULT_RECON_BASE_URL } from "@/lib/recon";
 import type { ModelInfo } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
@@ -60,6 +62,7 @@ const RESTART_REQUIRED_LABELS: Record<string, string> = {
   browser_idle_timeout_ms: "浏览器空闲回收超时",
   browser_block_private: "内网地址拦截",
   log_retention_days: "日志保留天数",
+  recon_base_url: "Recon 服务地址",
 };
 
 const EMPTY_MODELS: ModelInfo[] = [];
@@ -930,6 +933,49 @@ export function ConfigForm({
             hint="指数退避后的单次重试最大等待毫秒数。"
             onChange={(value) => patchDraft("llm_retry_max_ms", value)}
           />
+        </CardContent>
+      </Card>
+
+      {/* 8. 0xSY Recon 同步 */}
+      <Card className="gap-0 py-0" data-testid="cfg-recon-card">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Globe className="size-icon text-muted-foreground" />
+            0xSY Recon 同步
+          </CardTitle>
+          <CardDescription>0xSY Recon 资产收集服务地址，用于在项目授权范围旁同步范围与资产</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
+          <div className="space-y-2 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-recon-base-url">Recon 服务地址</Label>
+              <span className="font-mono text-2xs text-muted-foreground/80">recon_base_url</span>
+            </div>
+            <Input
+              id="cfg-recon-base-url"
+              data-testid="cfg-recon-base-url"
+              type="url"
+              inputMode="url"
+              value={draft.recon_base_url}
+              placeholder={DEFAULT_RECON_BASE_URL}
+              aria-invalid={Boolean(errors.recon_base_url)}
+              aria-describedby={errors.recon_base_url ? "cfg-recon-base-url-error" : "cfg-recon-base-url-hint"}
+              autoComplete="off"
+              spellCheck={false}
+              className="font-mono text-xs md:text-sm"
+              onChange={(event) => patchDraft("recon_base_url", event.target.value)}
+            />
+            {errors.recon_base_url ? (
+              <p id="cfg-recon-base-url-error" role="alert" className="text-xs text-destructive">
+                {errors.recon_base_url}
+              </p>
+            ) : (
+              <p id="cfg-recon-base-url-hint" className="text-xs leading-relaxed text-muted-foreground">
+                默认 {DEFAULT_RECON_BASE_URL}；修改后点击「保存更改」写入 PUT /api/config，后续「从 0xSY Recon
+                同步」使用该地址访问 Recon 服务。
+              </p>
+            )}
+          </div>
         </CardContent>
       </Card>
 

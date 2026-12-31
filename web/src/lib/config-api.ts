@@ -2,6 +2,7 @@
 // Secrets such as `api_key` are never part of the returned model and are stripped on write.
 
 import { ApiError } from "./api";
+import { normalizeReconBaseUrl } from "./recon";
 import type { ModelLimitOverride } from "./types";
 import { isRecord } from "./utils";
 
@@ -84,6 +85,8 @@ export interface AppConfig {
   project_env_image: string;
   /** Auto-pause idle project containers after this many minutes (0 = never). */
   project_env_idle_minutes: number;
+  /** 0xSY Recon service base URL used by the project recon-sync endpoints. */
+  recon_base_url: string;
   /** Per-model context window / max output overrides (persisted in `settings.json`). */
   model_limits?: Record<string, ModelLimitOverride>;
 }
@@ -114,6 +117,7 @@ export const CONFIG_PATCH_KEYS = [
   "project_env_enabled",
   "project_env_image",
   "project_env_idle_minutes",
+  "recon_base_url",
 ] as const;
 
 export type ConfigPatchKey = (typeof CONFIG_PATCH_KEYS)[number];
@@ -220,6 +224,7 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     project_env_enabled: bool(data.project_env_enabled, true),
     project_env_image: str(data.project_env_image, "oxsy-agent/project-env").trim() || "oxsy-agent/project-env",
     project_env_idle_minutes: nonNegativeInt(data.project_env_idle_minutes) ?? 30,
+    recon_base_url: normalizeReconBaseUrl(data.recon_base_url),
     model_limits: normalizeModelLimits(data.model_limits),
   };
 }
@@ -236,7 +241,9 @@ export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
           ? normalizeModelLimits(source[key])
           : key === "risk_gate"
             ? normalizeRiskGateConfig(source[key])
-            : source[key];
+            : key === "recon_base_url" && typeof source[key] === "string"
+              ? source[key].trim()
+              : source[key];
     }
   }
   return body as ConfigPatch;

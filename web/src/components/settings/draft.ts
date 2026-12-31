@@ -8,6 +8,7 @@ import {
   RISK_GATE_LEVEL_OPTIONS,
   type RiskGateLevel,
 } from "@/lib/config-api";
+import { validateReconBaseUrl } from "@/lib/recon";
 import type { ModelLimitOverride } from "@/lib/types";
 
 export interface ConfigDraft {
@@ -35,6 +36,7 @@ export interface ConfigDraft {
   llm_retry_max_ms: string;
   llm_models_text: string;
   log_retention_days: string;
+  recon_base_url: string;
 }
 
 export const POSITIVE_INT_FIELDS = [
@@ -155,6 +157,7 @@ export function draftFromConfig(config: AppConfig): ConfigDraft {
     llm_retry_max_ms: String(config.llm_retry_max_ms),
     llm_models_text: config.llm_fallback_models.join(", "),
     log_retention_days: String(config.log_retention_days),
+    recon_base_url: config.recon_base_url,
   };
 }
 
@@ -287,6 +290,9 @@ export function mapBackendConfigErrorToFields(message: string): Partial<Record<s
     }
     return { risk_gate: `危险操作拦截配置无效：${trimmed}` };
   }
+  if (trimmed.includes("recon_base_url") || /recon/i.test(trimmed)) {
+    return { recon_base_url: `Recon 服务地址：${trimmed.replace(/^recon_base_url\s+/, "")}` };
+  }
 
   const knownKeys: string[] = [...Object.keys(NUMERIC_FIELD_LABELS), "model"];
   let bestKey: string | null = null;
@@ -338,6 +344,7 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (JSON.stringify(parseModelsText(draft.llm_models_text)) !== JSON.stringify(snapshot.llm_fallback_models)) {
     return true;
   }
+  if (draft.recon_base_url.trim() !== snapshot.recon_base_url.trim()) return true;
   return false;
 }
 
@@ -377,6 +384,8 @@ export function validateDraft(draft: ConfigDraft): Partial<Record<string, string
   if (retryBase !== null && retryMax !== null && retryBase > retryMax) {
     errors.llm_retry_base_ms = RETRY_INTERVAL_CROSS_ERROR;
   }
+  const reconBaseUrlError = validateReconBaseUrl(draft.recon_base_url);
+  if (reconBaseUrlError) errors.recon_base_url = reconBaseUrlError;
   if (model && Object.hasOwn(draft.model_limits, model)) {
     const override = draft.model_limits[model];
     if (
@@ -461,6 +470,11 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   const models = parseModelsText(draft.llm_models_text);
   if (JSON.stringify(models) !== JSON.stringify(snapshot.llm_fallback_models)) {
     patch.llm_fallback_models = models;
+  }
+
+  const reconBaseUrl = draft.recon_base_url.trim();
+  if (reconBaseUrl && reconBaseUrl !== snapshot.recon_base_url.trim()) {
+    patch.recon_base_url = reconBaseUrl;
   }
 
   return patch;

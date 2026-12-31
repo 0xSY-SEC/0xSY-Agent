@@ -52,7 +52,7 @@ export function getStoredWebToken(): string | null {
   if (typeof window === "undefined") return null;
   try {
     const value = window.sessionStorage.getItem(WEB_TOKEN_STORAGE_KEY);
-    return value && value.trim() ? value.trim() : null;
+    return value?.trim() ? value.trim() : null;
   } catch {
     return null;
   }
@@ -203,7 +203,7 @@ export function installWebAuthInterceptor(): () => void {
   try {
     const params = new URL(window.location.href).searchParams;
     const urlToken = params.get("token") ?? params.get("access_token");
-    if (urlToken && urlToken.trim()) {
+    if (urlToken?.trim()) {
       void loginWithToken(urlToken);
     }
   } catch {

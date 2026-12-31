@@ -18,6 +18,15 @@ import {
   type ProjectEnvLogs,
   type ProjectEnvState,
 } from "./projects";
+import {
+  buildReconSyncBody,
+  normalizeReconProjects,
+  normalizeReconSyncResult,
+  type ReconProject,
+  type ReconSyncMode,
+  type ReconSyncResult,
+  validateReconSyncRequest,
+} from "./recon";
 import { normalizeTopology } from "./topology";
 import type {
   AgentTask,
@@ -359,6 +368,48 @@ export async function deleteProject(
   });
   const data = await readJson<{ ok?: unknown }>(res);
   return { ok: data.ok !== false };
+}
+
+// ---------------------------------------------------------------------------
+// 0xSY Recon sync (GET /api/recon/projects, POST /api/projects/{id}/recon-sync)
+// ---------------------------------------------------------------------------
+
+/** List projects exposed by the 0xSY Recon service (502 when Recon is unreachable). */
+export async function listReconProjects(signal?: AbortSignal): Promise<ReconProject[]> {
+  const res = await request("/recon/projects", {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  return normalizeReconProjects(await readJson<unknown>(res));
+}
+
+export interface SyncProjectReconInput {
+  reconProjectId: string;
+  mode?: ReconSyncMode;
+  includeAssets?: boolean;
+}
+
+/** Sync one 0xSY Recon project into a project's scope (`POST /api/projects/{id}/recon-sync`). */
+export async function syncProjectRecon(
+  projectId: string,
+  input: SyncProjectReconInput,
+  signal?: AbortSignal,
+): Promise<ReconSyncResult> {
+  const validationError = validateReconSyncRequest({
+    projectId,
+    reconProjectId: input.reconProjectId,
+    mode: input.mode,
+  });
+  if (validationError) throw new ApiError(400, validationError);
+  const res = await request(`/projects/${encodeURIComponent(projectId.trim())}/recon-sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(buildReconSyncBody(input)),
+    cache: "no-store",
+    signal,
+  });
+  return normalizeReconSyncResult(await readJson<unknown>(res));
 }
 
 /**

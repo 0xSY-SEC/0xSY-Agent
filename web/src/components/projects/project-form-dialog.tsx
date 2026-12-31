@@ -1,10 +1,11 @@
 "use client";
 
-import { ChevronDown, CircleAlert, Loader2, Server, ShieldCheck, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, CircleAlert, Globe, Loader2, Server, ShieldCheck, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { ReconSyncDialog } from "@/components/projects/recon-sync-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -23,6 +24,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { getProjectEnvRuntimeStatus, type ProjectEnvRuntimeStatus } from "@/lib/config";
 import { normalizeScopePolicy, PROJECT_COLOR_TOKENS, projectColorHex, SCOPE_IPS_FIELD } from "@/lib/projects";
+import { type ReconSyncResult, reconSyncSummaryText } from "@/lib/recon";
 import type { ProjectInput, ProjectSummary, ScopePolicy, UpdateProjectInput } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
@@ -415,6 +417,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
   const [envStatusLoading, setEnvStatusLoading] = React.useState(false);
   const [envStatusError, setEnvStatusError] = React.useState<string | null>(null);
   const [envStatusNonce, setEnvStatusNonce] = React.useState(0);
+  const [reconOpen, setReconOpen] = React.useState(false);
+  const [reconNotice, setReconNotice] = React.useState<string | null>(null);
   const projectId = project?.id ?? null;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only reset the form when the dialog opens or the target project changes
@@ -427,6 +431,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
     setError(null);
     setEnvStatus(null);
     setEnvStatusError(null);
+    setReconOpen(false);
+    setReconNotice(null);
   }, [open, mode, projectId]);
 
   const isEdit = mode === "edit" && Boolean(project);
@@ -492,6 +498,17 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
 
   const updateScope = React.useCallback((patch: Partial<ScopeFormState>) => {
     setState((prev) => ({ ...prev, scope: { ...prev.scope, ...patch } }));
+  }, []);
+
+  const handleReconSynced = React.useCallback((result: ReconSyncResult) => {
+    if (result.scope) {
+      setState((prev) => ({ ...prev, scope: initialScopeFormState(result.scope) }));
+      setScopeOpen(true);
+      setScopeErrors({ domains: null, ips: null, cidrs: null });
+    }
+    setReconNotice(
+      `${reconSyncSummaryText(result)}。表单中的授权范围已刷新，同步结果已由后端保存；如还修改了项目名称、描述等其他字段，请点击「保存修改」。`,
+    );
   }, []);
 
   const scopeSummaryParts: string[] = [];
@@ -609,7 +626,10 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
       open={open}
       onOpenChange={(next) => {
         if (!next && submitting) return;
-        if (!next) setError(null);
+        if (!next) {
+          setError(null);
+          setReconOpen(false);
+        }
         onOpenChange(next);
       }}
     >
@@ -828,24 +848,42 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
             data-testid="project-scope-section"
           >
             <div className="rounded-lg border border-border/70 bg-muted/20">
-              <CollapsibleTrigger
-                type="button"
-                className="flex w-full items-center gap-2 rounded-lg px-3 py-3 text-left text-sm font-medium transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                data-testid="project-scope-toggle"
-              >
-                <ShieldCheck className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">授权范围（Scope）</span>
-                <span className="max-w-32 shrink-0 truncate text-2xs font-normal text-muted-foreground sm:max-w-48">
-                  {scopeSummaryText}
-                </span>
-                <ChevronDown
-                  className={cn(
-                    "size-icon shrink-0 text-muted-foreground transition-transform",
-                    scopeOpen && "rotate-180",
-                  )}
-                  aria-hidden="true"
-                />
-              </CollapsibleTrigger>
+              <div className="flex items-center gap-2 rounded-lg pr-2">
+                <CollapsibleTrigger
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-3 text-left text-sm font-medium transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  data-testid="project-scope-toggle"
+                >
+                  <ShieldCheck className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">授权范围（Scope）</span>
+                  <span className="max-w-32 shrink-0 truncate text-2xs font-normal text-muted-foreground sm:max-w-48">
+                    {scopeSummaryText}
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      "size-icon shrink-0 text-muted-foreground transition-transform",
+                      scopeOpen && "rotate-180",
+                    )}
+                    aria-hidden="true"
+                  />
+                </CollapsibleTrigger>
+                {isEdit ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-control-sm shrink-0 gap-1 px-2 text-2xs"
+                    onClick={() => setReconOpen(true)}
+                    aria-label="从 0xSY Recon 同步"
+                    title="从 0xSY Recon 同步"
+                    data-testid="project-recon-sync-open"
+                  >
+                    <Globe className="size-icon" aria-hidden="true" />
+                    <span className="hidden sm:inline">从 0xSY Recon 同步</span>
+                    <span className="sm:hidden">Recon 同步</span>
+                  </Button>
+                ) : null}
+              </div>
               <CollapsibleContent className="border-t border-border/60 px-3 pt-3 pb-3">
                 <div key={projectId ?? "new"} className="min-w-0 space-y-4">
                   <p className="text-2xs leading-relaxed text-muted-foreground">
@@ -858,6 +896,17 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                   >
                     这里填写的域名、单个 IP、IP 段会作为该项目的授权范围，用于授权范围检查。
                   </p>
+
+                  {reconNotice ? (
+                    <div
+                      className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-2xs leading-relaxed text-emerald-800 dark:text-emerald-200"
+                      role="status"
+                      data-testid="project-recon-sync-notice"
+                    >
+                      <CheckCircle2 className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+                      <span className="min-w-0 break-words">{reconNotice}</span>
+                    </div>
+                  ) : null}
 
                   <ScopeChipField
                     id="project-scope-domains"
@@ -987,6 +1036,14 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
           </DialogFooter>
         </form>
       </DialogContent>
+      {isEdit ? (
+        <ReconSyncDialog
+          open={reconOpen}
+          onOpenChange={setReconOpen}
+          project={project ?? null}
+          onSynced={handleReconSynced}
+        />
+      ) : null}
     </Dialog>
   );
 }

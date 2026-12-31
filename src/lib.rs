@@ -44,6 +44,7 @@ pub mod project_env;
 pub mod projects;
 pub mod prompts;
 pub mod providers;
+pub mod recon;
 pub mod scope;
 pub mod search;
 pub mod session;

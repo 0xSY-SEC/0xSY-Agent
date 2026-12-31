@@ -49,7 +49,7 @@ static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 29] = [
+pub const WHITELIST_KEYS: [&str; 30] = [
     "model",
     "provider",
     "permission_mode",
@@ -79,6 +79,7 @@ pub const WHITELIST_KEYS: [&str; 29] = [
     "project_env_enabled",
     "project_env_image",
     "project_env_idle_minutes",
+    "recon_base_url",
 ];
 
 /// 公共配置视图的字段集合（`config_json_has_all_keys_and_no_secrets` 校验）。
@@ -114,6 +115,7 @@ pub const CONFIG_JSON_FIELDS: &[&str] = &[
     "project_env_enabled",
     "project_env_image",
     "project_env_idle_minutes",
+    "recon_base_url",
 ];
 
 /// Public configuration view (never includes `api_key` or `base_url`).
@@ -155,6 +157,8 @@ pub struct ConfigJson {
     pub project_env_image: String,
     /// Idle minutes before auto-pausing a container (0 disables).
     pub project_env_idle_minutes: u64,
+    /// 0xSY Recon base URL used by the project/scope/asset sync proxy.
+    pub recon_base_url: String,
 }
 
 impl ConfigJson {
@@ -200,6 +204,7 @@ impl ConfigJson {
             project_env_enabled: cfg.project_env_enabled,
             project_env_image: cfg.project_env_image.clone(),
             project_env_idle_minutes: cfg.project_env_idle_minutes,
+            recon_base_url: cfg.recon_base_url.clone(),
         }
     }
 }
@@ -380,6 +385,14 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             .as_u64()
             .map(|v| json!(v))
             .ok_or_else(|| "project_env_idle_minutes must be a non-negative integer".to_string()),
+        "recon_base_url" => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| "recon_base_url must be an http(s) URL".to_string())?;
+            crate::config::normalize_recon_base_url(raw)
+                .map(|url| json!(url))
+                .map_err(|err| format!("recon_base_url {err}"))
+        }
         "auto_compact"
         | "microcompact"
         | "memory_auto_extract"
@@ -629,6 +642,14 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
             "project_env_idle_minutes" => {
                 if let Some(n) = value.as_u64() {
                     base.project_env_idle_minutes = n;
+                }
+            }
+            "recon_base_url" => {
+                if let Some(url) = value
+                    .as_str()
+                    .and_then(|raw| crate::config::normalize_recon_base_url(raw).ok())
+                {
+                    base.recon_base_url = url;
                 }
             }
             "llm_max_retries" => {
@@ -882,6 +903,11 @@ where
         .and_then(|raw| raw.parse::<u64>().ok())
     {
         map.insert("project_env_idle_minutes".into(), json!(v));
+    }
+    if let Some(raw) = get(&env, "OXSY_RECON_URL") {
+        if let Ok(url) = crate::config::normalize_recon_base_url(&raw) {
+            map.insert("recon_base_url".into(), json!(url));
+        }
     }
     if ["OXSY_RISK_GATE", "OXSY_RISK_GATE_LEVEL", "OXSY_RISK_GATE_EXEMPT_PATHS"]
         .iter()
@@ -1393,6 +1419,7 @@ mod tests {
         );
         assert_eq!(v["cwd"], dir.path().to_string_lossy().to_string());
         assert_eq!(v["log_retention_days"], 30);
+        assert_eq!(v["recon_base_url"], "http://127.0.0.1:18090");
     }
 
     #[test]
@@ -2601,6 +2628,7 @@ mod tests {
                         "project_env_enabled" => json!(true),
                         "project_env_image" => json!("oxsy-agent/project-env"),
                         "project_env_idle_minutes" => json!(30),
+                        "recon_base_url" => json!("http://127.0.0.1:18090"),
                         other => panic!("unhandled whitelist key {other}"),
                     };
                     patch.insert(key, value);
@@ -2713,6 +2741,66 @@ mod tests {
         assert!(!resolved.project_env_enabled);
         assert_eq!(resolved.project_env_image, "custom/image:v1");
         assert_eq!(resolved.project_env_idle_minutes, 7);
+    }
+
+    #[tokio::test]
+    async fn recon_base_url_settings_default_whitelist_validation_and_runtime_sync() {
+        let dir = TempDir::new("cfg-recon-url");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+
+        let (st, cfg) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{cfg}");
+        assert_eq!(cfg["recon_base_url"], "http://127.0.0.1:18090");
+
+        let (st, updated) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"recon_base_url":"  http://127.0.0.1:19090/ "}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["recon_base_url"], "http://127.0.0.1:19090");
+        assert_eq!(state.config_snapshot().recon_base_url, "http://127.0.0.1:19090");
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(stored["recon_base_url"], "http://127.0.0.1:19090");
+
+        let (st, roundtrip) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{roundtrip}");
+        assert_eq!(roundtrip["recon_base_url"], "http://127.0.0.1:19090");
+
+        for bad in [
+            json!({"recon_base_url": ""}),
+            json!({"recon_base_url": "ftp://127.0.0.1:18090"}),
+            json!({"recon_base_url": "not a url"}),
+            json!({"recon_base_url": "http://127.0.0.1:18090?x=1"}),
+            json!({"recon_base_url": 18090}),
+        ] {
+            let (st, err) = req(
+                &app,
+                "PUT",
+                "/api/config",
+                serde_json::to_string(&bad).unwrap().as_bytes(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        }
+
+        // Environment override is honored by the effective-config layer and validated.
+        let base = base_config(&dir);
+        let env_cfg = effective_config_with_env(&base, &settings_path, |name| {
+            (name == "OXSY_RECON_URL").then(|| " http://127.0.0.1:19999/ ".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.recon_base_url, "http://127.0.0.1:19999");
+        assert!(
+            effective_config_with_env(&base, &settings_path, |name| {
+                (name == "OXSY_RECON_URL").then(|| "ftp://invalid".to_string())
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test]

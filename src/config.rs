@@ -42,6 +42,8 @@ pub const DEFAULT_PROJECT_ENV_ENABLED: bool = true;
 pub const DEFAULT_PROJECT_ENV_IMAGE: &str = "oxsy-agent/project-env";
 /// Default idle minutes before a project container is auto-paused (0 disables).
 pub const DEFAULT_PROJECT_ENV_IDLE_MINUTES: u64 = 30;
+/// Default 0xSY Recon base URL used by the asset/scope sync API.
+pub const DEFAULT_RECON_BASE_URL: &str = "http://127.0.0.1:18090";
 
 /// Default reasoning effort (overridable through settings or `OXSY_REASONING_EFFORT`).
 pub const DEFAULT_REASONING_EFFORT: &str = "none";
@@ -377,6 +379,8 @@ pub struct FileSettings {
     pub project_env_image: Option<String>,
     /// 项目容器空闲自动暂停分钟数（默认 30，0 表示不自动暂停）。
     pub project_env_idle_minutes: Option<u64>,
+    /// 0xSY Recon 服务 base URL（默认 `http://127.0.0.1:18090`；`OXSY_RECON_URL` 覆盖）。
+    pub recon_base_url: Option<String>,
 }
 
 /// Nested `browser` object accepted alongside the flat `browser_*` settings keys.
@@ -575,6 +579,9 @@ pub struct Config {
     pub project_env_image: String,
     /// Idle minutes before auto-pausing a project container (default 30; 0 disables).
     pub project_env_idle_minutes: u64,
+    /// 0xSY Recon base URL for project/scope/asset sync (default `http://127.0.0.1:18090`;
+    /// overridden by `OXSY_RECON_URL` or settings `recon_base_url`).
+    pub recon_base_url: String,
 }
 
 
@@ -671,6 +678,7 @@ impl Default for Config {
             project_env_enabled: DEFAULT_PROJECT_ENV_ENABLED,
             project_env_image: DEFAULT_PROJECT_ENV_IMAGE.to_string(),
             project_env_idle_minutes: DEFAULT_PROJECT_ENV_IDLE_MINUTES,
+            recon_base_url: DEFAULT_RECON_BASE_URL.to_string(),
             base_url: None,
             api_key: None,
             openai_base_url: None,
@@ -1287,6 +1295,15 @@ impl Config {
             if let Some(minutes) = layer.project_env_idle_minutes {
                 cfg.project_env_idle_minutes = minutes;
             }
+            if let Some(url) = &layer.recon_base_url {
+                cfg.recon_base_url = normalize_recon_base_url(url).map_err(|_| {
+                    ConfigError::InvalidSetting {
+                        key: "recon_base_url",
+                        value: url.clone(),
+                        expected: "a non-empty http:// or https:// base URL",
+                    }
+                })?;
+            }
         }
 
         let env_str = |name: &str| env(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -1427,6 +1444,13 @@ impl Config {
             "a non-negative integer (minutes)",
         )? {
             cfg.project_env_idle_minutes = value;
+        }
+        if let Some(raw) = env_str("OXSY_RECON_URL") {
+            cfg.recon_base_url = normalize_recon_base_url(&raw).map_err(|_| ConfigError::InvalidEnv {
+                name: "OXSY_RECON_URL",
+                value: raw,
+                expected: "a non-empty http:// or https:// base URL",
+            })?;
         }
         if let Some(value) = parse_env_range(
             &env,
@@ -1821,8 +1845,40 @@ impl Config {
                 });
             }
         }
+        normalize_recon_base_url(&self.recon_base_url).map_err(|_| ConfigError::InvalidSetting {
+            key: "recon_base_url",
+            value: self.recon_base_url.clone(),
+            expected: "a non-empty http:// or https:// base URL",
+        })?;
         Ok(())
     }
+}
+
+/// Validate and normalize a 0xSY Recon base URL: must be a non-empty `http://` or `https://`
+/// URL without credentials, query or fragment. Trailing slashes are stripped so endpoint
+/// construction can safely join `/api/...` paths.
+pub fn normalize_recon_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("must be a non-empty http:// or https:// base URL without whitespace".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "must be a valid http:// or https:// base URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("must use http or https".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("must include a host".to_string());
+    }
+    if !parsed.username().is_empty() {
+        return Err("must not include credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("must not include a query string or fragment".to_string());
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 fn env_non_blank(name: &str) -> Option<String> {

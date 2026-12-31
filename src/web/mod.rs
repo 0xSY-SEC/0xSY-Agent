@@ -58,6 +58,7 @@ mod intercepts_api;
 mod logs_api;
 pub mod mcp_api;
 pub mod project_api;
+mod recon_api;
 pub(crate) mod runner;
 pub mod session_api;
 #[cfg(test)]
@@ -268,6 +269,8 @@ pub struct WebState {
     pub logs: Arc<crate::logs::LogStore>,
     /// Per-project container environment manager (Docker lifecycle, network rules, builds).
     pub project_env: Arc<crate::project_env::ProjectEnvManager>,
+    /// Injectable 0xSY Recon API client (default: reqwest client with a 5s timeout).
+    pub recon: Arc<dyn crate::recon::ReconClient>,
 }
 
 impl WebState {
@@ -344,6 +347,7 @@ impl WebState {
             )),
             logs: crate::logs::default_store(),
             project_env,
+            recon: Arc::new(crate::recon::HttpReconClient::new()),
         };
         // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
         // (idempotent; failures never block startup).
@@ -480,6 +484,12 @@ impl WebState {
     /// Replace the log center store (tests inject a temp-dir store).
     pub fn with_logs(mut self, logs: Arc<crate::logs::LogStore>) -> Self {
         self.logs = logs;
+        self
+    }
+
+    /// Replace the 0xSY Recon client (tests inject a fake without network access).
+    pub fn with_recon_client(mut self, recon: Arc<dyn crate::recon::ReconClient>) -> Self {
+        self.recon = recon;
         self
     }
 
@@ -1539,6 +1549,7 @@ fn build_app_router(state: Arc<WebState>) -> Router {
         .route("/api/health/live", axum::routing::get(|| async { "live" }))
         .merge(session_api::router())
         .merge(project_api::router())
+        .merge(recon_api::router())
         .merge(files_api::router())
         .merge(attachment_api::router())
         .merge(config_api::router())

@@ -58,7 +58,7 @@ pub fn router() -> Router<Arc<WebState>> {
         .route("/api/project-env/build/{task_id}", get(project_env_build_get))
 }
 
-fn validate_project_id(id: &str) -> Result<(), Response> {
+pub(crate) fn validate_project_id(id: &str) -> Result<(), Response> {
     let valid = !id.is_empty()
         && id.len() <= 200
         && id != "."

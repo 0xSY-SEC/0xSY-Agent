@@ -4,6 +4,7 @@
 
 ## 2026-12-31
 
+- 移除资产收集模块（后端 `src/assets`、7 个内置资产工具 `asset_query` / `domain_collect` / `company_query` / `domain_brute` / `host_collide` / `port_scan` / `due_diligence`、`/api/assets*` 接口、测绘平台 Key 设置与资产日志类别；前端 `/assets` 页面、组件、设置与日志类别；删除 `docs/plans/` 下 3 份相关施工方案文档）——资产收集后续另起项目。
 - 移除过时的 BUG文档.md 并清理仓库内引用。
 - 子 Agent 历史还原修复（`src/context/compact.rs`、`src/web/api.rs`、`src/agents/runtime.rs`）：microcompact 清理旧 `agent` 工具结果时保留列首身份 trailer（`agentId` / `<usage>` / worktree 路径与分支），报告正文仍清空、重复清理幂等，非 `agent` 工具结果与缩进报告行不会保留伪造身份；`GET /api/agents/{id}/transcript` 为无归属元数据的旧记录（及仅项目归属记录）增加安全回退——仅当请求会话自身持久化主记录中存在配对的 `agent` tool_result 且列首 `agentId` 精确匹配时放行，显式归属元数据与跨项目/跨会话仍严格校验。
 - 路径图跨域端点按真实 origin 分站（REGU-10，`src/sitemap/index.rs`）：端点（JS 提取与真实请求）一律按 `resolved_origin` / 请求 origin 归属真实 origin 站点，不再挂在页面站点下；`cross_origin` 字段保留但对已归属自身站点的端点为 `false`；端点详情仍保留来源 JS 与代码片段，跨站端点落到目标站点时继承来源页面站点的项目/会话归属。脚本节点仍挂在页面站点下（保留 `third_party`/`hide_third_party` 语义），脚本归属按时间修正为：同 tab 且不晚于脚本的 Document → 脚本自身 origin（若在本实例/会话作为 Document 访问过）→ 实例在脚本之前的最近 Document → 脚本自身 origin（无 tab、自身 origin 未作为 Document 采集且同实例访问过多个站点时仍有回退歧义，见设计文档 §16.2）。旧快照加载时 `normalize_endpoint_sites` 自动把旧版混在页面站点里的跨域端点迁到真实 origin 站点并继承项目/会话归属，幂等。新增/更新单测覆盖跨站脚本与端点隔离、乱序回填脚本归属、跨站端点重提取/清理/项目作用域与旧快照迁移；`cargo test --lib --bins --offline` 2088 lib + 6 bin 通过。同步 `docs/plans/路线图方案.md`、`docs/design/06-浏览器与流量.md`。

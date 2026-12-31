@@ -20,9 +20,8 @@
 | GET | `/ping` | 存活探针 |
 | GET | `/api/meta` | 平台元信息（模型目录、内置 Agent、权限模式、默认工作模式等） |
 | GET | `/api/model-limits` | 各模型的上下文窗口与输出上限 |
-| GET | `/api/config` | 当前生效配置；平台 Key（`fofa_key`、`quake_key`、`yingtu_key`、`shodan_key`、`fengniao_key`）只返回 `{configured, hint}`（末 4 位），不返回明文；`fengniao_key` 状态在未保存时反映 `FN_API_KEY`。含 `log_retention_days`、`asset_rate_per_sec`、`auto_add_dictionary` 等配置 |
-| PUT | `/api/config` | 更新配置（仅白名单字段，支持热更新；返回 `saved`、`runtime_updated`，需要重启时带 `restart_required` 列表）。平台 Key 传字符串保存/替换、传空字符串清除；`log_retention_days` / `asset_rate_per_sec` 为正整数，`auto_add_dictionary` 为布尔值。首次保存自动创建 `settings.json` 并保留已有其他配置项，保存后立即生效 |
-| POST | `/api/config/providers/{provider}/test` | 用当前生效的 Key 测试平台连通性，`provider` 取 `fofa`/`quake`/`yingtu`/`shodan`/`fengniao`（`fengniao` 未保存 `fengniao_key` 时回退 `FN_API_KEY`）；返回 `{ok, latency_ms, error}`，未知 provider `404` |
+| GET | `/api/config` | 当前生效配置；含 `log_retention_days` 等配置 |
+| PUT | `/api/config` | 更新配置（仅白名单字段，支持热更新；返回 `saved`、`runtime_updated`，需要重启时带 `restart_required` 列表）。`log_retention_days` 为正整数。首次保存自动创建 `settings.json` 并保留已有其他配置项，保存后立即生效 |
 
 ### 危险操作拦截闸门配置
 
@@ -46,75 +45,6 @@
 
 `permission_request` 事件字段**无变化**（`request_id`、`tool_name`、`reason`、`summary`、`expires_at_ms`）。闸门触发的请求 `reason` 形如「危险操作（高风险）：递归强制删除（-r -f），目标：/work/project/build」；其 `allow_session` 记忆的键为 `bash:risk:<level>:<category>:<target>`（例如 `bash:risk:high:delete:/work/project/build`），因此「本会话允许」只放开同级别、同类别、同目标的操作。网络类 bash 命令（`curl`、`wget`、`http`、`nc`、`ssh` 等）的会话键自本批次起形如 `bash:curl GET example.com`（方法 + 主机），对一条 `GET` 选择「本会话允许」后，`-X DELETE` 或更换目标主机仍会再次询问。
 
-### 平台 Key 配置
-
-`GET /api/config` 与 `PUT /api/config` 支持五个 Key 字段：`fofa_key`、`quake_key`、`yingtu_key`、`shodan_key`、`fengniao_key`。
-
-- 读取：`GET`（以及 `PUT` 响应）对这五项只返回 `{"configured": bool, "hint": "末 4 位"}`，绝不返回明文；未设置时 `hint` 为 `""`。`fengniao_key` 的状态反映实际生效凭证（保存的值优先，未保存时回退 `FN_API_KEY`）。
-- 保存：`PUT` 请求体传字符串（去掉首尾空白），非空表示保存/替换，`""` 表示清除；非字符串或含控制字符返回 `400`，错误信息不回显传入值。写入 `~/.0xsy/settings.json`：文件或父目录不存在时自动创建，已存在时保留其他配置项，原子写入；保存后立即生效，无需重启。受现有访问令牌保护。
-- 测试连接：`POST /api/config/providers/{provider}/test`（无请求体），`provider` 为 `fofa`、`quake`、`yingtu`、`shodan`、`fengniao`。用当前生效的 Key 发送一次最小查询，返回 `200`：
-
-```json
-{ "ok": true, "latency_ms": 123, "error": null }
-```
-
-失败时 `ok=false`、`error` 为已脱敏（不含 Key、查询参数与风鸟完整 URL）的错误说明；未配置 Key 时不发请求并返回 `ok=false` 的提示；未知 `provider` 返回 `404`。
-
-`GET /api/assets/providers/status` 的 `providers` 列表包含 `fofa`、`quake`、`yingtu`、`shodan`、`fengniao` 五项，结构为 `{key, label, configured, config_error}`；其中 `fengniao` 的 `configured` 按「配置文件保存的 `fengniao_key` 优先，未设置时回退 `FN_API_KEY`」判断。
-
-## 资产
-
-资产数据层按项目/会话归属隔离。资产节点（`AssetNode`）字段：`id`（u64）、`kind`、`value`、`label`、`attributes`、`project_id`、`session_id`、`first_seen`、`last_seen`、`sources`（`[{source, detail, queried_at, summary}]`）。`kind` 取值：`domain`、`subdomain`、`ip`、`port_service`、`certificate`、`company`、`person`、`endpoint`、`virtual_host`、`due_diligence_report`。列表类接口的归属过滤语义一致：`unassigned=true` 只取 `project_id=null` 的记录且优先于 `project_id`。
-
-### 资产列表、导出、状态与实时流
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/assets` | 资产列表（按 `last_seen` 倒序）。Query：`kind`（上述枚举，非法 400）、`project_id`、`session_id`、`unassigned`（布尔）、`q`（`value`/`label` 子串，不区分大小写）、`offset`（≥0，默认 0）、`limit`（默认 100，钳制 1–1000）。返回 `{assets, total, offset, limit, has_more}` |
-| DELETE | `/api/assets` | 清空资产：必须带 `project_id`、`session_id` 或 `all=true`（否则 400）；`all=true` 不能与 `project_id`/`session_id` 同用（400）；未知 `project_id` 或非法 `session_id` 返回 400。返回 `{ok:true, deleted:N}`，并广播 SSE `clear` |
-| GET | `/api/assets/summary` | 资产数量统计。Query：`project_id`、`session_id`、`unassigned`。返回 `{ok:true, total, by_kind}` |
-| GET | `/api/assets/stream` | 资产变更 SSE 流。Query 过滤同列表（`project_id`、`session_id`、`unassigned`、`kind`）。`data` 为 JSON：`{"type":"asset","action":"hello"\|"new"\|"update"\|"delete"\|"clear","asset":{...}?}`；服务端按归属/类型过滤事件与重同步快照，广播滞后时先发 `clear` 再分块推送匹配的 `update` |
-| GET | `/api/assets/{id}` | 单个资产节点及来源记录。`id` 须为无符号整数（否则 400）；可选 `project_id`、`session_id`、`unassigned` 归属范围，范围外与不存在同样返回 `404 asset not found` |
-| GET | `/api/assets/providers/status` | 测绘平台 Key 配置状态：返回 `{providers:[{key,label,configured,config_error}]}`，固定包含 `fofa`、`quake`、`yingtu`、`shodan`、`fengniao`；不返回任何 Key 明文或长度细节 |
-| GET | `/api/assets/export` | 导出资产。Query：`format=json\|csv`（默认 `json`，其他值 400）、`project_id`、`session_id`、`unassigned`、`kind`、`q`；`project_id`、`session_id`、`unassigned=true` 至少提供一个（否则 400）。JSON 返回附件 `assets-export-<ms>.json`，内容 `{ok, format:"json", exported_at, exported_at_iso, scope:{project_id,session_id,unassigned,kind}, total, assets}`；CSV 返回附件 `assets-export-<ms>.csv`，列为 `资产类型,标识值,来源,首次发现时间,最后确认时间`（RFC 4180 转义，UTC ISO-8601 时间） |
-
-### 资产采集任务
-
-启动类接口立即返回任务快照：`{id, status, progress:{done,total,percent,message}, domain, error, created_at, updated_at}`；`status` 为 `pending` / `running` / `completed` / `failed` / `cancelled`。尽调任务在需要选择企业时额外带 `candidates:[{name,entid}]`（`status="failed"`），一键全量收集任务额外带 `steps:[{name,label,status,round,started_at,finished_at,result_count,error,details}]`。
-
-所有采集/查询/取消接口都必须提供 `project_id` 和/或 `session_id`（否则 400）：创建时 `project_id` 必须存在（400），`session_id` 必须格式合法（400），两者同时提供时会话必须属于该项目（否则 403）；只带 `session_id` 时会校验会话存在（400）并继承其所属项目。查询/取消时未知或越权任务返回 `404 task not found`。任务持久化在 `<session_dir>/asset_collect_tasks.json`（最多保留 200 条），服务重启后未完成任务标记为 `failed`，`error` 与 `progress.message` 为 `服务重启，任务中断`。采集速率由 `asset_rate_per_sec` / `OXSY_ASSET_RATE_PER_SEC` 决定，字典自动写入由 `auto_add_dictionary` 决定。
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/api/assets/collect/domain` | 启动域名收集任务。JSON 体 `{domain (必填, 纯域名), sources?: string[], status_probe?: bool=true, whois?: bool=true, project_id?, session_id?}`。返回任务快照；单任务测绘平台查询预算 100 次，用尽后任务失败并提示需用户确认 |
-| GET | `/api/assets/collect/domain/{task_id}` | 查询域名收集任务快照。Query：`project_id` / `session_id` 归属校验（至少一个） |
-| POST | `/api/assets/collect/domain/{task_id}/cancel` | 请求取消域名收集任务（同一归属校验）；返回任务快照，终态任务原样返回 |
-| POST | `/api/assets/collect/full` | 一键全量收集。JSON 体 `{project_id (必填), targets?: string[], steps?: object, rate_per_sec?: number, concurrency?: int, timeout_ms?: int}`。`targets` 最多 1000 项（域名 / IP / CIDR），不传时使用项目授权范围（域名、单个 IP、CIDR）作为目标，无目标返回 400；`steps` 为各步骤开关（布尔，默认 true），可用短名 `sources` / `dictionary` / `brute` / `resolve` / `port_scan` / `certificate` / `js` 或对应全名 `source_query` / `dictionary_extraction` / `domain_brute` / `address_resolution` / `port_scan` / `certificate_query` / `js_endpoint_extraction`，未知键 400；`rate_per_sec` 可省略，省略时取 `asset_rate_per_sec` / `OXSY_ASSET_RATE_PER_SEC` 配置值；`concurrency` 1–32 默认 4；`timeout_ms` 1000–120000 默认 8000。返回带 `steps` 的任务快照；七个步骤依次为「来源查询、字典提取、域名爆破、地址解析、端口扫描、证书查询、JS 接口提取」，证书步骤发现新域名时最多再补充两轮来源/爆破/解析/扫描/证书查询 |
-| GET | `/api/assets/collect/full/{task_id}` | 查询一键全量收集任务快照（含 `steps`）。Query：`project_id` / `session_id` 归属校验（该任务以 `project_id` 归属，通常传 `project_id`） |
-| POST | `/api/assets/collect/full/{task_id}/cancel` | 请求取消一键全量收集任务；返回任务快照，终态任务原样返回（未开始步骤置为 `skipped`） |
-| POST | `/api/assets/brute/domain` | 启动域名爆破任务。JSON 体 `{domain (必填), words?: string[] (≤200 项，每项 ≤200 字符), sources?: string[] (≤16 项，枚举 `roots`/`suffixes`/`permute`/`company`/`builtin`/`words`), status_probe?: bool=true, max_candidates?: int (1–5000，默认 300), project_id?, session_id?}`。返回任务快照 |
-| GET | `/api/assets/brute/domain/{task_id}` | 查询域名爆破任务快照（`project_id` / `session_id` 归属校验，至少一个） |
-| POST | `/api/assets/brute/domain/{task_id}/cancel` | 取消域名爆破任务；返回任务快照 |
-| POST | `/api/assets/collide/host` | 启动 HOST 碰撞任务。JSON 体 `{targets (必填 string[]), hosts?: string[], ports?: int[] (1–65535，默认 80/443), paths?: string[] (默认 /、/admin、/login、/api), max_requests?: int (1–2000，默认 600), timeout_ms?: int (1000–120000，默认 8000), project_id?, session_id?}`。返回任务快照 |
-| GET | `/api/assets/collide/host/{task_id}` | 查询 HOST 碰撞任务快照（`project_id` / `session_id` 归属校验，至少一个） |
-| POST | `/api/assets/collide/host/{task_id}/cancel` | 取消 HOST 碰撞任务；返回任务快照 |
-| POST | `/api/assets/scan/port` | 启动端口扫描任务（naabu）。JSON 体 `{mode (必填: import\|verify\|both), targets?: string[]\|string (≤1024 项；域名/IP/CIDR), ports?: string (如 "80,443,1000-2000"), max_hosts?: int (1–1024，默认 256), verify_out_of_scope?: bool=false, project_id?, session_id?}`。`verify_out_of_scope=true` 必须同时带请求头 `X-Asset-Confirm-Out-Of-Scope: true`（或 `1`），否则 400（该确认不能由模型/程序自行声明，每次启动都要重新确认）。返回任务快照；任务进度与取消复用 `GET/POST /api/assets/collect/domain/{task_id}[/cancel]`，无独立任务路径 |
-| POST | `/api/assets/due-diligence` | 启动企业尽调任务。JSON 体 `{company (必填，中文企业名，≤100 字符且无控制字符), entid?: string (≤128 字符，仅 `[A-Za-z0-9._-]`), max_queries?: int (1–100，默认 50), project_id?, session_id?}`。凭证（`fengniao_key` 优先，未保存回退 `FN_API_KEY`）未配置时返回 400 且不创建任务；未传 `entid` 时接口最多等待 10 秒完成企业搜索再返回快照，多候选时快照 `status="failed"`、`error` 提示选择并附 `candidates`，用户选定后用 `entid` 重新启动；单任务查询预算默认 50 次 |
-| GET | `/api/assets/due-diligence/tasks/{task_id}` | 查询尽调任务快照（`project_id` / `session_id` 归属校验，至少一个）；多候选任务快照含 `candidates` |
-| POST | `/api/assets/due-diligence/tasks/{task_id}/cancel` | 取消尽调任务；返回任务快照 |
-| GET | `/api/assets/due-diligence/{report_id}` | 读取尽调报告：`report_id` 可为报告 UUID 或数字资产 id；必须带 `project_id` / `session_id` / `unassigned=true` 之一（否则 400），范围外或不存在返回 `404 due diligence report not found`。返回报告 JSON，并补充 `ok:true`、`asset_id`、`project_id`、`session_id`、`markdown` |
-| GET | `/api/assets/due-diligence/{report_id}/export` | 导出尽调报告 Markdown（同上的归属范围要求）。成功返回 `text/markdown; charset=utf-8` 附件 `due-diligence-<report_id>.md`；不存在/越权 404，报告缺少 Markdown 时 500 |
-
-### 爆破字典
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/assets/dictionary` | 查询字典词条。Query：`scope`（`all` 默认 / `global` / `project`；`scope=project` 时 `project_id` 必填）、`project_id`（提供时必须为已知项目）、`q`（子串过滤）、`offset`（默认 0）、`limit`（默认 100，上限 1000）。返回 `{items, total, offset, limit}`，词条含 `word`、`count`、`first_seen`、`last_seen`、`scope`（`global`/`project`）、`sources:[{project_id?, channel, domain}]` |
-| POST | `/api/assets/dictionary` | 手动添加词条。JSON 体 `{project_id?, words (string 或 string[]，必填)}`：字符串按 `,`、空格、换行、Tab、`;`、`；` 拆分，数组最多 2000 项；空词条 400；提供 `project_id` 写入项目字典（须为已知项目），否则写全局字典。返回 `{ok:true, added, updated, scope:"project"\|"global", project_id, total, items:[DictionaryEntry]}` |
-| DELETE | `/api/assets/dictionary` | 删除词条。Query 或 JSON 体（body 可选）支持 `project_id`、`all`（布尔，必须提供 `project_id` 或 `all=true`，否则 400）、`word` / `words`（可选，仅删除指定词；不传则清空该范围）；返回 `{ok:true, deleted}`。`all=true` 时按指定词或清空全局及所有项目字典 |
-| GET | `/api/assets/dictionary/extractions` | 查询字典提取记录。Query：`project_id`（可选，提供时校验项目存在）、`offset`（默认 0）、`limit`（默认 100，上限 1000）。返回 `{items, total, offset, limit}`；记录字段 `id`、`time`、`project_id`、`channel`、`root_domain`、`domains_processed`、`new_words`、`existing_words`、`auto_added`、`words:[{word, domains, is_new}]` |
-| GET | `/api/assets/dictionary/export` | 导出字典为纯文本（每行一个词）。Query：`scope`（`all` 默认 / `global` / `project`；`scope=project` 时 `project_id` 必填）、`project_id`。返回 `text/plain; charset=utf-8` 附件，文件名分别为 `dictionary-global.txt`、`dictionary-project-<id>.txt` 或 `dictionary-all.txt` |
-
 ## 项目
 
 | 方法 | 路径 | 说明 |
@@ -126,7 +56,7 @@
 | DELETE | `/api/projects/{id}` | 删除项目（force 转为未归属，purge 物理删除；`purge=true` 另外删除仅归属该项目的子 Agent 对话记录、无会话的后台命令记录与项目用量条目，响应 `data` 增加 `transcripts`/`tasks`/`usage` 计数，非 purge 时为 0）；同时尽力清理该项目的容器环境（容器、网络、iptables 规则与启用记录，清理失败只记日志不影响删除响应） |
 | POST | `/api/projects/{id}/sessions` | 在项目下创建会话（mode 为 src 或 red_team） |
 
-项目授权范围 `scope` 的字段：`domains`（域名 / Origin 字符串数组）、`exclude_domains`（排除域名，优先于 `domains`）、`cidrs`（IP/CIDR 数组）、`ips`（单个 IP 数组，与 CIDR 分开保存）、`ports`（端口数组）与 `allow_ip_direct`（是否允许裸 IP 直连，默认 false）。单 IP 字段 `ips` 也会同步写入资产库作为 `project_scope` 来源的 IP 资产，并作为一键全量收集的默认目标之一。
+项目授权范围 `scope` 的字段：`domains`（域名 / Origin 字符串数组）、`exclude_domains`（排除域名，优先于 `domains`）、`cidrs`（IP/CIDR 数组）、`ips`（单个 IP 数组，与 CIDR 分开保存）、`ports`（端口数组）与 `allow_ip_direct`（是否允许裸 IP 直连，默认 false）。
 
 ### 项目容器环境
 
@@ -285,11 +215,11 @@
 
 ## 日志
 
-日志中心记录四类事件：`asset`（资产收集：来源查询、平台原始返回、字典提取、任务步骤与任务生命周期）、`pentest`（工具调用、授权范围拒绝、危险操作拦截、审批）、`model`（模型调用 Token 用量与耗时，不保存模型完整正文）、`system`（服务启停、后台任务、浏览器启动失败）。日志写入前自动遮盖请求头、敏感参数名（含五个平台 Key 字段名）、URL 查询参数与常见令牌（保留前 4 位 + `****`）。
+日志中心记录三类事件：`pentest`（工具调用、授权范围拒绝、危险操作拦截、审批）、`model`（模型调用 Token 用量与耗时，不保存模型完整正文）、`system`（服务启停、后台任务、浏览器启动失败）。日志写入前自动遮盖请求头、敏感参数名、URL 查询参数与常见令牌（保留前 4 位 + `****`）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/logs` | 查询列表。参数：`project_id`、`session_id`、`task_id`、`category`（`asset`/`pentest`/`model`/`system`）、`level`（`debug`/`info`/`warn`/`error`）、`event`、`q`（大小写不敏感匹配 `message` 与 `detail`）、`since`、`until`（毫秒时间戳，含边界）、`offset`、`limit`（默认 100，上限 1000）。返回 `{items, total, offset, limit, has_more}`，按时间倒序；每条记录含 `id`、`time`、`category`、`level`、`event`、`message`、`project_id`、`session_id`、`task_id`、`detail` |
+| GET | `/api/logs` | 查询列表。参数：`project_id`、`session_id`、`task_id`、`category`（`pentest`/`model`/`system`）、`level`（`debug`/`info`/`warn`/`error`）、`event`、`q`（大小写不敏感匹配 `message` 与 `detail`）、`since`、`until`（毫秒时间戳，含边界）、`offset`、`limit`（默认 100，上限 1000）。返回 `{items, total, offset, limit, has_more}`，按时间倒序；每条记录含 `id`、`time`、`category`、`level`、`event`、`message`、`project_id`、`session_id`、`task_id`、`detail` |
 | GET | `/api/logs/facets` | 返回 `{categories, levels, events}`；支持与列表相同的筛选参数 |
 | GET | `/api/logs/export` | 按当前筛选条件导出 JSONL 文件流（`Content-Type: application/x-ndjson; charset=utf-8`，`Content-Disposition: attachment; filename="logs-YYYY-MM-DD-HHMMSS.jsonl"`），导出前再次遮盖敏感信息 |
 | DELETE | `/api/logs` | 清空日志：必须带 `project_id`、`session_id` 或 `all=true`（否则 `400`）；`all=true` 不能与项目/会话同用；返回 `{ok, deleted}` |

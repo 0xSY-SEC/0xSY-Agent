@@ -33,8 +33,7 @@
 | **HTTP 抓包与重放** | 浏览器、`web_fetch`、`bash` 的流量统一入库；SSE 实时流；Repeater 双引擎；批量路径探测；HAR / cURL / Python 导出 |
 | **漏洞库与证据沉淀** | AI 通过 `traffic_annotate` 自动写入类型、结论、Payload、**可直接粘贴到 Burp 重放的 PoC**，按项目隔离 |
 | **JS 路径路线图与攻击面测绘** | 自动从打包 JS 提取隐藏接口；`js_analyze` 提取端点、框架指纹、掩码凭据与配置；`recon` 子 Agent 五阶段测绘 |
-| **资产收集与测绘平台** | 域名收集、域名爆破、HOST 碰撞、端口扫描、企业信息查询、一键全量收集与尽调报告；支持 FOFA / Quake / 鹰图 / Shodan 与风鸟 Key，资产按项目/会话隔离入库 |
-| **日志中心与审计** | 资产收集、渗透测试、模型调用、系统运行四类日志统一落盘，敏感信息自动遮盖，支持筛选、实时流与 JSONL 导出 |
+| **日志中心与审计** | 渗透测试、模型调用、系统运行三类日志统一落盘，敏感信息自动遮盖，支持筛选、实时流与 JSONL 导出 |
 | **护栏与可干预** | 项目授权范围硬门、SRC 非破坏红线、权限确认卡片、危险操作确认（删除/移动/覆盖等）、人机接管、Token 用量账本 |
 
 ## 核心能力
@@ -92,14 +91,9 @@
 - **JS 情报**：`js_analyze` 识别框架指纹、掩码凭据、配置对象与子域名，并自动补抓 webpack / Vite 的懒加载 chunk。
 - **三视图工作台**：路径图面板提供「网站路径 / 网络拓扑 / JS 情报」三个视图，可拖动、可停靠。
 
-### 资产收集与测绘
-
-- **多源资产入库**：`domain_collect` / `domain_brute` / `host_collide` / `port_scan` / `company_query` / `due_diligence` 与 `asset_query` 覆盖域名、子域名、IP、端口服务、证书、企业、人员、接口、虚拟主机与尽调报告，资产按项目/会话归属隔离。
-- **测绘平台 Key**：在 `/settings/` 的「测绘平台」面板或 `PUT /api/config` 配置 FOFA、360 Quake、鹰图（Hunter）、Shodan 与风鸟 API Key，保存后立即生效；风鸟也可通过 `FN_API_KEY` 提供，`/assets/` 页面提供一键全量收集、单任务入口、字典管理与任务取消。
-
 ### 日志中心
 
-- **四类日志**：资产收集、渗透测试、模型调用、系统运行日志写入 `<OXSY_HOME>/logs/`，`/logs/` 支持条件筛选、事件详情、SSE 实时流与 JSONL 导出；写入前自动遮盖请求头、敏感参数与令牌，默认保留 30 天（`log_retention_days`）。
+- **三类日志**：渗透测试、模型调用、系统运行日志写入 `<OXSY_HOME>/logs/`，`/logs/` 支持条件筛选、事件详情、SSE 实时流与 JSONL 导出；写入前自动遮盖请求头、敏感参数与令牌，默认保留 30 天（`log_retention_days`）。
 
 ### 平台闭环
 
@@ -109,7 +103,7 @@
 - **多源搜索与抓取**：`web_search` 聚合 6 个源（3 个免 Key），带熔断与域名防截胡；`web_fetch` 多级抓取瀑布，含 GitHub / X / arXiv / 公众号专用解析。
 - **MCP**：stdio 与 Streamable HTTP 双传输，支持 Tools / Resources / Prompts，工具列表变更自动热更新。
 - **Token 用量账本**：按模型、项目、会话、Agent、来源逐次记录，`/usage/` 看板与 CSV 导出。
-- **项目化工作区**：会话、流量、资产、漏洞、站点地图、任务、日志与记忆按项目隔离。
+- **项目化工作区**：会话、流量、漏洞、站点地图、任务、日志与记忆按项目隔离。
 
 ## 界面预览
 
@@ -140,7 +134,7 @@ flowchart LR
     S --> L["Agent 循环<br/>规划 · 工具编排 · 权限"]
     L <--> P["模型层<br/>Anthropic 兼容 · OpenAI 兼容"]
     L <--> X["上下文<br/>提示词 · 压缩 · 记忆 · Skill"]
-    L <--> T["工具层<br/>32 个内置工具 · MCP"]
+    L <--> T["工具层<br/>25 个内置工具 · MCP"]
     T --> B["浏览器池 → Python Sidecar → Chrome 多标签页"]
     T --> R["流量库 → 站点地图 → 漏洞库"]
     L <--> N["子 Agent 运行时"]
@@ -154,7 +148,7 @@ flowchart LR
 
 全部内置工具的参数细节见 [内置工具参考](./docs/参考/内置工具参考.md)，HTTP 接口见 [API 参考](./docs/参考/API参考.md)。
 
-当前 32 个内置工具（固定顺序，新增只追加末尾）：`bash`、`read`、`write`、`edit`、`glob`、`grep`、`agent`、`skill`、`task_output`、`task_stop`、`send_message`、`browser`、`traffic_query`、`traffic_get`、`traffic_replay`、`memory`、`web_search`、`web_fetch`、`site_map`、`traffic_annotate`、`update_plan`、`update_topology`、`blackboard`、`coverage`、`js_analyze`、`asset_query`、`domain_collect`、`company_query`、`domain_brute`、`host_collide`、`port_scan`、`due_diligence`。
+当前 25 个内置工具（固定顺序，新增只追加末尾）：`bash`、`read`、`write`、`edit`、`glob`、`grep`、`agent`、`skill`、`task_output`、`task_stop`、`send_message`、`browser`、`traffic_query`、`traffic_get`、`traffic_replay`、`memory`、`web_search`、`web_fetch`、`site_map`、`traffic_annotate`、`update_plan`、`update_topology`、`blackboard`、`coverage`、`js_analyze`。
 
 ## 快速上手
 
@@ -253,7 +247,6 @@ flowchart LR
 | `/` | 概览 | 当前项目范围、会话、任务与用量摘要 |
 | `/chat/` | 对话 | 思维链、工具调用链、子 Agent、内嵌流量面板、上下文占用、路径路线图浮窗、权限确认与危险操作确认卡片 |
 | `/traffic/` | 流量 | 抓包表格与实时流、Repeater、HAR / cURL / Python 导出、WebSocket 帧、发给 Agent 分析 |
-| `/assets/` | 资产 | 域名 / 子域名 / IP / 证书 / 企业 / 接口等资产看板、一键全量收集、域名收集 / 爆破 / HOST 碰撞 / 端口扫描 / 尽调任务与爆破字典管理 |
 | `/vulns/` | 漏洞库 | 实时看板、分面计数、证据与 PoC 详情、关联流量跳转 |
 | `/projects/` | 项目 | 项目管理与授权范围编辑器（域名、排除域名、单个 IP、CIDR、端口） |
 | `/files/` | 文件 | 项目工作目录只读浏览与预览 |
@@ -261,8 +254,8 @@ flowchart LR
 | `/usage/` | 用量 | Token 用量 KPI、每日趋势、多维分组、CSV 导出 |
 | `/mcp/` | MCP | MCP 服务器管理与重连 |
 | `/agents/` `/skills/` `/tools/` | 定义 | 查看子 Agent、Skill 与已注册工具 |
-| `/logs/` | 日志 | 资产 / 渗透 / 模型 / 系统四类日志的筛选、详情、实时流与导出 |
-| `/settings/` | 设置 | 模型、推理、权限、压缩、浏览器与测绘平台 Key 等运行参数 |
+| `/logs/` | 日志 | 渗透 / 模型 / 系统三类日志的筛选、详情、实时流与导出 |
+| `/settings/` | 设置 | 模型、推理、权限、压缩、浏览器等运行参数 |
 
 ## 安全边界与护栏
 

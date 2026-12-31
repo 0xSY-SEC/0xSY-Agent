@@ -2777,6 +2777,20 @@ mod tests {
             json!({"recon_base_url": "not a url"}),
             json!({"recon_base_url": "http://127.0.0.1:18090?x=1"}),
             json!({"recon_base_url": 18090}),
+            json!({"recon_base_url": "http://:pw@127.0.0.1:18090"}),
+            json!({"recon_base_url": "http://user@host"}),
+            json!({"recon_base_url": "http://user:pw@host"}),
+            json!({"recon_base_url": "http://@127.0.0.1:18090"}),
+            json!({"recon_base_url": "http://169.254.169.254:18090"}),
+            json!({"recon_base_url": "http://100.100.100.200:18090"}),
+            json!({"recon_base_url": "http://[fd00:ec2::254]:18090"}),
+            json!({"recon_base_url": "http://[fe80::1]:18090"}),
+            json!({"recon_base_url": "http://0.0.0.0:18090"}),
+            json!({"recon_base_url": "http://[::]:18090"}),
+            json!({"recon_base_url": "http://224.0.0.1:18090"}),
+            json!({"recon_base_url": "http://[ff02::1]:18090"}),
+            json!({"recon_base_url": "http://metadata.google.internal:18090"}),
+            json!({"recon_base_url": "http://metadata:18090"}),
         ] {
             let (st, err) = req(
                 &app,
@@ -2786,6 +2800,37 @@ mod tests {
             )
             .await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        }
+
+        // Rejected credentials / blocked targets were never persisted or echoed back.
+        let (st, after_bad) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{after_bad}");
+        assert_eq!(after_bad["recon_base_url"], "http://127.0.0.1:19090");
+        let rendered = after_bad.to_string();
+        assert!(!rendered.contains("pw@"), "{rendered}");
+        assert!(!rendered.contains("user@"), "{rendered}");
+        assert!(!rendered.contains("169.254.169.254"), "{rendered}");
+
+        // Loopback and RFC1918 / ULA intranet targets remain allowed for Recon.
+        for allowed in [
+            "http://127.0.0.1:18090",
+            "http://[::1]:18090",
+            "http://10.0.0.5:18090",
+            "http://172.16.0.5:18090",
+            "http://192.168.1.20:18090",
+            "http://[fc00::1]:18090",
+            "http://localhost:18090",
+        ] {
+            let body = json!({"recon_base_url": allowed});
+            let (st, resp) = req(
+                &app,
+                "PUT",
+                "/api/config",
+                serde_json::to_string(&body).unwrap().as_bytes(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{allowed}: {resp}");
+            assert_eq!(resp["recon_base_url"], allowed);
         }
 
         // Environment override is honored by the effective-config layer and validated.
@@ -2798,6 +2843,19 @@ mod tests {
         assert!(
             effective_config_with_env(&base, &settings_path, |name| {
                 (name == "OXSY_RECON_URL").then(|| "ftp://invalid".to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            effective_config_with_env(&base, &settings_path, |name| {
+                (name == "OXSY_RECON_URL").then(|| "http://:pw@127.0.0.1:18090".to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            effective_config_with_env(&base, &settings_path, |name| {
+                (name == "OXSY_RECON_URL")
+                    .then(|| "http://169.254.169.254:18090".to_string())
             })
             .is_err()
         );

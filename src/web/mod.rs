@@ -347,7 +347,10 @@ impl WebState {
             )),
             logs: crate::logs::default_store(),
             project_env,
-            recon: Arc::new(crate::recon::HttpReconClient::new()),
+            recon: Arc::new(
+                crate::recon::HttpReconClient::new()
+                    .expect("failed to initialize recon HTTP client"),
+            ),
         };
         // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
         // (idempotent; failures never block startup).

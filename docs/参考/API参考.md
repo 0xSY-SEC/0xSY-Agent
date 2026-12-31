@@ -20,8 +20,8 @@
 | GET | `/ping` | 存活探针 |
 | GET | `/api/meta` | 平台元信息（模型目录、内置 Agent、权限模式、默认工作模式等） |
 | GET | `/api/model-limits` | 各模型的上下文窗口与输出上限 |
-| GET | `/api/config` | 当前生效配置；含 `log_retention_days` 等配置 |
-| PUT | `/api/config` | 更新配置（仅白名单字段，支持热更新；返回 `saved`、`runtime_updated`，需要重启时带 `restart_required` 列表）。`log_retention_days` 为正整数。首次保存自动创建 `settings.json` 并保留已有其他配置项，保存后立即生效 |
+| GET | `/api/config` | 当前生效配置；含 `log_retention_days`、`recon_base_url` 等配置（不回显凭据） |
+| PUT | `/api/config` | 更新配置（仅白名单字段，支持热更新；返回 `saved`、`runtime_updated`，需要重启时带 `restart_required` 列表）。`log_retention_days` 为正整数；`recon_base_url` 须为无凭据、无 query/fragment 且非云元数据/链路本地/未指定/多播地址的 http(s) 基址（见《配置参考》）。首次保存自动创建 `settings.json` 并保留已有其他配置项，保存后立即生效 |
 
 ### 危险操作拦截闸门配置
 
@@ -94,6 +94,59 @@
 | GET | `/api/project-env/status` | 全局容器环境状态（无参数），返回 `{"docker_available": bool, "reason": string\|null, "image": string, "image_built": bool, "enabled_projects": number}`；Docker 不可用或镜像未构建时 `reason` 给出原因，始终返回 200 |
 | POST | `/api/project-env/build` | 触发基础镜像 `docker build`（无请求体）。成功返回 202 Accepted 与构建任务对象 `{"task_id","status":"running","output":[],"error":null,"started_at_ms","finished_at_ms":null}`；Docker 不可用 409 `Unavailable`；已有构建在运行 409 `BuildInProgress`；Dockerfile 缺失 404 `MissingDockerfile`；其他错误 500。构建在后台执行，结果通过任务查询获取 |
 | GET | `/api/project-env/build/{task_id}` | 查询基础镜像构建任务，返回 `{"task_id","status":"running"\|"succeeded"\|"failed","output":[string],"error":string\|null,"started_at_ms","finished_at_ms":u64\|null}`；`output` 保留最后最多 200 行；未知或被新构建替换的 task_id 返回 404 `build task not found: <task_id>`。构建任务仅保存在内存中（服务重启后丢失），只保留最近一次构建 |
+
+## 0xSY Recon 同步
+
+后端通过 `recon_base_url`（默认 `http://127.0.0.1:18090`，可由 `OXSY_RECON_URL` 覆盖）代理 0xSY Recon 的项目、Scope 与资产同步。每次请求前都会重新校验 `recon_base_url`：允许 loopback 与 RFC1918/ULA 内网地址，拒绝带凭据、query/fragment、链路本地/云元数据/未指定/多播地址及 `metadata.google.internal` / `metadata` 主机名；配置非法时返回 `400` 且不发起上游请求。上游响应正文上限 8 MiB，单次同步（scope + 资产分页）整体 deadline 60 秒；非 2xx 仅返回固定文案 `recon returned HTTP <status>`，2xx 解析失败固定为 `invalid JSON response from recon`，上游响应正文不会回显到错误或日志。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/recon/projects` | 代理 Recon `GET /api/projects` 并归一化为 `{"projects":[{"id","name"}]}`。配置非法 400；不可达/超时/非 2xx/解析失败 502 `{"error":"recon unreachable: ..."}` |
+| POST | `/api/projects/{id}/recon-sync` | 拉取 Recon 指定项目的 scope（可选并入资产），按 `mode` 合并/替换目标项目的 `domains`/`ips`/`cidrs` 并持久化。未知目标项目 404；参数/配置非法 400；空 `replace` 保护 409；Recon 失败/超时 502 |
+
+`POST /api/projects/{id}/recon-sync` 请求体：
+
+```json
+{
+  "recon_project_id": "recon-project-id",
+  "mode": "merge",
+  "include_assets": false,
+  "include_private_ips": false,
+  "allow_empty_scope": false
+}
+```
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `recon_project_id` | string | 必填 | Recon 项目 id（≤200 字符，允许字母数字与 `-_.:`，不能含空白/控制字符） |
+| `mode` | `"merge"` \| `"replace"` | `"merge"` | `merge` 与现有 `domains`/`ips`/`cidrs` 取并集；`replace` 仅替换这三项，保留 `exclude_domains`/`ports`/`allow_ip_direct` |
+| `include_assets` | bool | `false` | 缺省只同步 Recon 声明的 `scope`；显式 `true` 才拉取资产（仅 `domain`/`subdomain`/`ip`，按 `/api/sync/scope` 的 `counts.by_kind` 跳过数量为 0 的 kind；2000 条/页、整体最多 50 页） |
+| `include_private_ips` | bool | `false` | `include_assets=true` 时是否把资产中的 RFC1918（`10/8`、`172.16/12`、`192.168/16`）与 ULA（`fc00::/7`）IP 并入 `scope.ips`；默认排除并计入 `ip_counts.private_excluded` |
+| `allow_empty_scope` | bool | `false` | 显式允许 `replace` 把 `domains`/`ips`/`cidrs` 全部清空（会解除授权范围硬门，慎用）。缺省时若 `replace` 的结果三项全空返回 409 且不修改项目 |
+
+**资产 IP 过滤**：`include_assets=true` 时，资产 IP 中 loopback（`127.0.0.0/8`、`::1`）、link-local（`169.254.0.0/16`、`fe80::/10`）、云元数据（`100.100.100.200`、`fd00:ec2::254`）、未指定（`0.0.0.0/8`、`::`）与多播（`224.0.0.0/4`、`ff00::/8`）始终排除并计入 `ip_counts.unsafe_excluded`；RFC1918/ULA 在 `include_private_ips=false` 时排除并计入 `ip_counts.private_excluded`；公开 IP 计入 `ip_counts.public` 并正常并入。被过滤的 IP 写入 `skipped_invalid`（`field: "scope.ips"`，`reason` 说明 private/unsafe），同时计入 `skipped_invalid_total`。
+
+响应（200）：
+
+```json
+{
+  "ok": true,
+  "recon_project": {"id": "...", "name": "..."},
+  "mode": "merge",
+  "synced": {"domains": 0, "ips": 0, "cidrs": 0},
+  "ip_counts": {"public": 0, "private_excluded": 0, "unsafe_excluded": 0},
+  "over_limit": [{"field": "scope.domains", "count": 12}],
+  "skipped_invalid": [{"field": "scope.ips", "value": "...", "reason": "..."}],
+  "skipped_invalid_total": 0,
+  "scope": {"domains": [], "exclude_domains": [], "cidrs": [], "ips": [], "ports": [], "allow_ip_direct": false}
+}
+```
+
+- `synced`：本次 Recon 输入中最终进入对应 scope 字段的有效唯一条目数（含与现有 scope 重复但已存在的条目）。
+- `ip_counts`：仅统计 `include_assets=true` 时的资产 IP：`public` 为并入的公开 IP 数，`private_excluded` / `unsafe_excluded` 为因私网策略/不安全地址被排除的数量。
+- `over_limit`：达到单字段条目上限（`domains`/`ips` 各 200 条）而未能并入的**合法**条目，按字段聚合为 `{field, count}`；`field` 为 `scope.domains` / `scope.ips`（`cidrs` 无条数上限）。这些条目不计入 `skipped_invalid` / `skipped_invalid_total`。
+- `skipped_invalid`：真正校验失败或被过滤的条目对象数组 `{field, value, reason}`，`field` 为 `scope.domains` / `scope.ips` / `scope.cidrs`；响应最多返回前 200 条，`skipped_invalid_total` 为截断前的真实总数。
+- 空 `replace`：若 `mode="replace"` 且结果 `domains`/`ips`/`cidrs` 全空（`allow_empty_scope` 非 `true`），返回 `409 {"error":"Recon 项目 scope/资产为空，替换会清空授权范围，已中止"}`，项目保持不变。
 
 ## 会话
 

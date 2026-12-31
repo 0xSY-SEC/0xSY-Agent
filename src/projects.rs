@@ -604,43 +604,76 @@ impl ProjectStore {
         Ok(project)
     }
 
-    /// Update the provided fields of an existing project. Existing sessions keep their own
-    /// `SessionMeta.cwd`; changing a project's cwd only affects sessions created afterwards.
-    pub fn update(&self, id: &str, patch: &ProjectPatch) -> Result<Project, ProjectError> {
-        Self::validate_patch(patch)?;
+    /// Atomically read-modify-write a project under the store write lock.
+    ///
+    /// The closure receives the current project read inside the same critical section that
+    /// persists the result, and returns `(updated_project, caller_value)`. The resulting
+    /// project is validated, normalized (an empty scope becomes `None`) and persisted before
+    /// the lock is released, so concurrent sync / manual edits cannot lose each other's
+    /// updates. Returning `Err` from the closure aborts without modifying or persisting.
+    pub fn modify_project<R, F>(&self, id: &str, f: F) -> Result<(Project, R), ProjectError>
+    where
+        F: FnOnce(&Project) -> Result<(Project, R), ProjectError>,
+    {
         let _guard = self.lock_write();
         let mut projects = self.projects.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(index) = projects.iter().position(|project| project.id == id) else {
             return Err(ProjectError::NotFound(format!("project not found: {id}")));
         };
-        let mut updated = projects[index].clone();
-        if let Some(name) = &patch.name {
-            updated.name = validate_name(name)?;
+        let current = projects[index].clone();
+        let (mut updated, value) = f(&current)?;
+        // Identity/lifecycle fields are owned by the store, not by modification closures.
+        updated.id = current.id.clone();
+        updated.is_default = current.is_default;
+        updated.created_at_ms = current.created_at_ms;
+        validate_name(&updated.name)?;
+        validate_description(&updated.description)?;
+        updated.color = validate_color(updated.color.as_deref())?;
+        if !updated.cwd.trim().is_empty() {
+            validate_cwd(&updated.cwd)?;
         }
-        if let Some(description) = &patch.description {
-            updated.description = validate_description(description)?;
-        }
-        if let Some(color) = &patch.color {
-            updated.color = validate_color(color.as_deref())?;
-        }
-        if let Some(cwd) = &patch.cwd {
-            // Explicit blank / null cwd resets the project to the server default cwd.
-            updated.cwd = if cwd.trim().is_empty() {
-                String::new()
-            } else {
-                validate_cwd(cwd)?
-            };
-        }
-        if let Some(scope) = &patch.scope {
+        if let Some(scope) = &updated.scope {
             validate_scope(scope)?;
-            // An empty policy object (e.g. `{"domains": [], "cidrs": []}`) clears the scope.
-            updated.scope = normalize_scope(Some(scope));
         }
-        updated.updated_at_ms = now_unix_ms().max(projects[index].updated_at_ms);
+        updated.scope = normalize_scope(updated.scope.as_ref());
+        updated.updated_at_ms = now_unix_ms().max(current.updated_at_ms);
         let mut next = projects.clone();
         next[index] = updated.clone();
         self.persist(&next)?;
         *projects = next;
+        Ok((updated, value))
+    }
+
+    /// Update the provided fields of an existing project. Existing sessions keep their own
+    /// `SessionMeta.cwd`; changing a project's cwd only affects sessions created afterwards.
+    pub fn update(&self, id: &str, patch: &ProjectPatch) -> Result<Project, ProjectError> {
+        Self::validate_patch(patch)?;
+        let (updated, ()) = self.modify_project(id, |current| {
+            let mut updated = current.clone();
+            if let Some(name) = &patch.name {
+                updated.name = validate_name(name)?;
+            }
+            if let Some(description) = &patch.description {
+                updated.description = validate_description(description)?;
+            }
+            if let Some(color) = &patch.color {
+                updated.color = validate_color(color.as_deref())?;
+            }
+            if let Some(cwd) = &patch.cwd {
+                // Explicit blank / null cwd resets the project to the server default cwd.
+                updated.cwd = if cwd.trim().is_empty() {
+                    String::new()
+                } else {
+                    validate_cwd(cwd)?
+                };
+            }
+            if let Some(scope) = &patch.scope {
+                validate_scope(scope)?;
+                // An empty policy object (e.g. `{"domains": [], "cidrs": []}`) clears the scope.
+                updated.scope = normalize_scope(Some(scope));
+            }
+            Ok((updated, ()))
+        })?;
         Ok(updated)
     }
 
@@ -1470,5 +1503,66 @@ mod tests {
         let persisted = std::fs::read_to_string(session_dir.join(PROJECTS_FILE_NAME)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&persisted).unwrap();
         assert_eq!(parsed["projects"][0]["scope"]["domains"][0], "example.com");
+    }
+
+    #[test]
+    fn modify_project_serializes_with_update_under_write_lock() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+
+        let dir = TempDir::new("projects-modify-lock");
+        let (_session_dir, store) = make_store(&dir);
+        let project = store.create(&input("Lock target", dir.path())).unwrap();
+        let store = Arc::new(store);
+        let barrier = Arc::new(Barrier::new(2));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (updated_tx, updated_rx) = mpsc::channel();
+
+        let modify_store = Arc::clone(&store);
+        let modify_id = project.id.clone();
+        let modify_barrier = Arc::clone(&barrier);
+        let modify = std::thread::spawn(move || {
+            modify_store
+                .modify_project(&modify_id, |current| {
+                    started_tx.send(()).unwrap();
+                    modify_barrier.wait();
+                    release_rx.recv().unwrap();
+                    let mut updated = current.clone();
+                    updated.description = "from-modify".into();
+                    let mut scope = current.scope.clone().unwrap_or_default();
+                    scope.domains.push("modify.example.com".into());
+                    updated.scope = Some(scope);
+                    Ok((updated, ()))
+                })
+                .unwrap()
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        barrier.wait();
+
+        let patch_store = Arc::clone(&store);
+        let patch_id = project.id.clone();
+        let patch = std::thread::spawn(move || {
+            let result = patch_store.update(
+                &patch_id,
+                &ProjectPatch { description: Some("from-patch".into()), ..Default::default() },
+            );
+            updated_tx.send(result).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            updated_rx.try_recv().is_err(),
+            "PATCH update must block while modify_project holds the store write lock"
+        );
+        release_tx.send(()).unwrap();
+        let (modified, ()) = modify.join().unwrap();
+        let patched = updated_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        patch.join().unwrap();
+        assert_eq!(modified.description, "from-modify");
+        assert_eq!(patched.description, "from-patch");
+        let final_project = store.get(&project.id).unwrap();
+        assert_eq!(final_project.description, "from-patch");
+        let domains = final_project.scope.unwrap().domains;
+        assert!(domains.contains(&"modify.example.com".to_string()), "{domains:?}");
     }
 }

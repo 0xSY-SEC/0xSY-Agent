@@ -33,6 +33,7 @@
 | **HTTP 抓包与重放** | 浏览器、`web_fetch`、`bash` 的流量统一入库；SSE 实时流；Repeater 双引擎；批量路径探测；HAR / cURL / Python 导出 |
 | **漏洞库与证据沉淀** | AI 通过 `traffic_annotate` 自动写入类型、结论、Payload、**可直接粘贴到 Burp 重放的 PoC**，按项目隔离 |
 | **JS 路径路线图与攻击面测绘** | 自动从打包 JS 提取隐藏接口；`js_analyze` 提取端点、框架指纹、掩码凭据与配置；`recon` 子 Agent 五阶段测绘 |
+| **0xSY Recon 同步** | 从 0xSY Recon 拉取项目授权范围（可选并入资产），`merge`/`replace` 同步到项目 Scope；默认只同步声明 scope，过滤不安全/私网资产 IP，空 `replace` 保护授权硬门 |
 | **日志中心与审计** | 渗透测试、模型调用、系统运行三类日志统一落盘，敏感信息自动遮盖，支持筛选、实时流与 JSONL 导出 |
 | **护栏与可干预** | 项目授权范围硬门、SRC 非破坏红线、权限确认卡片、危险操作确认（删除/移动/覆盖等）、人机接管、Token 用量账本 |
 
@@ -90,6 +91,12 @@
 - **端点提取**：扫描字符串字面量与 `fetch` / `axios` 调用点，模板字符串归一为 `{param}`，自动剥离静态资源。
 - **JS 情报**：`js_analyze` 识别框架指纹、掩码凭据、配置对象与子域名，并自动补抓 webpack / Vite 的懒加载 chunk。
 - **三视图工作台**：路径图面板提供「网站路径 / 网络拓扑 / JS 情报」三个视图，可拖动、可停靠。
+
+### 0xSY Recon 同步
+
+- **项目页入口**：在 `/projects/` 项目设置中使用「Recon 同步」选择 0xSY Recon 项目并同步授权范围（`GET /api/recon/projects` 列出 Recon 项目，`POST /api/projects/{id}/recon-sync` 执行同步）。
+- **默认只同步声明 Scope**：`include_assets` 缺省 `false`；显式 `true` 才把 Recon 的 `domain` / `subdomain` / `ip` 资产并入项目。资产 IP 始终排除 loopback / link-local / 云元数据 / 未指定 / 多播地址，RFC1918 / ULA 私网需 `include_private_ips=true` 才纳入，并通过 `ip_counts`、`over_limit`、`skipped_invalid` 报告。
+- **硬门与配置保护**：`mode:"replace"` 若会清空 `domains` / `ips` / `cidrs` 返回 409 且不修改项目（除非显式 `allow_empty_scope:true`）；`recon_base_url` 默认 `http://127.0.0.1:18090`（`OXSY_RECON_URL` 覆盖），允许 loopback / 内网 Recon，拒绝带凭据或云元数据 / 链路本地 / 多播地址，并在每次请求前重新校验。详细契约见 [API 参考](./docs/参考/API参考.md#0xsy-recon-同步) 与 [配置参考](./docs/参考/配置参考.md#0xsy-recon-同步配置)。
 
 ### 日志中心
 
@@ -248,7 +255,7 @@ flowchart LR
 | `/chat/` | 对话 | 思维链、工具调用链、子 Agent、内嵌流量面板、上下文占用、路径路线图浮窗、权限确认与危险操作确认卡片 |
 | `/traffic/` | 流量 | 抓包表格与实时流、Repeater、HAR / cURL / Python 导出、WebSocket 帧、发给 Agent 分析 |
 | `/vulns/` | 漏洞库 | 实时看板、分面计数、证据与 PoC 详情、关联流量跳转 |
-| `/projects/` | 项目 | 项目管理与授权范围编辑器（域名、排除域名、单个 IP、CIDR、端口） |
+| `/projects/` | 项目 | 项目管理与授权范围编辑器（域名、排除域名、单个 IP、CIDR、端口）、0xSY Recon 同步入口 |
 | `/files/` | 文件 | 项目工作目录只读浏览与预览 |
 | `/tasks/` | 任务 | 跨会话的子 Agent 与后台命令看板、实时日志 |
 | `/usage/` | 用量 | Token 用量 KPI、每日趋势、多维分组、CSV 导出 |

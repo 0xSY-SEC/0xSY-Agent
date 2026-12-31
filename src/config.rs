@@ -706,10 +706,18 @@ impl fmt::Display for ConfigError {
                 write!(f, "invalid settings file {}: {message}", path.display())
             }
             ConfigError::InvalidEnv { name, value, expected } => {
-                write!(f, "invalid value for {name}: {value:?} (expected {expected})")
+                if *name == "OXSY_RECON_URL" {
+                    write!(f, "invalid value for {name} (expected {expected})")
+                } else {
+                    write!(f, "invalid value for {name}: {value:?} (expected {expected})")
+                }
             }
             ConfigError::InvalidSetting { key, value, expected } => {
-                write!(f, "invalid value for {key}: {value:?} (expected {expected})")
+                if *key == "recon_base_url" {
+                    write!(f, "invalid value for {key} (expected {expected})")
+                } else {
+                    write!(f, "invalid value for {key}: {value:?} (expected {expected})")
+                }
             }
         }
     }
@@ -1854,9 +1862,38 @@ impl Config {
     }
 }
 
+/// Whether a Recon base URL IP literal is in a blocked link-local / metadata / unspecified /
+/// multicast range. Loopback and RFC1918 / ULA intranet addresses stay allowed because Recon is
+/// commonly deployed on the same host or LAN.
+fn recon_url_ip_blocked(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(_) => ip,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            (octets[0] == 169 && octets[1] == 254)
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+                || octets[0] == 0
+                || (224..=239).contains(&octets[0])
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6 == Ipv6Addr::UNSPECIFIED
+                || (first & 0xffc0) == 0xfe80
+                || (first & 0xff00) == 0xff00
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
 /// Validate and normalize a 0xSY Recon base URL: must be a non-empty `http://` or `https://`
-/// URL without credentials, query or fragment. Trailing slashes are stripped so endpoint
-/// construction can safely join `/api/...` paths.
+/// URL without credentials, query or fragment, and must not target link-local / cloud
+/// metadata / unspecified / multicast addresses or metadata hostnames. Loopback and RFC1918 /
+/// ULA intranet addresses are allowed. Trailing slashes are stripped so endpoint construction
+/// can safely join `/api/...` paths.
 pub fn normalize_recon_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1872,8 +1909,32 @@ pub fn normalize_recon_base_url(raw: &str) -> Result<String, String> {
     if parsed.host_str().is_none() {
         return Err("must include a host".to_string());
     }
-    if !parsed.username().is_empty() {
+    // Reject any credentials, including an empty username with a password (`http://:pw@host`)
+    // and a bare `@` in the authority (`http://@host`).
+    let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if !parsed.username().is_empty()
+        || parsed.password().is_some_and(|password| !password.is_empty())
+        || authority.contains('@')
+    {
         return Err("must not include credentials".to_string());
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(normalized_host.as_str(), "metadata.google.internal" | "metadata") {
+        return Err("must not target cloud metadata hostnames".to_string());
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) if recon_url_ip_blocked(std::net::IpAddr::V4(ip)) => {
+            return Err("must not target link-local, metadata, unspecified or multicast addresses".to_string());
+        }
+        Some(url::Host::Ipv6(ip)) if recon_url_ip_blocked(std::net::IpAddr::V6(ip)) => {
+            return Err("must not target link-local, metadata, unspecified or multicast addresses".to_string());
+        }
+        _ => {}
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("must not include a query string or fragment".to_string());

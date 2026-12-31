@@ -16,7 +16,6 @@
 //! The model-facing result is a compact JSON summary (<= 8 KiB target) that never contains
 //! raw secret values.
 
-use crate::assets::{AssetDraft, AssetKind, AssetSource, AssetSourceRecord, now_unix_ms};
 use crate::blackboard::{self, Blackboard, BlackboardKind, BlackboardPost};
 use crate::browser::policy::{BrowserPolicyConfig, canonicalize_url};
 use crate::browser::{BrowserPool, resolve_pool_for_tool_scoped};
@@ -67,7 +66,7 @@ const ACTIONS: &[&str] = &[
     "chunks",
     "favicon_hash",
     // Batch entry-page mode: fetch each entry page, then its referenced JS bundles, analyze
-    // them, and write results to both the sitemap and the asset data layer.
+    // them, and write endpoints to the sitemap plus intel to blackboard/topology.
     "batch",
 ];
 
@@ -851,117 +850,7 @@ impl Tool for JsAnalyzeTool {
             }
         }
 
-        // 9b. Persist extracted endpoints / domains / IPs to the asset data layer.
-        let mut assets_written = 0usize;
-        if args.persist && !cancelled {
-            let asset_store = pool.assets_store();
-            let mut written_ids: HashSet<u64> = HashSet::new();
-            let now = now_unix_ms();
-            for (script, report) in &per_script {
-                let origin_host = host_of(&script.origin).trim().to_ascii_lowercase();
-                for ep in report.endpoints.iter().filter(|e| !e.asset) {
-                    let value = if ep.resolved_url.starts_with("http://")
-                        || ep.resolved_url.starts_with("https://")
-                    {
-                        ep.resolved_url.clone()
-                    } else if !script.origin.trim().is_empty() && ep.path.starts_with('/') {
-                        format!("{}{}", script.origin.trim_end_matches('/'), ep.path)
-                    } else if !ep.path.trim().is_empty() {
-                        ep.path.clone()
-                    } else {
-                        continue;
-                    };
-                    let mut attrs = Map::new();
-                    attrs.insert("path".to_string(), json!(ep.path));
-                    if let Some(method) = ep.method.as_deref().filter(|m| !m.trim().is_empty()) {
-                        attrs.insert("method".to_string(), json!(method));
-                    }
-                    if !ep.category_tag.trim().is_empty() {
-                        attrs.insert("category_tag".to_string(), json!(ep.category_tag));
-                    }
-                    if !ep.confidence.trim().is_empty() {
-                        attrs.insert("confidence".to_string(), json!(ep.confidence));
-                    }
-                    attrs.insert("script_url".to_string(), json!(script.url));
-                    if !ep.param_hints.is_empty() {
-                        attrs.insert("param_hints".to_string(), json!(ep.param_hints));
-                    }
-                    let draft = AssetDraft::new(
-                        AssetKind::Endpoint,
-                        value,
-                        AssetSourceRecord {
-                            source: AssetSource::JsAnalysis,
-                            detail: Some(script.url.clone()),
-                            queried_at: now,
-                            summary: format!("js_analyze endpoint {}", ep.path),
-                        },
-                    )
-                    .with_owner(project_id.clone(), session_id.clone())
-                    .with_attributes(attrs);
-                    if let Some(node) = asset_store.upsert(draft) {
-                        written_ids.insert(node.id);
-                    }
-                }
-                for d in &report.domains {
-                    let host = d.host.trim().trim_end_matches('.').to_ascii_lowercase();
-                    if host.is_empty() {
-                        continue;
-                    }
-                    let kind = if !origin_host.is_empty() && host == origin_host {
-                        AssetKind::Domain
-                    } else {
-                        AssetKind::Subdomain
-                    };
-                    let mut attrs = Map::new();
-                    attrs.insert("in_scope".to_string(), json!(d.in_scope));
-                    if !d.source.trim().is_empty() {
-                        attrs.insert("source".to_string(), json!(d.source));
-                    }
-                    let draft = AssetDraft::new(
-                        kind,
-                        host,
-                        AssetSourceRecord {
-                            source: AssetSource::JsAnalysis,
-                            detail: Some(script.url.clone()),
-                            queried_at: now,
-                            summary: format!("js_analyze domain {}", d.host),
-                        },
-                    )
-                    .with_owner(project_id.clone(), session_id.clone())
-                    .with_attributes(attrs);
-                    if let Some(node) = asset_store.upsert(draft) {
-                        written_ids.insert(node.id);
-                    }
-                }
-            }
-            for ip in &merged.ips {
-                if ip.ip.trim().is_empty() {
-                    continue;
-                }
-                let mut attrs = Map::new();
-                attrs.insert("in_scope".to_string(), json!(ip.in_scope));
-                attrs.insert("private".to_string(), json!(ip.private));
-                if !ip.script_url.trim().is_empty() {
-                    attrs.insert("script_url".to_string(), json!(ip.script_url));
-                }
-                let draft = AssetDraft::new(
-                    AssetKind::Ip,
-                    ip.ip.clone(),
-                    AssetSourceRecord {
-                        source: AssetSource::JsAnalysis,
-                        detail: (!ip.script_url.trim().is_empty()).then(|| ip.script_url.clone()),
-                        queried_at: now,
-                        summary: "js_analyze ip literal".to_string(),
-                    },
-                )
-                .with_owner(project_id.clone(), session_id.clone())
-                .with_attributes(attrs);
-                if let Some(node) = asset_store.upsert(draft) {
-                    written_ids.insert(node.id);
-                }
-            }
-            assets_written = written_ids.len();
-        }
+        let assets_written = 0usize;
 
         // 10. Persist intel to the blackboard + topology.
         let mut traffic_by_url: HashMap<String, u64> = HashMap::new();
@@ -3112,10 +3001,6 @@ mod tests {
             dir.join("profiles"),
             dir.join("screenshots"),
         ));
-        // Tests install an in-memory asset store so js_analyze asset writes stay isolated.
-        let _ = pool.install_assets_store(Arc::new(crate::assets::AssetStore::new(
-            crate::assets::AssetStoreConfig::default(),
-        )));
         pool
     }
 
@@ -3667,9 +3552,6 @@ fetch("/system/user/list");"#
             dir.path().join("profiles"),
             dir.path().join("screenshots"),
         ));
-        let _ = pool.install_assets_store(Arc::new(crate::assets::AssetStore::new(
-            crate::assets::AssetStoreConfig::default(),
-        )));
         let tool = JsAnalyzeTool::with_pool(Arc::clone(&pool));
         let ctx = parent_ctx(dir.path(), "sess-remote", 0, "main");
         let res = tool
@@ -4363,8 +4245,6 @@ function login() {{ return fetch("/api/auth/login"); }}
             dir.path().join("profiles"),
             dir.path().join("screenshots"),
         ));
-        let asset_store = Arc::new(crate::assets::AssetStore::new(crate::assets::AssetStoreConfig::default()));
-        let _ = pool.install_assets_store(Arc::clone(&asset_store));
         let tool = JsAnalyzeTool::with_pool(Arc::clone(&pool));
         let ctx = parent_ctx(dir.path(), "sess-batch", 0, "main");
         let res = tool
@@ -4380,7 +4260,6 @@ function login() {{ return fetch("/api/auth/login"); }}
         assert_eq!(value["scripts_analyzed"], 1, "{}", res.content);
         assert_eq!(value["pages_fetched"], 1, "{}", res.content);
         assert!(value["sitemap_endpoints_added"].as_u64().unwrap() >= 1, "{}", res.content);
-        assert!(value["assets_written"].as_u64().unwrap() >= 2, "{}", res.content);
 
         let store = pool.sitemap_store();
         let summaries = store.site_summaries_filtered(None, Some("sess-batch"), None, None);
@@ -4391,21 +4270,6 @@ function login() {{ return fetch("/api/auth/login"); }}
             "missing /from-batch in {:?}",
             eps.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
         );
-        let (assets, _) = asset_store.list(&crate::assets::AssetFilter {
-            session_id: Some("sess-batch".into()),
-            limit: 100,
-            ..Default::default()
-        });
-        assert!(
-            assets.iter().any(|a| a.kind == crate::assets::AssetKind::Endpoint && a.value.contains("/from-batch")),
-            "{assets:?}"
-        );
-        let sub = assets
-            .iter()
-            .find(|a| a.kind == crate::assets::AssetKind::Subdomain && a.value == "api.batch.test")
-            .expect("subdomain asset from batch JS");
-        assert_eq!(sub.sources[0].source, crate::assets::AssetSource::JsAnalysis);
-        let endpoint_count = assets.iter().filter(|a| a.kind == crate::assets::AssetKind::Endpoint).count();
 
         // Out-of-scope batch entry page is rejected before any fetch and writes no assets.
         let scoped_ctx = crate::tools::contract::tool_ctx_with_test_scope(
@@ -4424,12 +4288,5 @@ function login() {{ return fetch("/api/auth/login"); }}
             .unwrap();
         assert!(res.is_error, "{}", res.content);
         assert!(res.content.contains("out of scope"), "{}", res.content);
-        let (assets_after, _) = asset_store.list(&crate::assets::AssetFilter {
-            session_id: Some("sess-batch".into()),
-            kind: Some(crate::assets::AssetKind::Endpoint),
-            limit: 100,
-            ..Default::default()
-        });
-        assert_eq!(assets_after.len(), endpoint_count, "rejected batch must not write assets");
     }
 }

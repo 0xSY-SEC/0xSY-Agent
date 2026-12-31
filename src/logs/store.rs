@@ -712,7 +712,7 @@ mod tests {
         let rec = LogRecord {
             id: "sec-1".into(),
             time: 1_700_000_000_000,
-            category: LogCategory::Asset,
+            category: LogCategory::Pentest,
             level: LogLevel::Info,
             event: "source_query".into(),
             message: "query https://x.test/?apikey=PLACEHOLDER_QUERY_SECRET".into(),
@@ -728,7 +728,7 @@ mod tests {
         let published = store.publish(rec);
         store.flush();
         let memory_text = serde_json::to_string(&published).unwrap();
-        let file = dir.join(log_file_name(LogCategory::Asset, 1_700_000_000_000));
+        let file = dir.join(log_file_name(LogCategory::Pentest, 1_700_000_000_000));
         let disk_text = fs::read_to_string(&file).unwrap();
         for raw in [
             "PLACEHOLDER_QUERY_SECRET",
@@ -749,14 +749,14 @@ mod tests {
         let store = LogStore::open(&dir);
         let t1 = 1_700_000_000_000; // 2023-11-14 UTC
         let t2 = t1 + 86_400_000; // next day
-        store.publish(record("a1", t1, LogCategory::Asset, None));
+        store.publish(record("a1", t1, LogCategory::Pentest, None));
         store.publish(record("m1", t1, LogCategory::Model, None));
-        store.publish(record("a2", t2, LogCategory::Asset, None));
+        store.publish(record("a2", t2, LogCategory::Pentest, None));
         store.flush();
-        assert!(dir.join(log_file_name(LogCategory::Asset, t1)).is_file());
+        assert!(dir.join(log_file_name(LogCategory::Pentest, t1)).is_file());
         assert!(dir.join(log_file_name(LogCategory::Model, t1)).is_file());
-        assert!(dir.join(log_file_name(LogCategory::Asset, t2)).is_file());
-        assert_eq!(fs::read_to_string(dir.join(log_file_name(LogCategory::Asset, t1))).unwrap().lines().count(), 1);
+        assert!(dir.join(log_file_name(LogCategory::Pentest, t2)).is_file());
+        assert_eq!(fs::read_to_string(dir.join(log_file_name(LogCategory::Pentest, t1))).unwrap().lines().count(), 1);
 
         for i in 0..(MEMORY_CAPACITY + 25) {
             store.publish(record(&format!("mem-{i}"), t1 + i as u64, LogCategory::System, None));
@@ -771,7 +771,7 @@ mod tests {
         let dir = tempfile_dir("log-store-query");
         let store = LogStore::open(&dir);
         let t = 1_700_000_000_000;
-        let mut r1 = record("r1", t, LogCategory::Asset, Some("p1"));
+        let mut r1 = record("r1", t, LogCategory::Pentest, Some("p1"));
         r1.event = "source_query".into();
         r1.message = "查询 example.com 返回 5 条".into();
         r1.detail = json!({"source": "fofa", "query": "domain=\"example.com\""});
@@ -812,7 +812,7 @@ mod tests {
         );
         assert_eq!(by_q_event.total, 1);
         let by_scope = reopened.query(
-            &LogFilter { project_id: Some("p1".into()), category: Some(LogCategory::Asset), ..Default::default() },
+            &LogFilter { project_id: Some("p1".into()), category: Some(LogCategory::Pentest), ..Default::default() },
             0,
             100,
             None,
@@ -840,9 +840,9 @@ mod tests {
         let dir = tempfile_dir("log-store-clear");
         let store = LogStore::open(&dir);
         let t = 1_700_000_000_000;
-        let mut a = record("a", t, LogCategory::Asset, Some("p1"));
+        let mut a = record("a", t, LogCategory::Pentest, Some("p1"));
         a.session_id = Some("s1".into());
-        let mut b = record("b", t, LogCategory::Asset, Some("p2"));
+        let mut b = record("b", t, LogCategory::Pentest, Some("p2"));
         b.session_id = Some("s2".into());
         store.publish(a);
         store.publish(b);
@@ -880,7 +880,7 @@ mod tests {
         let dir = tempfile_dir("log-store-cleanup");
         fs::create_dir_all(&dir).unwrap();
         let now = 1_735_689_600_000; // 2025-01-01 00:00:00 UTC
-        let old = dir.join("asset-2024-01-01.jsonl");
+        let old = dir.join("pentest-2024-01-01.jsonl");
         let boundary_old = dir.join("model-2024-12-01.jsonl");
         let recent = dir.join("system-2024-12-31.jsonl");
         let other = dir.join("keep-me.txt");
@@ -904,13 +904,13 @@ mod tests {
         assert_eq!(utc_date_string(0), "1970-01-01");
         assert_eq!(utc_date_string(1_700_000_000_000), "2023-11-14");
         assert_eq!(
-            parse_log_file_name("asset-2023-11-14.jsonl"),
-            Some((LogCategory::Asset, "2023-11-14".to_string()))
+            parse_log_file_name("pentest-2023-11-14.jsonl"),
+            Some((LogCategory::Pentest, "2023-11-14".to_string()))
         );
-        assert_eq!(parse_log_file_name("pentest-2023-11-14.jsonl").unwrap().0, LogCategory::Pentest);
+        assert_eq!(parse_log_file_name("model-2023-11-14.jsonl").unwrap().0, LogCategory::Model);
         assert!(parse_log_file_name("other-2023-11-14.jsonl").is_none());
-        assert!(parse_log_file_name("asset-2023-13-40.jsonl").is_none());
-        assert!(parse_log_file_name("asset.jsonl").is_none());
+        assert!(parse_log_file_name("pentest-2023-13-40.jsonl").is_none());
+        assert!(parse_log_file_name("pentest.jsonl").is_none());
     }
 
     fn tempfile_dir(label: &str) -> PathBuf {

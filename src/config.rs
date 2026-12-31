@@ -34,10 +34,6 @@ pub const DEFAULT_FETCH_CACHE_TTL_SECS: u64 = 600;
 pub const DEFAULT_FETCH_BROWSER_FALLBACK: bool = true;
 /// Enable remote reader fallback (jina) for `web_fetch`.
 pub const DEFAULT_FETCH_REMOTE_FALLBACK: bool = true;
-/// Default per-target request rate (requests per second) for asset collection.
-pub const DEFAULT_ASSET_RATE_PER_SEC: u32 = 20;
-/// Automatically add dictionary words extracted during asset collection (default true).
-pub const DEFAULT_AUTO_ADD_DICTIONARY: bool = true;
 /// Default retention period (days) for the log center.
 pub const DEFAULT_LOG_RETENTION_DAYS: u32 = 30;
 /// Enable per-project container environments by default.
@@ -373,21 +369,6 @@ pub struct FileSettings {
     pub fetch_remote_fallback: Option<bool>,
     pub search: Option<SearchFileSettings>,
     pub fetch: Option<FetchFileSettings>,
-    /// 测绘平台 FOFA API Key（`~/.0xsy/settings.json` 的 `fofa_key`；不得出现在日志、
-    /// 错误信息或模型可见输出中）。
-    pub fofa_key: Option<String>,
-    /// 测绘平台 360 Quake API Key（`quake_key`）。
-    pub quake_key: Option<String>,
-    /// 测绘平台 鹰图（Hunter，奇安信）API Key（`yingtu_key`，对应 Hunter 的 api-key）。
-    pub yingtu_key: Option<String>,
-    /// 测绘平台 Shodan API Key（`shodan_key`）。
-    pub shodan_key: Option<String>,
-    /// 资产收集每目标每秒请求数上限（正整数，默认 20）。
-    pub asset_rate_per_sec: Option<u32>,
-    /// 资产收集提取的字典词条是否自动写入字典（默认开启；关闭时只记录提取结果）。
-    pub auto_add_dictionary: Option<bool>,
-    /// 风鸟企业信息 API Key（`fengniao_key`；优先于环境变量 `FN_API_KEY`）。
-    pub fengniao_key: Option<String>,
     /// 日志中心保留天数（正整数，默认 30）。
     pub log_retention_days: Option<u32>,
     /// 是否启用项目容器环境（默认 true）。
@@ -586,20 +567,6 @@ pub struct Config {
     pub fetch_cache_ttl_secs: u64,
     pub fetch_browser_fallback: bool,
     pub fetch_remote_fallback: bool,
-    /// 测绘平台 FOFA API Key（settings.json 的 `fofa_key`；只在出网请求中使用，不写日志）。
-    pub fofa_key: Option<String>,
-    /// 测绘平台 360 Quake API Key（settings.json 的 `quake_key`）。
-    pub quake_key: Option<String>,
-    /// 测绘平台 鹰图（Hunter，奇安信）API Key（settings.json 的 `yingtu_key`）。
-    pub yingtu_key: Option<String>,
-    /// 测绘平台 Shodan API Key（settings.json 的 `shodan_key`）。
-    pub shodan_key: Option<String>,
-    /// 资产收集每目标每秒请求数上限（settings.json 的 `asset_rate_per_sec`，正整数，默认 20）。
-    pub asset_rate_per_sec: u32,
-    /// 资产收集提取的字典词条是否自动写入字典（settings.json 的 `auto_add_dictionary`，默认 true）。
-    pub auto_add_dictionary: bool,
-    /// 风鸟企业信息 API Key（settings.json 的 `fengniao_key`；未保存时回退环境变量 `FN_API_KEY`）。
-    pub fengniao_key: Option<String>,
     /// 日志中心保留天数（settings.json 的 `log_retention_days`，正整数，默认 30）。
     pub log_retention_days: u32,
     /// Whether per-project container environments are enabled (default true).
@@ -700,13 +667,6 @@ impl Default for Config {
             fetch_cache_ttl_secs: DEFAULT_FETCH_CACHE_TTL_SECS,
             fetch_browser_fallback: DEFAULT_FETCH_BROWSER_FALLBACK,
             fetch_remote_fallback: DEFAULT_FETCH_REMOTE_FALLBACK,
-            fofa_key: None,
-            quake_key: None,
-            yingtu_key: None,
-            shodan_key: None,
-            asset_rate_per_sec: DEFAULT_ASSET_RATE_PER_SEC,
-            auto_add_dictionary: DEFAULT_AUTO_ADD_DICTIONARY,
-            fengniao_key: None,
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             project_env_enabled: DEFAULT_PROJECT_ENV_ENABLED,
             project_env_image: DEFAULT_PROJECT_ENV_IMAGE.to_string(),
@@ -1306,29 +1266,6 @@ impl Config {
                     cfg.sensitive_data.insert(k.clone(), val.clone());
                 }
             }
-            // 测绘平台 Key：只从 settings.json 读取，空值忽略（不得写日志）。
-            if let Some(key) = layer.fofa_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                cfg.fofa_key = Some(key.to_string());
-            }
-            if let Some(key) = layer.quake_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                cfg.quake_key = Some(key.to_string());
-            }
-            if let Some(key) = layer.yingtu_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                cfg.yingtu_key = Some(key.to_string());
-            }
-            if let Some(key) = layer.shodan_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                cfg.shodan_key = Some(key.to_string());
-            }
-            if let Some(rate) = layer.asset_rate_per_sec {
-                validate_setting_min("asset_rate_per_sec", rate, 1, "a positive integer")?;
-                cfg.asset_rate_per_sec = rate;
-            }
-            if let Some(auto_add) = layer.auto_add_dictionary {
-                cfg.auto_add_dictionary = auto_add;
-            }
-            if let Some(key) = layer.fengniao_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                cfg.fengniao_key = Some(key.to_string());
-            }
             if let Some(days) = layer.log_retention_days {
                 validate_setting_min("log_retention_days", days, 1, "a positive integer (days)")?;
                 cfg.log_retention_days = days;
@@ -1354,22 +1291,6 @@ impl Config {
 
         let env_str = |name: &str| env(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
-        // 测绘平台 Key 的环境变量覆盖（环境变量优先级最高，与 settings 层合并规则一致）。
-        if let Some(key) = env_str("OXSY_FOFA_KEY").or_else(|| env_str("FOFA_KEY")) {
-            cfg.fofa_key = Some(key);
-        }
-        if let Some(key) = env_str("OXSY_QUAKE_KEY").or_else(|| env_str("QUAKE_KEY")) {
-            cfg.quake_key = Some(key);
-        }
-        if let Some(key) = env_str("OXSY_YINGTU_KEY").or_else(|| env_str("YINGTU_KEY")) {
-            cfg.yingtu_key = Some(key);
-        }
-        if let Some(key) = env_str("OXSY_SHODAN_KEY")
-            .or_else(|| env_str("SHODAN_KEY"))
-            .or_else(|| env_str("SHODAN_API_KEY"))
-        {
-            cfg.shodan_key = Some(key);
-        }
 
         if let Some(model) = env_str("OXSY_MODEL") {
             cfg.model = model;
@@ -1476,9 +1397,6 @@ impl Config {
         if let Some(value) = parse_env_bool(&env, "OXSY_WAIT_BACKGROUND_ON_END")? {
             cfg.wait_background_on_end = value;
         }
-        if let Some(value) = parse_env_bool(&env, "OXSY_AUTO_ADD_DICTIONARY")? {
-            cfg.auto_add_dictionary = value;
-        }
         if let Some(value) = parse_env_range(
             &env,
             "OXSY_LOG_RETENTION_DAYS",
@@ -1509,15 +1427,6 @@ impl Config {
             "a non-negative integer (minutes)",
         )? {
             cfg.project_env_idle_minutes = value;
-        }
-        // Preserve the existing lenient `OXSY_ASSET_RATE_PER_SEC` behavior: integer values
-        // override the settings value, while invalid/decimal values are ignored here (the
-        // domain collector still reads the original float env value at runtime).
-        if let Some(raw) = env_str("OXSY_ASSET_RATE_PER_SEC")
-            && let Ok(rate) = raw.parse::<u32>()
-            && rate > 0
-        {
-            cfg.asset_rate_per_sec = rate;
         }
         if let Some(value) = parse_env_range(
             &env,
@@ -1883,12 +1792,6 @@ impl Config {
             self.mcp_timeout_ms,
             1,
             "a positive integer (milliseconds)",
-        )?;
-        validate_setting_min(
-            "asset_rate_per_sec",
-            self.asset_rate_per_sec,
-            1,
-            "a positive integer",
         )?;
         validate_setting_min(
             "log_retention_days",
@@ -3323,53 +3226,21 @@ mod tests {
         assert!(Config::default().validate_effective().is_ok());
     }
 
-    #[test]
-    fn asset_rate_per_sec_defaults_and_settings_env() {
-        assert_eq!(DEFAULT_ASSET_RATE_PER_SEC, 20);
-        assert_eq!(Config::default().asset_rate_per_sec, DEFAULT_ASSET_RATE_PER_SEC);
-        let user: FileSettings = serde_json::from_str(r#"{"asset_rate_per_sec": 35}"#).unwrap();
-        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), None, |_| None).unwrap();
-        assert_eq!(cfg.asset_rate_per_sec, 35);
-        let project: FileSettings = serde_json::from_str(r#"{"asset_rate_per_sec": 40}"#).unwrap();
-        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), |_| None).unwrap();
-        assert_eq!(cfg.asset_rate_per_sec, 40, "project settings override user settings");
-        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), |name| {
-            (name == "OXSY_ASSET_RATE_PER_SEC").then(|| "55".to_string())
-        })
-        .unwrap();
-        assert_eq!(cfg.asset_rate_per_sec, 55, "env overrides settings");
-        // Non-integer env values are ignored here so the existing collector env behavior stays
-        // intact (the collector reads the float env value directly).
-        let cfg = Config::resolve(Path::new("/tmp"), None, None, |name| {
-            (name == "OXSY_ASSET_RATE_PER_SEC").then(|| "0.5".to_string())
-        })
-        .unwrap();
-        assert_eq!(cfg.asset_rate_per_sec, DEFAULT_ASSET_RATE_PER_SEC);
-        // Zero is rejected in settings and by validate_effective.
-        let bad: FileSettings = serde_json::from_str(r#"{"asset_rate_per_sec": 0}"#).unwrap();
-        assert!(Config::resolve(Path::new("/tmp"), Some(&bad), None, |_| None).is_err());
-        let mut invalid = Config::default();
-        invalid.asset_rate_per_sec = 0;
-        assert!(invalid.validate_effective().is_err());
-    }
 
     #[test]
-    fn log_retention_days_and_fengniao_key_settings_and_env() {
+    fn log_retention_days_settings_and_env() {
         assert_eq!(DEFAULT_LOG_RETENTION_DAYS, 30);
         assert_eq!(Config::default().log_retention_days, 30);
-        assert_eq!(Config::default().fengniao_key, None);
         let user: FileSettings =
-            serde_json::from_str(r#"{"log_retention_days": 45, "fengniao_key": " PLACEHOLDER_USER_FN_KEY "}"#)
+            serde_json::from_str(r#"{"log_retention_days": 45}"#)
                 .unwrap();
         let cfg = Config::resolve(Path::new("/tmp"), Some(&user), None, |_| None).unwrap();
         assert_eq!(cfg.log_retention_days, 45);
-        assert_eq!(cfg.fengniao_key.as_deref(), Some("PLACEHOLDER_USER_FN_KEY"));
         let project: FileSettings =
-            serde_json::from_str(r#"{"log_retention_days": 60, "fengniao_key": "PLACEHOLDER_PROJECT_FN_KEY"}"#)
+            serde_json::from_str(r#"{"log_retention_days": 60}"#)
                 .unwrap();
         let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), |_| None).unwrap();
         assert_eq!(cfg.log_retention_days, 60, "project overrides user");
-        assert_eq!(cfg.fengniao_key.as_deref(), Some("PLACEHOLDER_PROJECT_FN_KEY"));
         let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), |name| {
             (name == "OXSY_LOG_RETENTION_DAYS").then(|| "15".to_string())
         })

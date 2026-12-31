@@ -6,58 +6,13 @@
 //!   查询、导出、清空、按保留期限清理与实时订阅；
 //! - 本文件：日志记录结构、写入函数与各类事件的便捷记录函数。
 //!
-//! 日志分为四个类别 [`LogCategory`]：`asset`（资产收集）、`pentest`（渗透测试）、`model`
+//! 日志分为三个类别 [`LogCategory`]：`pentest`（渗透测试）、`model`
 //! （模型调用）、`system`（系统运行）；级别为 [`LogLevel`]：`debug`/`info`/`warn`/`error`。
 //!
 //! 所有写入函数都通过 [`default_store`]（生产环境为 `<OXSY_HOME>/logs`，测试构建默认仅内存）
 //! 非阻塞写入；写入前自动应用遮盖规则。**模型返回的完整正文不得传入日志**，只记录摘要与
 //! Token 用量。
 //!
-//! # 给资产收集模块（后端三）的写入函数
-//!
-//! 先构造上下文（项目、会话、任务 id 均可为空）：
-//!
-//! ```ignore
-//! let ctx = LogContext::new()
-//!     .with_project("proj-1")
-//!     .with_session("sess-1")
-//!     .with_task("task-1");
-//! ```
-//!
-//! 1. 来源查询（事件 `source_query`）：
-//! ```ignore
-//! log_asset_source_query(&ctx, AssetSourceQuery {
-//!     source: "fofa",
-//!     query: "domain=\"example.com\" || cert=\"example.com\"",
-//!     request_count: 1,
-//!     result_count: 42,
-//!     duration_ms: 830,
-//!     success: true,
-//!     skipped: false,
-//!     reason: None,
-//! });
-//! // 跳过/失败：success=false，skipped=true 表示跳过，reason 填失败或跳过原因。
-//! ```
-//! 2. 测绘平台原始返回（事件 `platform_raw_response`，只用于核对，敏感值会自动遮盖）：
-//! ```ignore
-//! log_asset_platform_raw_response(&ctx, "fofa", "domain=\"example.com\"", &raw_json);
-//! ```
-//! 3. 字典提取（事件 `dictionary_extract`）：
-//! ```ignore
-//! log_asset_dictionary_extract(&ctx, &DictionaryExtraction {
-//!     domain_count: 120,
-//!     added: 45,
-//!     existing: 800,
-//!     words: vec![DictionaryWord::new("dev-shop", ["dev-shop.example.com"])],
-//! });
-//! ```
-//! 4. 收集任务每一步的开始与结束（事件 `task_step_start` / `task_step_end`）：
-//! ```ignore
-//! log_asset_task_step_start(&ctx, "source_query", "开始查询来源", json!({"sources": ["fofa"]}));
-//! log_asset_task_step_end(&ctx, "source_query", true, "来源查询完成", json!({"returned": 42}));
-//! ```
-//! 其它资产事件可使用 [`log_asset`]（任意 `event`/`level`/`detail`）。
-
 pub mod redact;
 mod store;
 
@@ -75,8 +30,6 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogCategory {
-    /// 资产收集（来源查询、平台原始返回、字典提取、任务步骤等）。
-    Asset,
     /// 渗透测试（工具调用、范围/危险操作拦截、审批等）。
     Pentest,
     /// 模型调用（模型、Token 用量、耗时、错误）。
@@ -87,8 +40,7 @@ pub enum LogCategory {
 
 impl LogCategory {
     /// 全部类别（固定顺序）。
-    pub const ALL: [LogCategory; 4] = [
-        LogCategory::Asset,
+    pub const ALL: [LogCategory; 3] = [
         LogCategory::Pentest,
         LogCategory::Model,
         LogCategory::System,
@@ -97,17 +49,15 @@ impl LogCategory {
     /// 小写字符串标识（也是日志文件名前缀）。
     pub fn as_str(self) -> &'static str {
         match self {
-            LogCategory::Asset => "asset",
             LogCategory::Pentest => "pentest",
             LogCategory::Model => "model",
             LogCategory::System => "system",
         }
     }
 
-    /// 解析类别标识（大小写不敏感，仅接受 `asset` / `pentest` / `model` / `system`）。
+    /// 解析类别标识（大小写不敏感，仅接受 `pentest` / `model` / `system`）。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "asset" => Some(LogCategory::Asset),
             "pentest" => Some(LogCategory::Pentest),
             "model" => Some(LogCategory::Model),
             "system" => Some(LogCategory::System),
@@ -344,270 +294,6 @@ pub fn log(
             .context(context)
             .detail(detail),
     )
-}
-
-// ---------------------------------------------------------------------------
-// 资产收集（类别 asset）写入函数
-// ---------------------------------------------------------------------------
-
-/// 一次来源查询的记录内容（事件 `source_query`）。
-#[derive(Debug, Clone)]
-pub struct AssetSourceQuery<'a> {
-    /// 来源名称（例如 `fofa`、`quake`、`yingtu`、`shodan`、`crt.sh`、`dns`）。
-    pub source: &'a str,
-    /// 查询条件（例如查询语法或目标域名）。
-    pub query: &'a str,
-    /// 发出的请求数量。
-    pub request_count: usize,
-    /// 返回结果数量。
-    pub result_count: usize,
-    /// 耗时（毫秒）。
-    pub duration_ms: u64,
-    /// 是否成功。
-    pub success: bool,
-    /// 是否跳过（未配置 Key、范围外等原因）。
-    pub skipped: bool,
-    /// 失败或跳过的原因（成功时为空）。
-    pub reason: Option<&'a str>,
-}
-
-impl<'a> AssetSourceQuery<'a> {
-    /// 构造成功查询的默认记录（`success=true`、`skipped=false`）。
-    pub fn new(source: &'a str, query: &'a str) -> Self {
-        Self {
-            source,
-            query,
-            request_count: 1,
-            result_count: 0,
-            duration_ms: 0,
-            success: true,
-            skipped: false,
-            reason: None,
-        }
-    }
-}
-
-/// 记录一次来源查询（事件 `source_query`，类别 `asset`）。成功为 `info`；跳过为 `info`
-/// 并在 `detail.skipped=true` 标注；失败为 `warn`。`detail` 字段：`source`、`query`、
-/// `request_count`、`result_count`、`duration_ms`、`success`、`skipped`、`reason`。
-pub fn log_asset_source_query(context: &LogContext, query: AssetSourceQuery<'_>) -> LogRecord {
-    let level = if query.success {
-        LogLevel::Info
-    } else if query.skipped {
-        LogLevel::Info
-    } else {
-        LogLevel::Warn
-    };
-    let reason = query.reason.unwrap_or("");
-    let message = if query.skipped {
-        if reason.trim().is_empty() {
-            format!("来源 {} 跳过查询", query.source)
-        } else {
-            format!("来源 {} 跳过查询：{reason}", query.source)
-        }
-    } else if query.success {
-        format!(
-            "来源 {} 查询完成：请求 {} 次，返回 {} 条，耗时 {} ms",
-            query.source, query.request_count, query.result_count, query.duration_ms
-        )
-    } else if reason.trim().is_empty() {
-        format!(
-            "来源 {} 查询失败：请求 {} 次，返回 {} 条，耗时 {} ms",
-            query.source, query.request_count, query.result_count, query.duration_ms
-        )
-    } else {
-        format!("来源 {} 查询失败：{reason}", query.source)
-    };
-    log(
-        LogCategory::Asset,
-        level,
-        "source_query",
-        message,
-        context,
-        json!({
-            "source": query.source,
-            "query": query.query,
-            "request_count": query.request_count,
-            "result_count": query.result_count,
-            "duration_ms": query.duration_ms,
-            "success": query.success,
-            "skipped": query.skipped,
-            "reason": query.reason,
-        }),
-    )
-}
-
-/// 记录测绘平台的原始返回（事件 `platform_raw_response`，类别 `asset`）。原始返回中的敏感
-/// 字段/令牌会在写入前自动遮盖。
-pub fn log_asset_platform_raw_response(
-    context: &LogContext,
-    source: &str,
-    query: &str,
-    raw_response: &Value,
-) -> LogRecord {
-    log(
-        LogCategory::Asset,
-        LogLevel::Info,
-        "platform_raw_response",
-        format!("测绘平台 {source} 原始返回（查询：{query}）"),
-        context,
-        json!({
-            "source": source,
-            "query": query,
-            "raw_response": raw_response,
-        }),
-    )
-}
-
-/// 字典提取中的一个词及其来源域名。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DictionaryWord {
-    /// 提取出的词条。
-    pub word: String,
-    /// 该词来自哪些域名。
-    pub source_domains: Vec<String>,
-}
-
-impl DictionaryWord {
-    pub fn new<I, S>(word: impl Into<String>, source_domains: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self {
-            word: word.into(),
-            source_domains: source_domains.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-/// 一次字典提取的汇总（事件 `dictionary_extract`）。
-#[derive(Debug, Clone, Default)]
-pub struct DictionaryExtraction {
-    /// 从多少个域名提取。
-    pub domain_count: usize,
-    /// 新增多少个词。
-    pub added: usize,
-    /// 已有多少个词。
-    pub existing: usize,
-    /// 每个词及其来源域名。
-    pub words: Vec<DictionaryWord>,
-}
-
-/// 记录一次字典提取（事件 `dictionary_extract`，类别 `asset`，级别 `info`）。`detail` 字段：
-/// `domain_count`、`added`、`existing`、`words: [{word, source_domains}]`。
-pub fn log_asset_dictionary_extract(
-    context: &LogContext,
-    extraction: &DictionaryExtraction,
-) -> LogRecord {
-    let words: Vec<Value> = extraction
-        .words
-        .iter()
-        .map(|word| {
-            json!({
-                "word": word.word,
-                "source_domains": word.source_domains,
-            })
-        })
-        .collect();
-    log(
-        LogCategory::Asset,
-        LogLevel::Info,
-        "dictionary_extract",
-        format!(
-            "字典提取：从 {} 个域名提取，新增 {} 个词，已有 {} 个词",
-            extraction.domain_count, extraction.added, extraction.existing
-        ),
-        context,
-        json!({
-            "domain_count": extraction.domain_count,
-            "added": extraction.added,
-            "existing": extraction.existing,
-            "words": words,
-        }),
-    )
-}
-
-/// 把步骤名合并进详情对象。
-fn merge_step_detail(step: &str, detail: Value) -> Value {
-    let mut map = match detail {
-        Value::Object(map) => map,
-        Value::Null => Map::new(),
-        other => {
-            let mut map = Map::new();
-            map.insert("detail".to_string(), other);
-            map
-        }
-    };
-    map.insert("step".to_string(), Value::String(step.to_string()));
-    Value::Object(map)
-}
-
-/// 记录收集任务某一步的开始（事件 `task_step_start`，类别 `asset`，级别 `info`）。
-pub fn log_asset_task_step_start(
-    context: &LogContext,
-    step: &str,
-    message: impl Into<String>,
-    detail: Value,
-) -> LogRecord {
-    let message = message.into();
-    let message = if message.trim().is_empty() {
-        format!("步骤 {step} 开始")
-    } else {
-        message
-    };
-    log(
-        LogCategory::Asset,
-        LogLevel::Info,
-        "task_step_start",
-        message,
-        context,
-        merge_step_detail(step, detail),
-    )
-}
-
-/// 记录收集任务某一步的结束（事件 `task_step_end`，类别 `asset`；成功 `info`、失败 `error`）。
-pub fn log_asset_task_step_end(
-    context: &LogContext,
-    step: &str,
-    success: bool,
-    message: impl Into<String>,
-    detail: Value,
-) -> LogRecord {
-    let level = if success { LogLevel::Info } else { LogLevel::Error };
-    let message = message.into();
-    let message = if message.trim().is_empty() {
-        if success {
-            format!("步骤 {step} 结束")
-        } else {
-            format!("步骤 {step} 失败")
-        }
-    } else {
-        message
-    };
-    let mut detail = merge_step_detail(step, detail);
-    if let Value::Object(map) = &mut detail {
-        map.insert("success".to_string(), Value::Bool(success));
-    }
-    log(
-        LogCategory::Asset,
-        level,
-        "task_step_end",
-        message,
-        context,
-        detail,
-    )
-}
-
-/// 记录任意资产收集事件（类别 `asset`）。
-pub fn log_asset(
-    context: &LogContext,
-    level: LogLevel,
-    event: &str,
-    message: impl Into<String>,
-    detail: Value,
-) -> LogRecord {
-    log(LogCategory::Asset, level, event, message, context, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -929,75 +615,6 @@ mod tests {
         assert_eq!(LogCategory::parse("unknown"), None);
         assert_eq!(LogLevel::parse("fatal"), None);
         assert_eq!(LogLevel::parse("WARN"), Some(LogLevel::Warn));
-    }
-
-    #[test]
-    fn asset_helpers_build_expected_events_and_details() {
-        let ctx = LogContext::new()
-            .with_project("proj-1")
-            .with_session("sess-1")
-            .with_task("task-1");
-        let mut query = AssetSourceQuery::new("fofa", "domain=\"example.com\"");
-        query.result_count = 7;
-        query.duration_ms = 123;
-        let record = log_asset_source_query(&ctx, query);
-        assert_eq!(record.category, LogCategory::Asset);
-        assert_eq!(record.level, LogLevel::Info);
-        assert_eq!(record.event, "source_query");
-        assert_eq!(record.project_id.as_deref(), Some("proj-1"));
-        assert_eq!(record.session_id.as_deref(), Some("sess-1"));
-        assert_eq!(record.task_id.as_deref(), Some("task-1"));
-        assert_eq!(record.detail["source"], "fofa");
-        assert_eq!(record.detail["result_count"], 7);
-        assert_eq!(record.detail["success"], true);
-        assert_eq!(record.detail["skipped"], false);
-
-        let skipped = log_asset_source_query(
-            &ctx,
-            AssetSourceQuery {
-                source: "quake",
-                query: "domain:\"example.com\"",
-                request_count: 0,
-                result_count: 0,
-                duration_ms: 0,
-                success: false,
-                skipped: true,
-                reason: Some("未配置 Key"),
-            },
-        );
-        assert_eq!(skipped.detail["skipped"], true);
-        assert_eq!(skipped.detail["reason"], "未配置 Key");
-        assert!(skipped.message.contains("跳过"));
-
-        let raw = log_asset_platform_raw_response(&ctx, "shodan", "example.com", &json!({"subdomains": ["a.example.com"]}));
-        assert_eq!(raw.event, "platform_raw_response");
-        assert_eq!(raw.detail["raw_response"]["subdomains"][0], "a.example.com");
-
-        let dict = log_asset_dictionary_extract(
-            &ctx,
-            &DictionaryExtraction {
-                domain_count: 3,
-                added: 2,
-                existing: 10,
-                words: vec![DictionaryWord::new("dev-shop", ["dev-shop.example.com"])],
-            },
-        );
-        assert_eq!(dict.event, "dictionary_extract");
-        assert_eq!(dict.detail["domain_count"], 3);
-        assert_eq!(dict.detail["added"], 2);
-        assert_eq!(dict.detail["existing"], 10);
-        assert_eq!(dict.detail["words"][0]["word"], "dev-shop");
-        assert_eq!(dict.detail["words"][0]["source_domains"][0], "dev-shop.example.com");
-
-        let start = log_asset_task_step_start(&ctx, "source_query", "开始查询来源", json!({"sources": ["fofa"]}));
-        assert_eq!(start.event, "task_step_start");
-        assert_eq!(start.detail["step"], "source_query");
-        assert_eq!(start.detail["sources"][0], "fofa");
-        let end = log_asset_task_step_end(&ctx, "source_query", false, "来源查询失败", json!({"error": "timeout"}));
-        assert_eq!(end.event, "task_step_end");
-        assert_eq!(end.level, LogLevel::Error);
-        assert_eq!(end.detail["success"], false);
-        assert_eq!(end.detail["step"], "source_query");
     }
 
     #[test]

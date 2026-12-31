@@ -594,7 +594,7 @@ mod tests {
             &state,
             "a1",
             t,
-            LogCategory::Asset,
+            LogCategory::Pentest,
             LogLevel::Info,
             "source_query",
             "来源 fofa 查询 alpha 完成",
@@ -606,7 +606,7 @@ mod tests {
             &state,
             "b1",
             t + 10,
-            LogCategory::Pentest,
+            LogCategory::Model,
             LogLevel::Warn,
             "tool_call",
             "工具调用 beta 失败",
@@ -694,7 +694,7 @@ mod tests {
         assert!(!ids.contains(&"orphan"), "orphan project logs hidden from unscoped query");
 
         // Category / level / event / q / time filters + pagination.
-        let (st, v) = get_json(&app, "/api/logs?category=asset").await;
+        let (st, v) = get_json(&app, "/api/logs?category=pentest").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["total"], 1);
         assert_eq!(v["items"][0]["id"], "a1");
@@ -736,7 +736,7 @@ mod tests {
             &state,
             "a1",
             t,
-            LogCategory::Asset,
+            LogCategory::Pentest,
             LogLevel::Info,
             "source_query",
             "查询 https://x.test/?apikey=PLACEHOLDER_EXPORT_KEY 完成",
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{facets}");
         assert_eq!(
             facets["categories"],
-            json!(["asset", "pentest", "model", "system"])
+            json!(["pentest", "model", "system"])
         );
         assert_eq!(facets["levels"], json!(["debug", "info", "warn", "error"]));
         assert_eq!(facets["events"], json!(["source_query"]));
@@ -809,8 +809,8 @@ mod tests {
         let dir = TempDir::new("logs-http-clear");
         let (state, app, proj_a, proj_b) = make_state(&dir);
         let t = 1_700_000_000_000u64;
-        seed(&state, "a1", t, LogCategory::Asset, LogLevel::Info, "e", "a", Some(&proj_a), Some("sess-a"), json!({}));
-        seed(&state, "b1", t, LogCategory::Asset, LogLevel::Info, "e", "b", Some(&proj_b), Some("sess-b"), json!({}));
+        seed(&state, "a1", t, LogCategory::Pentest, LogLevel::Info, "e", "a", Some(&proj_a), Some("sess-a"), json!({}));
+        seed(&state, "b1", t, LogCategory::Pentest, LogLevel::Info, "e", "b", Some(&proj_b), Some("sess-b"), json!({}));
         seed(&state, "s1", t, LogCategory::System, LogLevel::Info, "e", "s", None, None, json!({}));
 
         // Missing scope -> 400; all + scope -> 400; unknown project -> 400.
@@ -887,8 +887,8 @@ mod tests {
 
         // Log for another project is filtered out; log for the subscribed project arrives.
         let t = 1_700_000_000_000u64;
-        seed(&state, "other", t, LogCategory::Asset, LogLevel::Info, "e", "other", Some(&proj_b), None, json!({}));
-        seed(&state, "mine", t + 1, LogCategory::Asset, LogLevel::Info, "e", "mine", Some(&proj_a), None, json!({}));
+        seed(&state, "other", t, LogCategory::Pentest, LogLevel::Info, "e", "other", Some(&proj_b), None, json!({}));
+        seed(&state, "mine", t + 1, LogCategory::Pentest, LogLevel::Info, "e", "mine", Some(&proj_a), None, json!({}));
         let frame = next_sse_json(&mut body).await;
         assert_eq!(frame["type"], "log", "{frame}");
         assert_eq!(frame["record"]["id"], "mine");
@@ -908,8 +908,8 @@ mod tests {
         let dir = TempDir::new("logs-http-stream-clear");
         let (state, app, proj_a, proj_b) = make_state(&dir);
         let t = 1_700_000_000_000u64;
-        seed(&state, "a1", t, LogCategory::Asset, LogLevel::Info, "e", "a", Some(&proj_a), None, json!({}));
-        seed(&state, "b1", t + 1, LogCategory::Asset, LogLevel::Info, "e", "b", Some(&proj_b), None, json!({}));
+        seed(&state, "a1", t, LogCategory::Pentest, LogLevel::Info, "e", "a", Some(&proj_a), None, json!({}));
+        seed(&state, "b1", t + 1, LogCategory::Pentest, LogLevel::Info, "e", "b", Some(&proj_b), None, json!({}));
 
         let res_a = app
             .clone()
@@ -949,7 +949,7 @@ mod tests {
         assert_eq!(frame_a["type"], "clear", "{frame_a}");
 
         // ...but project B's stream must not receive it: its next frame is the next B log.
-        seed(&state, "b2", t + 2, LogCategory::Asset, LogLevel::Info, "e", "b2", Some(&proj_b), None, json!({}));
+        seed(&state, "b2", t + 2, LogCategory::Pentest, LogLevel::Info, "e", "b2", Some(&proj_b), None, json!({}));
         let frame_b = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             next_sse_json(&mut body_b),

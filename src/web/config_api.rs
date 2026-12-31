@@ -49,7 +49,7 @@ static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 36] = [
+pub const WHITELIST_KEYS: [&str; 29] = [
     "model",
     "provider",
     "permission_mode",
@@ -75,43 +75,11 @@ pub const WHITELIST_KEYS: [&str; 36] = [
     "permissions",
     "risk_gate",
     "model_limits",
-    "asset_rate_per_sec",
-    "auto_add_dictionary",
-    "fofa_key",
-    "quake_key",
-    "yingtu_key",
-    "shodan_key",
-    "fengniao_key",
     "log_retention_days",
     "project_env_enabled",
     "project_env_image",
     "project_env_idle_minutes",
 ];
-
-/// 平台 Key 的只读状态视图：只返回是否已设置与末 4 位提示，绝不返回明文。
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProviderKeyStatus {
-    pub configured: bool,
-    pub hint: String,
-}
-
-impl ProviderKeyStatus {
-    /// 从原始值计算状态；`hint` 为末 4 位（未设置时为空字符串）。
-    pub fn from_key(raw: Option<&str>) -> Self {
-        let trimmed = raw.map(str::trim).filter(|value| !value.is_empty());
-        match trimmed {
-            Some(key) => {
-                let chars: Vec<char> = key.chars().collect();
-                let start = chars.len().saturating_sub(4);
-                Self {
-                    configured: true,
-                    hint: chars[start..].iter().collect(),
-                }
-            }
-            None => Self { configured: false, hint: String::new() },
-        }
-    }
-}
 
 /// 公共配置视图的字段集合（`config_json_has_all_keys_and_no_secrets` 校验）。
 #[allow(dead_code)]
@@ -142,13 +110,6 @@ pub const CONFIG_JSON_FIELDS: &[&str] = &[
     "permissions",
     "risk_gate",
     "model_limits",
-    "asset_rate_per_sec",
-    "auto_add_dictionary",
-    "fofa_key",
-    "quake_key",
-    "yingtu_key",
-    "shodan_key",
-    "fengniao_key",
     "log_retention_days",
     "project_env_enabled",
     "project_env_image",
@@ -186,17 +147,6 @@ pub struct ConfigJson {
     pub risk_gate: RiskGateSettings,
     /// Per-model context-window overrides (`context_window` / optional `max_output_tokens`).
     pub model_limits: HashMap<String, ModelLimits>,
-    /// Asset collection per-target request rate (positive integer, default 20).
-    pub asset_rate_per_sec: u32,
-    /// Whether extracted dictionary words are automatically added to the dictionary (default true).
-    pub auto_add_dictionary: bool,
-    /// Mapping-platform API key statuses: `{configured, hint}` only (never plaintext).
-    pub fofa_key: ProviderKeyStatus,
-    pub quake_key: ProviderKeyStatus,
-    pub yingtu_key: ProviderKeyStatus,
-    pub shodan_key: ProviderKeyStatus,
-    /// Fengniao (riskbird) key status; reflects config-file key or `FN_API_KEY` fallback.
-    pub fengniao_key: ProviderKeyStatus,
     /// Log center retention period in days (positive integer, default 30).
     pub log_retention_days: u32,
     /// Whether per-project container environments are enabled (default true).
@@ -246,13 +196,6 @@ impl ConfigJson {
             permissions: cfg.permissions.clone(),
             risk_gate: cfg.risk_gate.clone(),
             model_limits: cfg.model_limits.clone(),
-            asset_rate_per_sec: cfg.asset_rate_per_sec,
-            auto_add_dictionary: cfg.auto_add_dictionary,
-            fofa_key: ProviderKeyStatus::from_key(cfg.fofa_key.as_deref()),
-            quake_key: ProviderKeyStatus::from_key(cfg.quake_key.as_deref()),
-            yingtu_key: ProviderKeyStatus::from_key(cfg.yingtu_key.as_deref()),
-            shodan_key: ProviderKeyStatus::from_key(cfg.shodan_key.as_deref()),
-            fengniao_key: ProviderKeyStatus::from_key(cfg.fengniao_key.as_deref()),
             log_retention_days: cfg.log_retention_days,
             project_env_enabled: cfg.project_env_enabled,
             project_env_image: cfg.project_env_image.clone(),
@@ -277,10 +220,6 @@ pub fn router() -> Router<Arc<WebState>> {
 pub fn router_with_path(settings_path: PathBuf) -> Router<Arc<WebState>> {
     Router::new()
         .route("/api/config", axum::routing::get(get_config).put(put_config))
-        .route(
-            "/api/config/providers/{provider}/test",
-            axum::routing::post(test_provider_connection),
-        )
         .layer(Extension(settings_path))
 }
 
@@ -419,13 +358,6 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             Ok(json!(parsed))
         }
         "model_limits" => validate_model_limits(value),
-        "asset_rate_per_sec" => match value
-            .as_u64()
-            .filter(|v| *v >= 1 && *v <= u64::from(u32::MAX))
-        {
-            Some(v) => Ok(json!(v)),
-            None => Err("asset_rate_per_sec must be a positive integer".to_string()),
-        },
         "log_retention_days" => match value
             .as_u64()
             .filter(|v| *v >= 1 && *v <= u64::from(u32::MAX))
@@ -448,28 +380,12 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             .as_u64()
             .map(|v| json!(v))
             .ok_or_else(|| "project_env_idle_minutes must be a non-negative integer".to_string()),
-        "fofa_key" | "quake_key" | "yingtu_key" | "shodan_key" | "fengniao_key" => {
-            match value.as_str() {
-                Some(raw) => {
-                    if raw.chars().any(char::is_control) {
-                        Err(format!("{key} must not contain control characters"))
-                    } else {
-                        // Empty / whitespace-only clears the saved key; errors never echo the value.
-                        Ok(json!(raw.trim()))
-                    }
-                }
-                None => Err(format!(
-                    "{key} must be a string (pass an empty string to clear the key)"
-                )),
-            }
-        }
         "auto_compact"
         | "microcompact"
         | "memory_auto_extract"
         | "memory_auto_consolidate"
         | "browser_headless"
         | "browser_block_private"
-        | "auto_add_dictionary"
         | "project_env_enabled" => value
             .as_bool()
             .map(|b| json!(b))
@@ -687,25 +603,6 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
                     base.browser_block_private = b;
                 }
             }
-            "asset_rate_per_sec" => {
-                if let Some(n) = value
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| *n > 0)
-                {
-                    base.asset_rate_per_sec = n;
-                }
-            }
-            "auto_add_dictionary" => {
-                if let Some(b) = value.as_bool() {
-                    base.auto_add_dictionary = b;
-                }
-            }
-            "fofa_key" => apply_key_setting(&mut base.fofa_key, value),
-            "quake_key" => apply_key_setting(&mut base.quake_key, value),
-            "yingtu_key" => apply_key_setting(&mut base.yingtu_key, value),
-            "shodan_key" => apply_key_setting(&mut base.shodan_key, value),
-            "fengniao_key" => apply_key_setting(&mut base.fengniao_key, value),
             "log_retention_days" => {
                 if let Some(n) = value
                     .as_u64()
@@ -969,20 +866,6 @@ where
             .collect();
         map.insert(EXTRA_MODELS_KEY.into(), json!(models));
     }
-    // Mapping-platform key environment overrides (same names/precedence as Config::resolve).
-    for (key, names) in [
-        ("fofa_key", &["OXSY_FOFA_KEY", "FOFA_KEY"][..]),
-        ("quake_key", &["OXSY_QUAKE_KEY", "QUAKE_KEY"][..]),
-        ("yingtu_key", &["OXSY_YINGTU_KEY", "YINGTU_KEY"][..]),
-        (
-            "shodan_key",
-            &["OXSY_SHODAN_KEY", "SHODAN_KEY", "SHODAN_API_KEY"][..],
-        ),
-    ] {
-        if let Some(value) = names.iter().find_map(|name| get(&env, name)) {
-            map.insert(key.into(), json!(value));
-        }
-    }
     if let Some(v) = get(&env, "OXSY_LOG_RETENTION_DAYS")
         .and_then(|raw| raw.parse::<u32>().ok())
         .filter(|v| *v >= 1)
@@ -1010,14 +893,6 @@ where
         }
     }
     map
-}
-
-/// Apply a key setting from a settings map: empty/whitespace clears, otherwise replaces.
-fn apply_key_setting(target: &mut Option<String>, value: &Value) {
-    if let Some(raw) = value.as_str() {
-        let trimmed = raw.trim();
-        *target = (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
 }
 
 /// Effective runtime config = startup base + user settings + project settings + environment,
@@ -1113,11 +988,6 @@ where
     cfg.model_limits = merged_model_limits;
     // Provider keys / retention come from the freshly resolved layers + env, never from a
     // stale startup base snapshot (removing a key from settings clears it immediately).
-    cfg.fofa_key = resolved.fofa_key;
-    cfg.quake_key = resolved.quake_key;
-    cfg.yingtu_key = resolved.yingtu_key;
-    cfg.shodan_key = resolved.shodan_key;
-    cfg.fengniao_key = resolved.fengniao_key;
     cfg.log_retention_days = resolved.log_retention_days;
     // Always take the fully resolved gate (layers + environment; removing the block restores
     // defaults immediately instead of leaving the previous runtime snapshot in place).
@@ -1213,23 +1083,9 @@ async fn get_config(
     }
 }
 
-/// Serialize the public config view. Only `{configured, hint}` is ever exposed for API keys;
-/// when no `fengniao_key` is saved, its status reflects the `FN_API_KEY` environment fallback.
+/// Serialize the public config view (never includes secrets).
 fn config_json_value(cfg: &Config) -> Value {
-    let mut out = serde_json::to_value(ConfigJson::from_config(cfg)).unwrap_or_else(|_| json!({}));
-    let saved_fengniao = cfg
-        .fengniao_key
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    if !saved_fengniao
-        && let Some(env_key) = crate::assets::company::api_key_from_env()
-        && let Some(map) = out.as_object_mut()
-        && let Ok(status) = serde_json::to_value(ProviderKeyStatus::from_key(Some(env_key.as_str())))
-    {
-        map.insert("fengniao_key".to_string(), status);
-    }
-    out
+    serde_json::to_value(ConfigJson::from_config(cfg)).unwrap_or_else(|_| json!({}))
 }
 
 /// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
@@ -1440,233 +1296,6 @@ async fn put_config(
     (StatusCode::OK, Json(out)).into_response()
 }
 
-// ---------------------------------------------------------------------------
-// Provider connection test (`POST /api/config/providers/{provider}/test`)
-// ---------------------------------------------------------------------------
-
-/// Providers accepted by the connection-test route.
-pub const PROVIDER_TEST_KEYS: [&str; 5] = ["fofa", "quake", "yingtu", "shodan", "fengniao"];
-
-#[cfg(test)]
-mod provider_test_override {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static BASES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-    fn map() -> &'static Mutex<HashMap<String, String>> {
-        BASES.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    pub(super) fn get(provider: &str) -> Option<String> {
-        map()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(provider)
-            .cloned()
-    }
-
-    /// 测试用：临时把某个平台的接口基地址指向本地模拟服务（Drop 时恢复）。
-    pub(super) struct BaseGuard {
-        provider: String,
-    }
-
-    impl BaseGuard {
-        pub(super) fn set(provider: &str, base: &str) -> Self {
-            map()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(provider.to_string(), base.to_string());
-            Self { provider: provider.to_string() }
-        }
-    }
-
-    impl Drop for BaseGuard {
-        fn drop(&mut self) {
-            map()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.provider);
-        }
-    }
-}
-
-/// Production builds always use the fixed official platform endpoints; only unit tests install
-/// a local mock override (never configurable through settings or environment).
-#[cfg(test)]
-fn test_provider_base_override(provider: &str) -> Option<String> {
-    provider_test_override::get(provider)
-}
-
-#[cfg(not(test))]
-fn test_provider_base_override(_provider: &str) -> Option<String> {
-    None
-}
-
-/// Remove the request key (raw and URL-encoded) plus any credential-looking fragments from an
-/// error message before returning it to the client or logging.
-fn scrub_provider_error(error: &str, key: &str) -> String {
-    let mut text = error.to_string();
-    if !key.is_empty() {
-        text = text.replace(key, "***");
-        let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
-        if encoded != key {
-            text = text.replace(&encoded, "***");
-        }
-    }
-    let text = crate::logs::redact_text(&text);
-    if text.chars().count() > 1000 {
-        let mut out: String = text.chars().take(1000).collect();
-        out.push('…');
-        out
-    } else {
-        text
-    }
-}
-
-fn configured_key_for_test(cfg: &Config, provider: &str) -> Option<String> {
-    let raw = match provider {
-        "fofa" => cfg.fofa_key.as_deref(),
-        "quake" => cfg.quake_key.as_deref(),
-        "yingtu" => cfg.yingtu_key.as_deref(),
-        "shodan" => cfg.shodan_key.as_deref(),
-        "fengniao" => {
-            let saved = cfg
-                .fengniao_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            return saved
-                .map(str::to_string)
-                .or_else(crate::assets::company::api_key_from_env);
-        }
-        _ => None,
-    };
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-/// `POST /api/config/providers/{provider}/test` — send one minimal request with the currently
-/// saved key and return `{ok, latency_ms, error}`. The key itself is never returned or logged.
-async fn test_provider_connection(
-    State(state): State<Arc<WebState>>,
-    Extension(settings_path): Extension<PathBuf>,
-    axum::extract::Path(provider): axum::extract::Path<String>,
-) -> Response {
-    let provider = provider.trim().to_ascii_lowercase();
-    if !PROVIDER_TEST_KEYS.contains(&provider.as_str()) {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            format!(
-                "unknown provider `{provider}` (expected one of: {})",
-                PROVIDER_TEST_KEYS.join(", ")
-            ),
-        );
-    }
-    let cfg = match effective_config(&state.config_snapshot(), &settings_path) {
-        Ok(cfg) => cfg,
-        Err(msg) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, msg),
-    };
-    let Some(key) = configured_key_for_test(&cfg, &provider) else {
-        return Json(json!({
-            "ok": false,
-            "latency_ms": 0,
-            "error": format!("未配置 {provider} 的 API Key，请先在设置中保存"),
-        }))
-        .into_response();
-    };
-    let policy = state.browser_pool.policy_config();
-    let ctx = crate::assets::ce_sources::CeQueryContext::new(&policy, None);
-    let started = std::time::Instant::now();
-    let result: Result<(), String> = match provider.as_str() {
-        "fofa" => {
-            let source = match test_provider_base_override("fofa") {
-                Some(base) => crate::assets::ce_sources::fofa::FofaSource::with_endpoints(
-                    Some(key.clone()),
-                    base.clone(),
-                    base,
-                ),
-                None => crate::assets::ce_sources::fofa::FofaSource::new(Some(key.clone())),
-            };
-            source
-                .check_connection(&ctx)
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }
-        "quake" => {
-            use crate::assets::ce_sources::CeSource as _;
-            let source = match test_provider_base_override("quake") {
-                Some(base) => crate::assets::ce_sources::quake::QuakeSource::with_endpoint(
-                    Some(key.clone()),
-                    format!(
-                        "{}/api/v3/search/quake_service",
-                        base.trim_end_matches('/')
-                    ),
-                ),
-                None => crate::assets::ce_sources::quake::QuakeSource::new(Some(key.clone())),
-            };
-            source
-                .query_domain("example.com", &ctx)
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }
-        "yingtu" => {
-            use crate::assets::ce_sources::CeSource as _;
-            let source = match test_provider_base_override("yingtu") {
-                Some(base) => crate::assets::ce_sources::yingtu::YingtuSource::with_base_url(
-                    Some(key.clone()),
-                    base,
-                ),
-                None => crate::assets::ce_sources::yingtu::YingtuSource::new(Some(key.clone())),
-            };
-            source
-                .query_domain("example.com", &ctx)
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }
-        "shodan" => {
-            use crate::assets::ce_sources::CeSource as _;
-            let source = match test_provider_base_override("shodan") {
-                Some(base) => crate::assets::ce_sources::shodan::ShodanSource::with_base_url(
-                    Some(key.clone()),
-                    base,
-                ),
-                None => crate::assets::ce_sources::shodan::ShodanSource::new(Some(key.clone())),
-            };
-            source
-                .query_domain("example.com", &ctx)
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }
-        "fengniao" => {
-            let base = match test_provider_base_override("fengniao") {
-                Some(base) => base,
-                None => crate::assets::company::base_url_from_env(),
-            };
-            let client = crate::assets::company::CompanyClient::new(base, Some(key.clone()));
-            client
-                .search_hint(&ctx, "测试企业")
-                .await
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }
-        _ => unreachable!("provider validated above"),
-    };
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match result {
-        Ok(()) => Json(json!({ "ok": true, "latency_ms": latency_ms, "error": null })).into_response(),
-        Err(err) => {
-            let message = scrub_provider_error(&err, &key);
-            Json(json!({ "ok": false, "latency_ms": latency_ms, "error": message })).into_response()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1763,17 +1392,7 @@ mod tests {
             json!({"enabled": true, "level": "high_and_medium", "exempt_paths": []})
         );
         assert_eq!(v["cwd"], dir.path().to_string_lossy().to_string());
-        // Key fields expose only {configured, hint}, never plaintext.
-        for key in ["fofa_key", "quake_key", "yingtu_key", "shodan_key", "fengniao_key"] {
-            assert_eq!(v[key], json!({"configured": false, "hint": ""}), "{key}: {v}");
-        }
         assert_eq!(v["log_retention_days"], 30);
-        // A configured key yields a 4-char hint, never the full value.
-        let mut with_key = cfg.clone();
-        with_key.fengniao_key = Some("PLACEHOLDER_SAVED_FENGNIAO_KEY_9876".into());
-        let v2 = serde_json::to_value(ConfigJson::from_config(&with_key)).unwrap();
-        assert_eq!(v2["fengniao_key"], json!({"configured": true, "hint": "9876"}));
-        assert!(!v2.to_string().contains("PLACEHOLDER_SAVED_FENGNIAO_KEY_9876"));
     }
 
     #[test]
@@ -2978,10 +2597,6 @@ mod tests {
                         "permissions" => json!({"allow": ["bash(echo *)"]}),
                         "risk_gate" => json!({"enabled": true, "level": "high_and_medium", "exempt_paths": []}),
                         "model_limits" => json!({"concurrent/model": {"context_window": 100_000}}),
-                        "asset_rate_per_sec" => json!(30),
-                        "auto_add_dictionary" => json!(false),
-                        "fofa_key" | "quake_key" | "yingtu_key" | "shodan_key"
-                        | "fengniao_key" => json!("PLACEHOLDER_CONCURRENT_KEY_1234"),
                         "log_retention_days" => json!(15),
                         "project_env_enabled" => json!(true),
                         "project_env_image" => json!("oxsy-agent/project-env"),
@@ -3004,353 +2619,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn auto_add_dictionary_is_whitelisted_validated_and_applied() {
-        let patch = json!({"auto_add_dictionary": false});
-        let clean = validate_patch(patch.as_object().unwrap()).unwrap();
-        assert_eq!(clean.get("auto_add_dictionary"), Some(&json!(false)));
-        let mut cfg = Config::default();
-        assert!(cfg.auto_add_dictionary);
-        apply_settings_map_to_config(&mut cfg, &clean);
-        assert!(!cfg.auto_add_dictionary);
-        assert!(!ConfigJson::from_config(&cfg).auto_add_dictionary);
-        assert!(validate_patch(json!({"auto_add_dictionary": "false"}).as_object().unwrap()).is_err());
-    }
-
-    #[test]
-    fn asset_rate_per_sec_is_whitelisted_validated_and_applied() {
-        let patch = json!({"asset_rate_per_sec": 35});
-        let clean = validate_patch(patch.as_object().unwrap()).unwrap();
-        assert_eq!(clean.get("asset_rate_per_sec"), Some(&json!(35)));
-        let mut cfg = Config::default();
-        apply_settings_map_to_config(&mut cfg, &clean);
-        assert_eq!(cfg.asset_rate_per_sec, 35);
-        assert_eq!(ConfigJson::from_config(&cfg).asset_rate_per_sec, 35);
-        for bad in [json!(0), json!(-1), json!("20"), json!(1.5), json!(u64::MAX)] {
-            let patch = json!({"asset_rate_per_sec": bad});
-            assert!(
-                validate_patch(patch.as_object().unwrap()).is_err(),
-                "should reject {bad}"
-            );
-        }
-    }
-
     #[tokio::test]
-    async fn provider_keys_get_only_status_and_put_saves_preserves_and_clears() {
-        let dir = TempDir::new("cfg-provider-keys");
+    async fn log_retention_days_is_whitelisted_validated_and_applied() {
+        let dir = TempDir::new("cfg-log-retention");
         let settings_path = dir.path().join("home").join("settings.json");
-        // Existing settings file with unrelated keys must be preserved on save.
-        crate::assets::ce_sources::test_support::write_settings_file(
-            &settings_path,
-            r#"{"custom_user_key":{"keep":true},"mcp_servers":{"fs":{"command":"echo"}}}"#,
-        );
-        let (app, _state) = make_app_state(&dir, settings_path.clone());
-
-        let (st, v) = req(&app, "GET", "/api/config", b"").await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        for key in ["fofa_key", "quake_key", "yingtu_key", "shodan_key"] {
-            assert_eq!(v[key], json!({"configured": false, "hint": ""}), "{key}: {v}");
-        }
-        assert!(v["fengniao_key"]["configured"].is_boolean());
-        assert!(v["fengniao_key"]["hint"].is_string());
-        assert!(!v.to_string().contains("PLACEHOLDER"));
-
-        let entries = [
-            ("fofa_key", "PLACEHOLDER_FOFA_SAVED_KEY_1111", "1111"),
-            ("quake_key", "PLACEHOLDER_QUAKE_SAVED_KEY_2222", "2222"),
-            ("yingtu_key", "PLACEHOLDER_YINGTU_SAVED_KEY_3333", "3333"),
-            ("shodan_key", "PLACEHOLDER_SHODAN_SAVED_KEY_4444", "4444"),
-            ("fengniao_key", "PLACEHOLDER_FN_SAVED_KEY_5555", "5555"),
-        ];
-        let mut patch = Map::new();
-        for (key, value, _) in entries {
-            patch.insert(key.to_string(), json!(value));
-        }
-        let body = serde_json::to_vec(&Value::Object(patch)).unwrap();
-        let (st, v) = req(&app, "PUT", "/api/config", &body).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["saved"], true);
-        let response_text = v.to_string();
-        for (key, value, hint) in entries {
-            assert_eq!(v[key], json!({"configured": true, "hint": hint}), "{key}: {v}");
-            assert!(!response_text.contains(value), "plaintext {key} leaked in PUT response");
-        }
-        // Stored file keeps every saved key and the pre-existing unrelated settings.
-        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-        for (key, value, _) in entries {
-            assert_eq!(stored[key], json!(value), "stored {key}");
-        }
-        assert_eq!(stored["custom_user_key"], json!({"keep": true}));
-        assert!(stored["mcp_servers"]["fs"]["command"].is_string());
-
-        // GET after save returns the same status-only view (never plaintext).
-        let (st, v) = req(&app, "GET", "/api/config", b"").await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        let text = v.to_string();
-        for (key, value, hint) in entries {
-            assert_eq!(v[key], json!({"configured": true, "hint": hint}), "{key}: {v}");
-            assert!(!text.contains(value), "plaintext {key} leaked in GET response");
-        }
-
-        // Replace one key and clear another with an empty string.
-        let (st, v) = req(
-            &app,
-            "PUT",
-            "/api/config",
-            br#"{"fofa_key":"PLACEHOLDER_FOFA_REPLACED_KEY_9999","quake_key":""}"#,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["fofa_key"], json!({"configured": true, "hint": "9999"}));
-        assert_eq!(v["quake_key"], json!({"configured": false, "hint": ""}));
-        let (st, v) = req(&app, "GET", "/api/config", b"").await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["fofa_key"], json!({"configured": true, "hint": "9999"}));
-        assert_eq!(v["quake_key"], json!({"configured": false, "hint": ""}));
-        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-        assert_eq!(stored["fofa_key"], json!("PLACEHOLDER_FOFA_REPLACED_KEY_9999"));
-        assert_eq!(stored["quake_key"], json!(""));
-        assert_eq!(stored["custom_user_key"], json!({"keep": true}));
-
-        // First use: settings file (and parent dir) does not exist yet but saving still succeeds.
-        let fresh_path = dir.path().join("fresh").join("settings.json");
-        assert!(!fresh_path.exists());
-        let (fresh_app, _) = make_app_state(&dir, fresh_path.clone());
-        let (st, v) = req(
-            &fresh_app,
-            "PUT",
-            "/api/config",
-            br#"{"fengniao_key":"PLACEHOLDER_FN_FRESH_KEY_7777"}"#,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["fengniao_key"], json!({"configured": true, "hint": "7777"}));
-        assert!(fresh_path.is_file(), "settings file must be auto-created");
-        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&fresh_path).unwrap()).unwrap();
-        assert_eq!(stored["fengniao_key"], json!("PLACEHOLDER_FN_FRESH_KEY_7777"));
-
-        // Invalid key values are rejected without echoing the value.
-        let (st, v) = req(&fresh_app, "PUT", "/api/config", br#"{"fofa_key":123456}"#).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-        assert!(!v.to_string().contains("123456"), "{v}");
-        let (st, v) = req(
-            &fresh_app,
-            "PUT",
-            "/api/config",
-            b"{\"fofa_key\":\"bad\\nvalue\"}",
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-        assert!(!v.to_string().contains("value"), "{v}");
-    }
-
-    #[tokio::test]
-    async fn provider_key_save_takes_effect_without_restart() {
-        let _home = crate::config::test_support::IsolatedOxsyHome::new("cfg-key-hot").await;
-        let dir = TempDir::new("cfg-key-hot-dir");
-        let settings_path = default_settings_path();
-        let (app, _state) = make_app_state(&dir, settings_path.clone());
-        let source = crate::assets::ce_sources::CeSettingsSource::new(dir.path())
-            .with_user_settings_path(&settings_path)
-            .with_project_settings_path(dir.path().join(".0xsy").join("settings.json"))
-            .with_env_map(HashMap::new());
-        use crate::assets::ce_sources::CePlatform;
-        let key1 = "PLACEHOLDER_HOT_FOFA_KEY_AAAA";
-        let key2 = "PLACEHOLDER_HOT_FOFA_KEY_BBBB";
-        assert!(!source.lookup(CePlatform::Fofa).is_configured());
-
-        let body = json!({"fofa_key": key1}).to_string();
-        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        let resolved = source.lookup(CePlatform::Fofa);
-        assert!(resolved.is_configured());
-        assert_eq!(resolved.resolve(CePlatform::Fofa).unwrap().key, key1);
-
-        let body = json!({"fofa_key": key2}).to_string();
-        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(source.lookup(CePlatform::Fofa).resolve(CePlatform::Fofa).unwrap().key, key2);
-
-        let (st, v) = req(&app, "PUT", "/api/config", br#"{"fofa_key":""}"#).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert!(!source.lookup(CePlatform::Fofa).is_configured());
-
-        // Fengniao key saved through the API is visible to Config::load immediately.
-        let body = json!({"fengniao_key": "PLACEHOLDER_HOT_FN_KEY_CCCC"}).to_string();
-        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        let cfg = Config::load(dir.path()).unwrap();
-        assert_eq!(cfg.fengniao_key.as_deref(), Some("PLACEHOLDER_HOT_FN_KEY_CCCC"));
-
-        // log_retention_days is whitelisted, validated and applied.
+        let (app, state) = make_app_state(&dir, settings_path.clone());
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"log_retention_days":7}"#).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         assert_eq!(v["log_retention_days"], 7);
-        assert_eq!(Config::load(dir.path()).unwrap().log_retention_days, 7);
+        assert_eq!(state.config_snapshot().log_retention_days, 7);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(stored["log_retention_days"], 7);
         for bad in [json!(0), json!(-1), json!("30"), json!(1.5)] {
             let body = json!({"log_retention_days": bad}).to_string();
             let (st, _) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "should reject {bad}");
         }
-    }
-
-    #[tokio::test]
-    async fn provider_connection_test_uses_saved_key_and_scrubs_errors() {
-        use crate::assets::ce_sources::test_support::{MockReply, start_mock};
-        const FOFA_KEY: &str = "PLACEHOLDER_TEST_FOFA_KEY_A1B2";
-        const QUAKE_KEY: &str = "PLACEHOLDER_TEST_QUAKE_KEY_C3D4";
-        const YINGTU_KEY: &str = "PLACEHOLDER_TEST_YINGTU_KEY_E5F6";
-        const SHODAN_KEY: &str = "PLACEHOLDER_TEST_SHODAN_KEY_G7H8";
-        const FN_KEY: &str = "PLACEHOLDER_TEST_FN_KEY_I9J0";
-        const WRONG_KEY: &str = "PLACEHOLDER_WRONG_PROVIDER_KEY_0000";
-
-        let mock = start_mock(move |req| {
-            match req.path.as_str() {
-                "/api/v1/info/my" => {
-                    let key = req.query_value("key").unwrap_or("");
-                    if key == FOFA_KEY {
-                        MockReply::json(r#"{"username":"tester","isvip":false}"#)
-                    } else {
-                        MockReply::status(
-                            401,
-                            json!({"error": format!("invalid key {key}")}).to_string(),
-                        )
-                    }
-                }
-                "/api/v3/search/quake_service" => {
-                    let key = req.header("x-quaketoken").unwrap_or("");
-                    if key == QUAKE_KEY {
-                        MockReply::json(r#"{"code":0,"data":[]}"#)
-                    } else {
-                        MockReply::json(r#"{"code":401,"message":"invalid token"}"#)
-                    }
-                }
-                "/openApi/search" => {
-                    let key = req.query_value("api-key").unwrap_or("");
-                    if key == YINGTU_KEY {
-                        MockReply::json(r#"{"code":200,"data":{"arr":[]}}"#)
-                    } else {
-                        MockReply::json(r#"{"code":401,"message":"invalid api key"}"#)
-                    }
-                }
-                "/dns/domain/example.com" => {
-                    let key = req.query_value("key").unwrap_or("");
-                    if key == SHODAN_KEY {
-                        MockReply::json(r#"{"domain":"example.com","subdomains":[]}"#)
-                    } else {
-                        MockReply::json(json!({"error": format!("Invalid API key {key}")}).to_string())
-                    }
-                }
-                "/prod-qbb-api/skills/searchHint" => {
-                    let key = req.query_value("apikey").unwrap_or("");
-                    if key == FN_KEY {
-                        MockReply::json(r#"{"code":200,"success":true,"data":[]}"#)
-                    } else {
-                        MockReply::json(
-                            json!({"code": 9999, "success": false, "msg": format!("invalid apikey {key}")})
-                                .to_string(),
-                        )
-                    }
-                }
-                _ => MockReply::status(404, r#"{"error":"not found"}"#),
-            }
-        })
-        .await;
-        let fn_base = format!("{}/prod-qbb-api", mock.base);
-        let _guard_fofa = provider_test_override::BaseGuard::set("fofa", &mock.base);
-        let _guard_quake = provider_test_override::BaseGuard::set("quake", &mock.base);
-        let _guard_yingtu = provider_test_override::BaseGuard::set("yingtu", &mock.base);
-        let _guard_shodan = provider_test_override::BaseGuard::set("shodan", &mock.base);
-        let _guard_fn = provider_test_override::BaseGuard::set("fengniao", &fn_base);
-
-        let dir = TempDir::new("cfg-provider-test");
-        let settings_path = dir.path().join("settings.json");
-        // Local mock lives on loopback: allow private addresses for this test state only.
-        let mut cfg = base_config(&dir);
-        cfg.browser_block_private = false;
-        let state = Arc::new(WebState::new(
-            cfg,
-            Arc::new(ScriptedProvider::new(vec![])),
-            Arc::new(ToolRegistry::new()),
-            Arc::new(McpManager::empty()),
-            None,
-        ));
-        let app = router_with_path(settings_path).with_state(Arc::clone(&state));
-        let body = json!({
-            "fofa_key": FOFA_KEY,
-            "quake_key": QUAKE_KEY,
-            "yingtu_key": YINGTU_KEY,
-            "shodan_key": SHODAN_KEY,
-            "fengniao_key": FN_KEY,
-        })
-        .to_string();
-        let (st, v) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-
-        for provider in ["fofa", "quake", "yingtu", "shodan", "fengniao"] {
-            let (st, v) = req(
-                &app,
-                "POST",
-                &format!("/api/config/providers/{provider}/test"),
-                b"",
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "{provider}: {v}");
-            assert_eq!(v["ok"], true, "{provider}: {v}");
-            assert!(v["latency_ms"].is_u64(), "{provider}: {v}");
-            assert!(v["error"].is_null(), "{provider}: {v}");
-            let text = v.to_string();
-            for key in [FOFA_KEY, QUAKE_KEY, YINGTU_KEY, SHODAN_KEY, FN_KEY] {
-                assert!(!text.contains(key), "{provider} response leaked key: {text}");
-            }
-        }
-        // Each mock request carried the saved key (no request without credentials).
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 5, "one minimal query per provider");
-        assert!(requests.iter().any(|r| r.path == "/api/v1/info/my" && r.query_value("key") == Some(FOFA_KEY)));
-        assert!(requests.iter().any(|r| r.path == "/api/v3/search/quake_service" && r.header("x-quaketoken") == Some(QUAKE_KEY)));
-        assert!(requests.iter().any(|r| r.path == "/openApi/search" && r.query_value("api-key") == Some(YINGTU_KEY)));
-        assert!(requests.iter().any(|r| r.path == "/dns/domain/example.com" && r.query_value("key") == Some(SHODAN_KEY)));
-        assert!(requests.iter().any(|r| r.path == "/prod-qbb-api/skills/searchHint" && r.query_value("apikey") == Some(FN_KEY)));
-
-        // Failure paths: ok=false with sanitized errors (echoed key and query params masked).
-        let body = json!({"fofa_key": WRONG_KEY, "fengniao_key": WRONG_KEY}).to_string();
-        let (st, _) = req(&app, "PUT", "/api/config", body.as_bytes()).await;
-        assert_eq!(st, StatusCode::OK);
-        for provider in ["fofa", "fengniao"] {
-            let (st, v) = req(
-                &app,
-                "POST",
-                &format!("/api/config/providers/{provider}/test"),
-                b"",
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "{provider}: {v}");
-            assert_eq!(v["ok"], false, "{provider}: {v}");
-            assert!(v["latency_ms"].is_u64(), "{provider}: {v}");
-            let error = v["error"].as_str().unwrap_or("");
-            assert!(!error.is_empty(), "{provider}: {v}");
-            assert!(!error.contains(WRONG_KEY), "{provider} error leaked key: {error}");
-            let text = v.to_string();
-            assert!(!text.contains(WRONG_KEY), "{provider} response leaked key: {text}");
-            assert!(!error.contains("apikey=") || error.contains("apikey=****"), "{provider}: {error}");
-            assert!(!error.contains("key=") || error.contains("key=****") || error.contains("key=***"), "{provider}: {error}");
-            assert!(!error.contains("?"), "{provider} error contains query: {error}");
-        }
-
-        // Missing key: no request sent, ok=false with a hint.
-        let (st, _) = req(&app, "PUT", "/api/config", br#"{"shodan_key":""}"#).await;
-        assert_eq!(st, StatusCode::OK);
-        let before = mock.request_count();
-        let (st, v) = req(&app, "POST", "/api/config/providers/shodan/test", b"").await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["ok"], false, "{v}");
-        assert!(v["error"].as_str().unwrap_or("").contains("未配置"), "{v}");
-        assert_eq!(mock.request_count(), before, "unconfigured key must not send requests");
-
-        // Unknown provider is rejected.
-        let (st, v) = req(&app, "POST", "/api/config/providers/unknown/test", b"").await;
-        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
     }
 
     #[tokio::test]

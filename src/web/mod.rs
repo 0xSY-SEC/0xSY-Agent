@@ -1524,65 +1524,6 @@ pub(crate) fn router_with_guard(
     }))
 }
 
-/// Validate the ownership query scope (`project_id` / `session_id`) on the asset list and
-/// export endpoints. Those handlers live in `crate::assets::http`, so the check is applied here
-/// as a narrow route middleware: unknown project or malformed session -> 400, a session that
-/// does not belong to the named project -> 403.
-async fn validate_asset_scope_middleware(
-    axum::extract::State(state): axum::extract::State<Arc<WebState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path();
-    if req.method() == Method::GET && (path == "/api/assets" || path == "/api/assets/export") {
-        let query = req.uri().query().unwrap_or("");
-        let pairs: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let project_id = pairs
-            .get("project_id")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let session_id = pairs
-            .get("session_id")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(pid) = project_id.as_deref()
-            && state.projects.get(pid).is_none()
-        {
-            return api::json_error(
-                StatusCode::BAD_REQUEST,
-                format!("unknown project_id `{pid}`"),
-            );
-        }
-        if let Some(sid) = session_id.as_deref()
-            && crate::session::validate_session_id(sid).is_err()
-        {
-            return api::json_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid `session_id` `{sid}`"),
-            );
-        }
-        // Only reject a conflicting pair when the session records an explicit owner project
-        // (legacy sessions without metadata are filtered by raw session_id by the asset
-        // handlers and must stay readable).
-        if let (Some(pid), Some(sid)) = (project_id.as_deref(), session_id.as_deref()) {
-            let owner = crate::session_meta::load(&state.session_dir, sid)
-                .and_then(|meta| meta.project_id)
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty());
-            if let Some(owner) = owner
-                && owner != pid
-            {
-                return api::json_error(
-                    StatusCode::FORBIDDEN,
-                    format!("session_id `{sid}` belongs to project `{owner}`, not `{pid}`"),
-                );
-            }
-        }
-    }
-    next.run(req).await
-}
 
 fn build_app_router(state: Arc<WebState>) -> Router {
     let static_dir = state
@@ -1605,17 +1546,12 @@ fn build_app_router(state: Arc<WebState>) -> Router {
         .merge(blackboard_api::router())
         .merge(usage_api::router())
         .merge(crate::sitemap::http::router())
-        .merge(crate::assets::http::router())
         .merge(logs_api::router())
         .merge(intercepts_api::router())
         .merge(mcp_api::router())
         .merge(api::router())
         .route("/api", axum::routing::any(api::api_not_found))
         .route("/api/", axum::routing::any(api::api_not_found));
-    let api = api.layer(middleware::from_fn_with_state(
-        state.clone(),
-        validate_asset_scope_middleware,
-    ));
     let app = Router::new()
         .route("/ping", axum::routing::get(|| async { "ok" }))
         .merge(api)

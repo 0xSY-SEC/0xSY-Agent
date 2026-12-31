@@ -1484,17 +1484,6 @@ fn remove_session_derived_data(state: &WebState, session_id: &str) {
             "removed usage ledger entries for deleted session"
         );
     }
-    // Detach assets collected under this session instead of destroying evidence (same
-    // "detach, never silently destroy" rule as project deletion). Project-owned attribution is
-    // kept; `clear_project` clears it when the whole project is deleted.
-    let detached_assets = state.browser_pool.assets_store().clear_session(session_id);
-    if detached_assets > 0 {
-        tracing::info!(
-            session_id,
-            detached = detached_assets,
-            "detached assets for deleted session"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -316,17 +316,6 @@ async fn create_project(
     let created = tokio::task::spawn_blocking(move || projects.create(&input)).await;
     match created {
         Ok(Ok(project)) => {
-            let store = state.browser_pool.assets_store();
-            crate::assets::project_scope::sync_project_scope_assets(
-                &store,
-                &project.id,
-                project.scope.as_ref(),
-            );
-            crate::assets::project_scope::sync_project_scope_dictionary(
-                &project.id,
-                project.scope.as_ref(),
-                &state.cwd,
-            );
             let project_cwd = if project.cwd.trim().is_empty() {
                 state.cwd.clone()
             } else {
@@ -410,17 +399,6 @@ async fn update_project(
     let updated = tokio::task::spawn_blocking(move || projects.update(&id, &patch)).await;
     match updated {
         Ok(Ok(project)) => {
-            let store = state.browser_pool.assets_store();
-            crate::assets::project_scope::sync_project_scope_assets(
-                &store,
-                &project.id,
-                project.scope.as_ref(),
-            );
-            crate::assets::project_scope::sync_project_scope_dictionary(
-                &project.id,
-                project.scope.as_ref(),
-                &state.cwd,
-            );
             Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
         }
         Ok(Err(err)) => project_error_response(err),
@@ -557,24 +535,20 @@ async fn delete_project(
         let vulns = state.browser_pool.vuln_store().remove_by_project(&id);
         let traffic = state.traffic.remove_by_project(&id);
         let sites = state.browser_pool.sitemap_store().remove_by_project(&id);
-        let assets = state.browser_pool.assets_store().remove_by_project(&id);
         json!({
             "vulns": vulns,
             "traffic": traffic,
             "sites": sites,
-            "assets": assets,
             "purged": true,
         })
     } else {
         let vulns = state.browser_pool.vuln_store().clear_project(&id);
         let traffic = state.traffic.clear_project(&id);
         let sites = state.browser_pool.sitemap_store().clear_project(&id);
-        let assets = state.browser_pool.assets_store().clear_project(&id);
         json!({
             "vulns": vulns,
             "traffic": traffic,
             "sites": sites,
-            "assets": assets,
             "purged": false,
         })
     };
@@ -2354,7 +2328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_scope_single_ips_are_saved_and_synced_to_assets() {
+    async fn project_scope_single_ips_are_saved_and_validated() {
         let _home = crate::config::test_support::IsolatedOxsyHome::new("project-scope-ips").await;
         let dir = TempDir::new("project-api-scope-ips");
         let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
@@ -2388,25 +2362,7 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
         assert!(bad["error"].as_str().unwrap_or("").contains("ips"), "{bad}");
 
-        // Scope entries were written into the project's asset list with source project_scope.
-        let store = state.browser_pool.assets_store();
-        let (nodes, total) = store.list(&crate::assets::AssetFilter {
-            project_id: Some(project_id.clone()),
-            limit: 100,
-            ..Default::default()
-        });
-        assert_eq!(total, 3, "{nodes:?}");
-        for node in &nodes {
-            assert!(node.sources.iter().any(|s| s.source == crate::assets::AssetSource::ProjectScope));
-            assert_eq!(node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(false));
-        }
-        assert!(nodes.iter().any(|n| n.value == "dev-shop.example.com"
-            && n.kind == crate::assets::AssetKind::Domain));
-        assert!(nodes.iter().any(|n| n.value == "10.0.0.8"
-            && n.kind == crate::assets::AssetKind::Ip));
-        assert!(nodes.iter().any(|n| n.value == "192.168.10.0/24"));
-
-        // Remove single IP and domain via PATCH: assets remain but are marked out_of_scope.
+        // PATCH normalizes and persists the updated scope.
         let (st, patched) = send(
             &app,
             patch_json(
@@ -2416,16 +2372,11 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{patched}");
-        let (nodes, total) = store.list(&crate::assets::AssetFilter {
-            project_id: Some(project_id.clone()),
-            limit: 100,
-            ..Default::default()
-        });
-        assert_eq!(total, 3);
-        let ip_node = nodes.iter().find(|n| n.value == "10.0.0.8").unwrap();
-        assert_eq!(ip_node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(true));
-        let cidr_node = nodes.iter().find(|n| n.value == "192.168.10.0/24").unwrap();
-        assert_eq!(cidr_node.attributes.get("out_of_scope").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(patched["project"]["scope"]["cidrs"], json!(["192.168.10.0/24"]));
+        let stored = state.projects.get(&project_id).unwrap().scope.unwrap();
+        assert!(stored.domains.is_empty());
+        assert!(stored.ips.is_empty());
+        assert_eq!(stored.cidrs, vec!["192.168.10.0/24".to_string()]);
     }
 
     #[tokio::test]

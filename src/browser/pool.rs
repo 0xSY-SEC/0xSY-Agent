@@ -133,9 +133,6 @@ pub struct BrowserPool {
     create_lock: tokio::sync::Mutex<()>,
     sitemap_config: crate::sitemap::SitemapConfig,
     sitemap_store: std::sync::OnceLock<Arc<crate::sitemap::SiteMapStore>>,
-    /// JSONL path used when lazily creating [`BrowserPool::assets_store`] (`None` = in-memory).
-    assets_persist_path: Option<PathBuf>,
-    assets_store: std::sync::OnceLock<Arc<crate::assets::AssetStore>>,
 }
 
 impl std::fmt::Debug for BrowserPool {
@@ -172,8 +169,6 @@ impl BrowserPool {
             create_lock: tokio::sync::Mutex::new(()),
             sitemap_config: crate::sitemap::SitemapConfig::default(),
             sitemap_store: std::sync::OnceLock::new(),
-            assets_persist_path: None,
-            assets_store: std::sync::OnceLock::new(),
         }
     }
 
@@ -190,7 +185,6 @@ impl BrowserPool {
             None
         }));
         pool.sitemap_config = crate::sitemap::SitemapConfig::from_config(cfg);
-        pool.assets_persist_path = Some(crate::assets::default_assets_persist_path());
         pool
     }
 
@@ -213,31 +207,6 @@ impl BrowserPool {
             .clone()
     }
 
-    /// Override the asset JSONL path used when the lazy asset store is first created.
-    pub fn with_assets_persist_path(mut self, path: Option<PathBuf>) -> Self {
-        self.assets_persist_path = path;
-        self
-    }
-
-    /// Shared asset data layer store (created lazily; persistent only when an asset JSONL path
-    /// is configured — production pools point at `<oxsy_home>/assets/assets.jsonl`).
-    pub fn assets_store(&self) -> Arc<crate::assets::AssetStore> {
-        self.assets_store
-            .get_or_init(|| {
-                let store = crate::assets::AssetStore::new(crate::assets::AssetStoreConfig::default());
-                match self.assets_persist_path.clone() {
-                    Some(path) => Arc::new(store.with_persist_path(path)),
-                    None => Arc::new(store),
-                }
-            })
-            .clone()
-    }
-
-    /// Install an explicit asset store before it is first accessed (tests / custom wiring).
-    /// Returns `false` when a store was already created.
-    pub fn install_assets_store(&self, store: Arc<crate::assets::AssetStore>) -> bool {
-        self.assets_store.set(store).is_ok()
-    }
 
     pub fn sitemap_config(&self) -> &crate::sitemap::SitemapConfig {
         &self.sitemap_config

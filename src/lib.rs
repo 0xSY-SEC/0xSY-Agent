@@ -22,7 +22,6 @@
 //! - [`vulns`]: persistent vulnerability/finding annotations over captured traffic + live stream
 
 pub mod agents;
-pub mod assets;
 pub mod attachments;
 pub mod blackboard;
 pub mod browser;

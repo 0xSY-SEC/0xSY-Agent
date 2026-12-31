@@ -321,10 +321,7 @@ pub fn resolve_pool_for_tool_scoped(
     let home = crate::config::oxsy_home_dir().unwrap_or_else(|| std::env::temp_dir().join("oxsy-home"));
     let profiles_root = home.join("browser").join("profiles");
     let shot_root = base.screenshot_dir.clone();
-    let pool = Arc::new(
-        BrowserPool::new(base, traffic, profiles_root, shot_root)
-            .with_assets_persist_path(Some(crate::assets::default_assets_persist_path())),
-    );
+    let pool = Arc::new(BrowserPool::new(base, traffic, profiles_root, shot_root));
     guard.default_by_output_dir.insert(tool_output_dir.to_path_buf(), Arc::downgrade(&pool));
     Ok(pool)
 }

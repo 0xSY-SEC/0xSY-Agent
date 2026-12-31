@@ -8,7 +8,7 @@ import {
   RISK_GATE_LEVEL_OPTIONS,
   type RiskGateLevel,
 } from "@/lib/config-api";
-import { validateReconBaseUrl } from "@/lib/recon";
+import { stripReconBaseUrlTrailingSlash, validateReconBaseUrl } from "@/lib/recon";
 import type { ModelLimitOverride } from "@/lib/types";
 
 export interface ConfigDraft {
@@ -290,7 +290,7 @@ export function mapBackendConfigErrorToFields(message: string): Partial<Record<s
     }
     return { risk_gate: `危险操作拦截配置无效：${trimmed}` };
   }
-  if (trimmed.includes("recon_base_url") || /recon/i.test(trimmed)) {
+  if (trimmed.includes("recon_base_url")) {
     return { recon_base_url: `Recon 服务地址：${trimmed.replace(/^recon_base_url\s+/, "")}` };
   }
 
@@ -344,7 +344,11 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (JSON.stringify(parseModelsText(draft.llm_models_text)) !== JSON.stringify(snapshot.llm_fallback_models)) {
     return true;
   }
-  if (draft.recon_base_url.trim() !== snapshot.recon_base_url.trim()) return true;
+  if (
+    stripReconBaseUrlTrailingSlash(draft.recon_base_url) !== stripReconBaseUrlTrailingSlash(snapshot.recon_base_url)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -472,8 +476,8 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
     patch.llm_fallback_models = models;
   }
 
-  const reconBaseUrl = draft.recon_base_url.trim();
-  if (reconBaseUrl && reconBaseUrl !== snapshot.recon_base_url.trim()) {
+  const reconBaseUrl = stripReconBaseUrlTrailingSlash(draft.recon_base_url);
+  if (reconBaseUrl && reconBaseUrl !== stripReconBaseUrlTrailingSlash(snapshot.recon_base_url)) {
     patch.recon_base_url = reconBaseUrl;
   }
 

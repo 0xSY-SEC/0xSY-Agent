@@ -2,7 +2,7 @@
 // Secrets such as `api_key` are never part of the returned model and are stripped on write.
 
 import { ApiError } from "./api";
-import { normalizeReconBaseUrl } from "./recon";
+import { normalizeReconBaseUrl, stripReconBaseUrlTrailingSlash } from "./recon";
 import type { ModelLimitOverride } from "./types";
 import { isRecord } from "./utils";
 
@@ -136,6 +136,50 @@ export interface ConfigResponse extends AppConfig {
   restart_required?: string[];
 }
 
+/** Friendly names for backend `restart_required` keys (long-lived browser pool fields). */
+export const RESTART_REQUIRED_LABELS: Record<string, string> = {
+  max_tokens: "最大输出 Tokens",
+  llm_max_retries: "最大重试次数",
+  llm_retry_base_ms: "重试基础间隔",
+  llm_retry_max_ms: "重试最大间隔",
+  llm_fallback_models: "备用模型链",
+  browser_headless: "无头浏览器",
+  browser_idle_timeout_ms: "浏览器空闲回收超时",
+  browser_block_private: "内网地址拦截",
+  log_retention_days: "日志保留天数",
+};
+
+/** Keys that apply without restarting; ignore them even if a backend includes them. */
+const HOT_CONFIG_KEYS = new Set(["risk_gate", "recon_base_url"]);
+
+export interface ConfigSaveToast {
+  title: string;
+  description: string;
+}
+
+/** Build the save-result toast copy from `PUT /api/config` response metadata. */
+export function configSaveToast(
+  response: Pick<ConfigResponse, "saved" | "runtime_updated" | "restart_required">,
+): ConfigSaveToast {
+  const saved = response.saved !== false;
+  if (!saved) return { title: "配置未变更", description: "后端未检测到需要写入的变更" };
+  const restartLabels = (response.restart_required ?? [])
+    .filter((key) => typeof key === "string" && key.trim() !== "" && !HOT_CONFIG_KEYS.has(key))
+    .map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
+  let description: string;
+  if (response.runtime_updated === false) {
+    description =
+      restartLabels.length > 0
+        ? `配置已保存；以下项需重启 oxsy web 后生效：${restartLabels.join("、")}`
+        : "配置已保存，需重启 oxsy web 后生效";
+  } else if (restartLabels.length > 0) {
+    description = `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`;
+  } else {
+    description = "改动已即时热更新到运行中的会话";
+  }
+  return { title: "配置已保存", description };
+}
+
 function str(value: unknown, fallbackValue: string): string {
   return typeof value === "string" ? value : fallbackValue;
 }
@@ -242,7 +286,7 @@ export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
           : key === "risk_gate"
             ? normalizeRiskGateConfig(source[key])
             : key === "recon_base_url" && typeof source[key] === "string"
-              ? source[key].trim()
+              ? stripReconBaseUrlTrailingSlash(source[key])
               : source[key];
     }
   }

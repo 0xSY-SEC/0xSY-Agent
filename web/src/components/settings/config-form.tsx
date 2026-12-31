@@ -37,7 +37,14 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, getModelLimits } from "@/lib/api";
-import { type AppConfig, type ConfigPatch, RISK_GATE_LEVEL_OPTIONS, updateConfig } from "@/lib/config-api";
+import {
+  type AppConfig,
+  type ConfigPatch,
+  configSaveToast,
+  RESTART_REQUIRED_LABELS,
+  RISK_GATE_LEVEL_OPTIONS,
+  updateConfig,
+} from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
 import { DEFAULT_RECON_BASE_URL } from "@/lib/recon";
 import type { ModelInfo } from "@/lib/types";
@@ -50,20 +57,6 @@ const PERMISSION_OPTIONS = [
   { value: "plan", label: "plan（计划模式）" },
   { value: "dontAsk", label: "dontAsk（不询问）" },
 ] as const;
-
-/** Friendly names for backend `restart_required` keys (long-lived provider / browser pool). */
-const RESTART_REQUIRED_LABELS: Record<string, string> = {
-  max_tokens: "最大输出 Tokens",
-  llm_max_retries: "最大重试次数",
-  llm_retry_base_ms: "重试基础间隔",
-  llm_retry_max_ms: "重试最大间隔",
-  llm_fallback_models: "备用模型链",
-  browser_headless: "无头浏览器",
-  browser_idle_timeout_ms: "浏览器空闲回收超时",
-  browser_block_private: "内网地址拦截",
-  log_retention_days: "日志保留天数",
-  recon_base_url: "Recon 服务地址",
-};
 
 const EMPTY_MODELS: ModelInfo[] = [];
 
@@ -332,26 +325,12 @@ export function ConfigForm({
       setSnapshot(nextSnapshot);
       setDraft(draftFromConfig(nextSnapshot));
       setLimitEdit(null);
-      const restart = (serverConfig.restart_required ?? []).filter((key) => key !== "risk_gate");
+      const restart = (serverConfig.restart_required ?? []).filter(
+        (key) => key !== "risk_gate" && key !== "recon_base_url" && Object.hasOwn(RESTART_REQUIRED_LABELS, key),
+      );
       setRestartRequiredKeys(new Set(restart));
-      const restartLabels = restart.map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
-      // Fields are optional on older backends: missing runtime_updated keeps the legacy wording.
-      const runtimeUpdated = serverConfig.runtime_updated;
-      const saved = serverConfig.saved !== false;
-      let description: string;
-      if (!saved) {
-        description = "后端未检测到需要写入的变更";
-      } else if (restartLabels.length > 0) {
-        description =
-          runtimeUpdated === false
-            ? `配置已保存；以下项需重启 oxsy web 后生效：${restartLabels.join("、")}`
-            : `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`;
-      } else if (runtimeUpdated === false) {
-        description = "配置已保存，需重启 oxsy web 后生效";
-      } else {
-        description = "改动已即时热更新到运行中的会话";
-      }
-      toast.success(saved ? "配置已保存" : "配置未变更", { description });
+      const toastResult = configSaveToast(serverConfig);
+      toast.success(toastResult.title, { description: toastResult.description });
       try {
         await onSaved?.(nextSnapshot);
       } catch {

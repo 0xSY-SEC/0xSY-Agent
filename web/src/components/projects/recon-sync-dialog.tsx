@@ -20,8 +20,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { listReconProjects, syncProjectRecon } from "@/lib/api";
 import {
+  formatSkippedInvalid,
+  RECON_SKIPPED_DISPLAY_LIMIT,
   RECON_SYNC_MODE_OPTIONS,
   type ReconProject,
+  type ReconSkippedInvalid,
   type ReconSyncMode,
   type ReconSyncResult,
   reconSyncSummary,
@@ -39,12 +42,13 @@ export interface ReconSyncDialogProps {
 }
 
 /** Stable keys for duplicate skipped-invalid entries without relying on array indexes. */
-function keyedSkippedEntries(entries: string[]): { key: string; value: string }[] {
+function keyedSkippedEntries(entries: ReconSkippedInvalid[]): { key: string; label: string }[] {
   const counts = new Map<string, number>();
-  return entries.slice(0, 20).map((value) => {
-    const count = counts.get(value) ?? 0;
-    counts.set(value, count + 1);
-    return { key: `${value}#${count}`, value };
+  return entries.slice(0, RECON_SKIPPED_DISPLAY_LIMIT).map((entry) => {
+    const base = `${entry.field}\u0000${entry.value}\u0000${entry.reason}`;
+    const count = counts.get(base) ?? 0;
+    counts.set(base, count + 1);
+    return { key: `${base}#${count}`, label: formatSkippedInvalid(entry) };
   });
 }
 
@@ -55,7 +59,8 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
   const [reconProjects, setReconProjects] = React.useState<ReconProject[]>([]);
   const [selectedProjectId, setSelectedProjectId] = React.useState("");
   const [mode, setMode] = React.useState<ReconSyncMode>("merge");
-  const [includeAssets, setIncludeAssets] = React.useState(true);
+  const [includeAssets, setIncludeAssets] = React.useState(false);
+  const [includePrivateIps, setIncludePrivateIps] = React.useState(false);
   const [listLoading, setListLoading] = React.useState(false);
   const [listError, setListError] = React.useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = React.useState(0);
@@ -71,7 +76,8 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
     setReconProjects([]);
     setSelectedProjectId("");
     setMode("merge");
-    setIncludeAssets(true);
+    setIncludeAssets(false);
+    setIncludePrivateIps(false);
     setListError(null);
     setSubmitError(null);
     setResult(null);
@@ -137,7 +143,7 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
     try {
       const next = await syncProjectRecon(
         projectId,
-        { reconProjectId: selectedProjectId, mode, includeAssets },
+        { reconProjectId: selectedProjectId, mode, includeAssets, includePrivateIps },
         controller.signal,
       );
       if (controller.signal.aborted) return;
@@ -300,24 +306,59 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
               </div>
             ) : null}
 
-            <div className="flex items-start justify-between gap-3 rounded-md border border-border/70 bg-muted/20 px-3 py-3">
-              <div className="min-w-0 space-y-1">
-                <Label htmlFor="recon-sync-include-assets" className="text-xs font-medium">
-                  包含资产（include_assets）
-                </Label>
-                <p className="text-2xs leading-relaxed text-muted-foreground">
-                  默认开启：同时同步 Recon 收集到的资产条目；关闭后仅同步范围信息。
-                </p>
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-3 rounded-md border border-border/70 bg-muted/20 px-3 py-3">
+                <div className="min-w-0 space-y-1">
+                  <Label htmlFor="recon-sync-include-assets" className="text-xs font-medium">
+                    包含资产（include_assets）
+                  </Label>
+                  <p className="text-2xs leading-relaxed text-muted-foreground">
+                    默认关闭：仅同步 Recon 的授权范围；开启后同时同步 Recon 收集到的资产条目。
+                  </p>
+                </div>
+                <Switch
+                  id="recon-sync-include-assets"
+                  checked={includeAssets}
+                  onCheckedChange={(checked) => {
+                    setIncludeAssets(checked);
+                    if (!checked) setIncludePrivateIps(false);
+                  }}
+                  disabled={syncing}
+                  aria-label="包含资产"
+                  data-testid="recon-sync-include-assets"
+                  className="shrink-0"
+                />
               </div>
-              <Switch
-                id="recon-sync-include-assets"
-                checked={includeAssets}
-                onCheckedChange={setIncludeAssets}
-                disabled={syncing}
-                aria-label="包含资产"
-                data-testid="recon-sync-include-assets"
-                className="shrink-0"
-              />
+              {includeAssets ? (
+                <>
+                  <div
+                    className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
+                    data-testid="recon-sync-include-assets-warning"
+                  >
+                    <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+                    <span>将把 Recon 发现的资产域名/IP 并入授权 Scope</span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 rounded-md border border-border/70 bg-background/50 px-3 py-2">
+                    <div className="min-w-0 space-y-1">
+                      <Label htmlFor="recon-sync-include-private-ips" className="text-xs font-medium">
+                        包含私网 IP（include_private_ips）
+                      </Label>
+                      <p className="text-2xs leading-relaxed text-muted-foreground">
+                        包含私网 IP（10/8、172.16/12、192.168/16 等）
+                      </p>
+                    </div>
+                    <Switch
+                      id="recon-sync-include-private-ips"
+                      checked={includePrivateIps}
+                      onCheckedChange={setIncludePrivateIps}
+                      disabled={syncing}
+                      aria-label="包含私网 IP"
+                      data-testid="recon-sync-include-private-ips"
+                      className="shrink-0"
+                    />
+                  </div>
+                </>
+              ) : null}
             </div>
 
             {summary && result ? (
@@ -355,6 +396,37 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
                     </div>
                   ))}
                 </div>
+                {summary.ipCounts ? (
+                  <div className="space-y-2" data-testid="recon-sync-ip-counts">
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { label: "公网 IP", value: summary.ipCounts.public },
+                        { label: "私网已排除", value: summary.ipCounts.private_excluded },
+                        { label: "不安全地址已排除", value: summary.ipCounts.unsafe_excluded },
+                      ].map((item) => (
+                        <div
+                          key={item.label}
+                          className="rounded-md border border-border/60 bg-background/50 px-2 py-2 text-center"
+                        >
+                          <div className="text-2xs text-muted-foreground">{item.label}</div>
+                          <div className="text-xs font-semibold text-foreground tabular-nums">{item.value}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {summary.overLimit.length > 0 ? (
+                  <div
+                    className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs leading-relaxed text-amber-800 dark:text-amber-200"
+                    data-testid="recon-sync-over-limit"
+                  >
+                    {summary.overLimit.map((entry) => (
+                      <p key={`${entry.field}-${entry.count}`}>
+                        超过上限未同步：{entry.field} ×{entry.count}
+                      </p>
+                    ))}
+                  </div>
+                ) : null}
                 <p className="text-xs text-muted-foreground">
                   跳过非法条目：
                   <span
@@ -368,14 +440,19 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
                   条
                 </p>
                 {summary.skippedInvalid.length > 0 ? (
-                  <ul className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/50 p-2 font-mono text-2xs leading-relaxed break-all text-muted-foreground">
+                  <ul
+                    className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/50 p-2 text-2xs leading-relaxed break-words text-muted-foreground"
+                    data-testid="recon-sync-skipped-invalid"
+                  >
                     {keyedSkippedEntries(summary.skippedInvalid).map((item) => (
-                      <li key={item.key}>{item.value}</li>
+                      <li key={item.key}>{item.label}</li>
                     ))}
                   </ul>
                 ) : null}
-                {summary.skippedCount > 20 ? (
-                  <p className="text-2xs text-muted-foreground">仅显示前 20 条非法条目</p>
+                {summary.skippedTruncated ? (
+                  <p className="text-2xs text-muted-foreground" data-testid="recon-sync-skipped-truncated">
+                    共 {summary.skippedCount} 条，仅展示前 {summary.skippedShownCount} 条
+                  </p>
                 ) : null}
               </div>
             ) : null}

@@ -388,6 +388,7 @@ export interface SyncProjectReconInput {
   reconProjectId: string;
   mode?: ReconSyncMode;
   includeAssets?: boolean;
+  includePrivateIps?: boolean;
 }
 
 /** Sync one 0xSY Recon project into a project's scope (`POST /api/projects/{id}/recon-sync`). */

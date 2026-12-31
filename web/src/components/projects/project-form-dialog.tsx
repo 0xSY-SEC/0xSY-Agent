@@ -419,6 +419,9 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
   const [envStatusNonce, setEnvStatusNonce] = React.useState(0);
   const [reconOpen, setReconOpen] = React.useState(false);
   const [reconNotice, setReconNotice] = React.useState<string | null>(null);
+  // Incremented when the scope is replaced externally (Recon sync) or the dialog reopens, so
+  // each ScopeChipField remounts and drops any stale local draft text / validation error.
+  const [scopeResetNonce, setScopeResetNonce] = React.useState(0);
   const projectId = project?.id ?? null;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only reset the form when the dialog opens or the target project changes
@@ -433,6 +436,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
     setEnvStatusError(null);
     setReconOpen(false);
     setReconNotice(null);
+    setScopeResetNonce((value) => value + 1);
   }, [open, mode, projectId]);
 
   const isEdit = mode === "edit" && Boolean(project);
@@ -505,6 +509,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
       setState((prev) => ({ ...prev, scope: initialScopeFormState(result.scope) }));
       setScopeOpen(true);
       setScopeErrors({ domains: null, ips: null, cidrs: null });
+      setScopeResetNonce((value) => value + 1);
     }
     setReconNotice(
       `${reconSyncSummaryText(result)}。表单中的授权范围已刷新，同步结果已由后端保存；如还修改了项目名称、描述等其他字段，请点击「保存修改」。`,
@@ -885,7 +890,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                 ) : null}
               </div>
               <CollapsibleContent className="border-t border-border/60 px-3 pt-3 pb-3">
-                <div key={projectId ?? "new"} className="min-w-0 space-y-4">
+                <div key={`${projectId ?? "new"}:${scopeResetNonce}`} className="min-w-0 space-y-4">
                   <p className="text-2xs leading-relaxed text-muted-foreground">
                     配置授权域名 / 单个 IP / IP 网段后启用 Scope
                     硬拦截；全部留空表示不限制。排除域名优先级高于授权域名。

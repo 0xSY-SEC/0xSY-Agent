@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "build:static": "cross-env NEXT_EXPORT=1 next build",
+    "check:web-out": "node scripts/check-web-out.mjs",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --import ./tests/register.mjs --test tests/*.test.ts",

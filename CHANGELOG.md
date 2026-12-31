@@ -2,6 +2,10 @@
 
 本文件记录项目的重要变更，按日期倒序排列。来源为开发设计文档各批次记录与 README 的 Roadmap。
 
+## 2026-12-31
+
+- 移除过时的 BUG文档.md 并清理仓库内引用。
+
 ## 2026-12-29
 
 - 危险操作拦截闸门（新功能，`src/tools/risk.rs` 新增 + `src/permissions.rs` / `src/tools/contract.rs`）：权限判定顺序在 SRC 红线之后、`bypassPermissions` 与 allow 规则之前插入「危险操作闸门」（第 2c 步），`Tool::risk_assessment` 默认返回无风险、不改 `builtin.rs` 顺序；bash 命令按 `;`/`&&`/`||`/`|` 分段并剥离 `sudo`/`env`/`bash -c`/`eval` 等包装后分类——删除、移动/覆盖、磁盘/系统、远程破坏、SQL `DROP`/`TRUNCATE`/无 WHERE 的 `DELETE`/`UPDATE` 为高，工作目录内删除/移动、`cp`/`>` 覆盖已有文件、`git clean -f`/`reset --hard`/`push --force`、`chmod -R`、服务停止、`sed -i` 为中，无法静态判断的命令（`python -c`、`base64 -d | sh`、脚本文件、`$(...)`）按需确认处理；`memory delete`、`update_topology clear`/`remove_nodes`/`remove_edges`、`write`/`edit` 覆盖已有文件、`traffic_replay` 非安全方法、MCP `destructiveHint` 一并接入。默认 `bypassPermissions` 下也会弹出确认卡片，`allow` 规则与 Skill `allowed-tools` 不能跳过，Plan 拒绝、`dontAsk` 拒绝、deny 规则最优先；「本会话允许」按「级别 + 类别 + 目标」记忆。配置 `risk_gate`（`enabled` / `level` / `exempt_paths`）与环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS`，本次无设置页界面。

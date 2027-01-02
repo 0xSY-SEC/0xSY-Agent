@@ -778,8 +778,10 @@ export interface JsSecretRule {
   kind: string;
   label: string;
   description: string;
+  group?: string;
   custom: boolean;
   enabled: boolean;
+  masker?: string;
   regex: string;
 }
 

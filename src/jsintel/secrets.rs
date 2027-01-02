@@ -30,6 +30,10 @@ pub struct SharedSecretRule {
     pub label: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub masker: String,
     pub regex: String,
     #[serde(default = "default_rule_enabled")]
     pub enabled: bool,

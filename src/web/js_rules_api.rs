@@ -22,8 +22,10 @@ async fn get_js_secret_rules() -> Json<Value> {
                 "kind": rule.kind,
                 "label": if rule.label.is_empty() { rule.kind.clone() } else { rule.label },
                 "description": rule.description,
+                "group": rule.group,
                 "custom": rule.custom,
                 "enabled": rule.enabled,
+                "masker": rule.masker,
                 "regex": rule.regex,
             })
         })

@@ -141,6 +141,11 @@ export function RulesPage() {
                     <Badge variant="outline" className="font-mono text-2xs font-normal">
                       {rule.kind}
                     </Badge>
+                    {rule.group ? (
+                      <Badge variant="outline" className="text-2xs font-normal text-muted-foreground">
+                        {rule.group}
+                      </Badge>
+                    ) : null}
                     {rule.custom ? (
                       <Badge variant="secondary" className="text-2xs">
                         用户自定义

@@ -111,8 +111,10 @@ function normalizeJsSecretRule(raw: unknown): JsSecretRule | null {
     kind,
     label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : kind,
     description: typeof raw.description === "string" ? raw.description.trim() : "",
+    group: typeof raw.group === "string" ? raw.group.trim() : "",
     custom: raw.custom === true,
     enabled: raw.enabled !== false,
+    masker: typeof raw.masker === "string" ? raw.masker.trim() : "",
     regex,
   };
 }

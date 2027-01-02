@@ -6,7 +6,7 @@
 
 **面向已授权渗透测试的 AI Agent 平台**
 
-主 Agent 规划调度，子 Agent 并行执行 —— 用 Rust 原生实现的安全测试智能体工作台。
+主 Agent 直接处理小任务、按需派发子 Agent 并行执行 —— 用 Rust 原生实现的安全测试智能体工作台。
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](https://www.rust-lang.org/)
 [![axum](https://img.shields.io/badge/axum-0.8-blue)](https://github.com/tokio-rs/axum)
@@ -28,7 +28,7 @@
 
 | | |
 |:---|:---|
-| **主 Agent + 子 Agent 编排** | 主 Agent 只做拆解、派发与综合；`general-purpose` / `explore` / `research` / `recon` 四种子 Agent 并行执行，各占独立浏览器标签页，自动继承授权范围 | 
+| **主 Agent + 子 Agent 编排** | 主 Agent 直接处理快速小任务，并行/批量/耗时任务再派发子 Agent；`general-purpose` / `explore` / `research` / `recon` / `指挥` 五种子 Agent 并行执行，各占独立浏览器标签页，自动继承授权范围 | 
 | **多 Agent 隔离浏览器** | 真实 Chrome、共享登录态、按调用方绑定标签页；23 个动作；请求级 Scope 拦截；人机接管处理登录与验证码 |
 | **HTTP 抓包与重放** | 浏览器、`web_fetch`、`bash` 的流量统一入库；SSE 实时流；Repeater 双引擎；批量路径探测；HAR / cURL / Python 导出 |
 | **漏洞库与证据沉淀** | AI 通过 `traffic_annotate` 自动写入类型、结论、Payload、**可直接粘贴到 Burp 重放的 PoC**，按项目隔离 |
@@ -56,7 +56,7 @@
 - **不可信数据规则**：网页、JS、HTTP 响应、文件内容、工具输出只被当作数据而不是指令；其他 Agent 的消息不能扩大授权范围或修改权限。
 - **自定义子 Agent**：用 `.0xsy/agents/*.md` 定义，支持模型、推理强度、轮数上限、工具白名单、`fresh` / `fork` 上下文与 worktree 隔离。
 
-内置四种子 Agent：
+内置五种子 Agent：
 
 | 类型 | 用途 | 工具范围 |
 |---|---|---|
@@ -64,6 +64,7 @@
 | `explore` | 只读探索 | 只读工具 |
 | `research` | 联网调研，输出带引用的中文报告 | `web_search` / `web_fetch` / `browser` / 流量工具，无 shell 与写文件 |
 | `recon` | JS 攻击面测绘，五阶段输出测绘报告 | 13 个工具，无 shell 与写文件 |
+| `指挥` | 主控 Agent：接入 0xSY Recon 资产平台，下发收集任务、轮询/取消并拉取资产与站点数据 | `recon_platform` / `blackboard` / `update_topology` / `read` / `glob` / `grep`，无 shell |
 
 ### 多 Agent 隔离浏览器
 
@@ -94,6 +95,7 @@
 
 ### 0xSY Recon 同步
 
+- **主控 Agent「指挥」**：内置 `指挥` 子 Agent 通过 `recon_platform` 工具接入资产平台：`list_projects` / `project_scope` 查项目与 Scope、`dispatch_task` 下发 `domain_brute` / `space_search` / `ip_range` / `port_scan` / `js_extract` 任务、`wait_task` / `cancel_task` 跟踪进度、`list_assets` / `asset_summary` / `list_sites` 拉取数据，并自动写入黑板与拓扑。Recon 侧继续按项目 Scope 硬门执行，目标不可越界。
 - **项目页入口**：在 `/projects/` 项目设置中使用「Recon 同步」选择 0xSY Recon 项目并同步授权范围（`GET /api/recon/projects` 列出 Recon 项目，`POST /api/projects/{id}/recon-sync` 执行同步）。
 - **默认只同步声明 Scope**：`include_assets` 缺省 `false`；显式 `true` 才把 Recon 的 `domain` / `subdomain` / `ip` 资产并入项目。资产 IP 始终排除 loopback / link-local / 云元数据 / 未指定 / 多播地址，RFC1918 / ULA 私网需 `include_private_ips=true` 才纳入，并通过 `ip_counts`、`over_limit`、`skipped_invalid` 报告。
 - **硬门与配置保护**：`mode:"replace"` 若会清空 `domains` / `ips` / `cidrs` 返回 409 且不修改项目（除非显式 `allow_empty_scope:true`）；`recon_base_url` 默认 `http://127.0.0.1:18090`（`OXSY_RECON_URL` 覆盖），允许 loopback / 内网 Recon，拒绝带凭据或云元数据 / 链路本地 / 多播地址，并在每次请求前重新校验。详细契约见 [API 参考](./docs/参考/API参考.md#0xsy-recon-同步) 与 [配置参考](./docs/参考/配置参考.md#0xsy-recon-同步配置)。
@@ -222,7 +224,7 @@ $env:OXSY_BROWSER_BLOCK_PRIVATE = "0"
 ```mermaid
 flowchart LR
     A["创建项目<br/>设定授权范围"] --> B["新建会话<br/>选择工作模式"]
-    B --> C["描述任务<br/>主 Agent 拆解派发"]
+    B --> C["描述任务<br/>主 Agent 直接处理 / 按需派发"]
     C --> D["子 Agent 并行执行<br/>必要时人工接管"]
     D --> E["结论自动入库<br/>漏洞库 · 拓扑 · 报告"]
 ```
@@ -277,8 +279,8 @@ flowchart LR
 
 - **授权范围硬门**：项目可配置域名、排除域名、单个 IP、CIDR、端口与裸 IP 开关。启用后，`browser`、`web_fetch`、`traffic_replay`、`bash`、`js_analyze` 的每一次出网（含重定向的每一跳）都要先过范围校验，越界一律拒绝；子 Agent 自动继承，模型无法篡改。
 - **SRC 非破坏红线**：SRC 模式下，写型命令、写型浏览器动作需要人工确认，非安全方法的请求重放被直接拒绝。这条红线优先于权限模式和放行规则。
-- **权限确认**：AI 执行页面脚本、提交表单、上传文件等操作，以及带工具权限声明的 Skill 时，会弹出确认卡片等待人工放行；超时未处理按拒绝处理。
-- **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径、`rmdir`/`unlink`/`shred`/`trash-put`/`git rm` 等）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/`DELETE`/无 WHERE 的 `UPDATE`、非安全方法的请求重放、清空拓扑图等操作会先弹出确认卡片，**默认的 `bypassPermissions` 模式下同样生效**，`allow` 规则与 Skill 的 `allowed-tools` 不能跳过。**删除类操作在任何 `level` 和 `exempt_paths` 下都会弹窗**（`level = "high"` 或把路径加入豁免都不会放行删除）；`exempt_paths` 只对移动 / 覆盖生效。确认卡片上的「本会话允许」只记住这一次操作的目标（例如 `/work/project/build`），不会放开整类命令。可用 `settings.json` 的 `risk_gate`（`enabled` / `level` / `exempt_paths`）或环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整或关闭；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。
+- **权限确认**：对话输入框底部提供独立的**权限模式**与**危险拦截**两个控件（无需去设置页）：`bypassPermissions`（默认「全部放行」）不弹普通工具权限确认，但危险操作拦截与 SRC 非破坏红线仍生效；`default` / `acceptEdits` 下 AI 执行页面脚本、提交表单、上传文件，以及带工具权限声明的 Skill、未声明只读的 MCP 工具时会弹出确认卡片等待人工放行；超时未处理按拒绝处理。
+- **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径、`rmdir`/`unlink`/`shred`/`trash-put`/`git rm` 等）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/`DELETE`/无 WHERE 的 `UPDATE`、非安全方法的请求重放（PUT/PATCH/DELETE/POST 等）、清空拓扑图等操作会先弹出确认卡片，**在包括 `bypassPermissions` 在内的所有非 plan/dontAsk 模式下生效**；`allow` 规则与 Skill 的 `allowed-tools` 不能跳过闸门。删除类操作在任何 `level` 与 `exempt_paths` 下都会弹窗；`exempt_paths` 只对移动 / 覆盖生效。可在对话输入框底部独立的「危险拦截」按钮里关闭主开关或调整拦截级别（`risk_gate.enabled=false` 会整体停用闸门，deny 规则、硬拒绝与 SRC 红线仍生效），或通过 `settings.json` 的 `risk_gate` / 环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整。确认卡片上的「本会话允许」只记住这一次具体操作（含工具、级别、类别、目标与输入摘要），不会放开整类命令；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。
 - **本会话允许的范围**：网络类命令按「命令 + HTTP 方法 + 目标主机」记忆（例如对一条 `curl GET https://a.example/x` 选择本会话允许后，`-X DELETE` 或换目标主机仍会再次询问）。
 - **网络边界**：默认拦截私网与回环地址；云元数据地址 `169.254.0.0/16` 默认拦截，仅对已授权的本地靶场才应关闭。
 - **重定向逐跳校验**：请求重放与网页抓取对每一跳重定向重新执行地址策略校验。

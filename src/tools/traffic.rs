@@ -1341,13 +1341,6 @@ async fn run_batch_replay(
         ))
         .with_summary("traffic_replay: invalid batch input"));
     }
-    if src_mode && !is_safe_probe_method(&spec.method) {
-        return Ok(ToolResult::error(format!(
-            "traffic_replay batch: method `{}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)",
-            spec.method
-        ))
-        .with_summary("traffic_replay: SRC method rejected"));
-    }
     let mut raw_paths = spec.paths.clone();
     if let Some(wordlist) = &spec.wordlist {
         match load_wordlist_paths(&ctx.cwd, wordlist) {
@@ -1411,25 +1404,6 @@ async fn run_batch_replay(
         summary.push_str(" · cancelled");
     }
     Ok(ToolResult::ok(text).with_summary(summary))
-}
-
-impl TrafficReplayTool {
-    /// SRC non-destructive method gate covering BOTH single and batch modes. When `method` is
-    /// omitted on a single replay of an existing entry `id`, the inherited original method is
-    /// resolved from the traffic store (mirrors `resolve_input`).
-    fn src_method_rejection(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
-        if !ctx.engagement_mode().is_src() {
-            return None;
-        }
-        let method = replay_effective_method(self, input, ctx);
-        if is_safe_probe_method(&method) {
-            None
-        } else {
-            Some(format!(
-                "traffic_replay: method `{method}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)"
-            ))
-        }
-    }
 }
 
 /// Resolve the HTTP method a replay will actually use: `batch.method` for batch replays,
@@ -1544,7 +1518,7 @@ the vulnerability library."
                         "base_url": { "type": "string", "description": "Target base URL, e.g. https://target.com or https://target.com/prod-api." },
                         "paths": { "type": "array", "items": { "type": "string" }, "description": "Path list; each item must start with a single `/` (no `//host`, full URLs, backslashes or control characters)." },
                         "wordlist": { "type": "string", "description": "Optional wordlist filename under cwd .0xsy/wordlists/ (allowed characters [A-Za-z0-9_.-], no `..`)." },
-                        "method": { "type": "string", "description": "Request method (default GET; SRC mode only allows GET/HEAD/OPTIONS)." },
+                        "method": { "type": "string", "description": "Request method (default GET). Non-safe methods (PUT/PATCH/DELETE/POST etc.) trigger the remote write risk gate." },
                         "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4, "description": "Maximum concurrent probe requests (default 4)." },
                         "rate_per_sec": { "type": "number", "minimum": 0.5, "maximum": 20, "default": 5, "description": "Maximum requests per second (default 5)." },
                         "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000, "default": 8000, "description": "Per-request timeout in milliseconds (default 8000)." },
@@ -1569,10 +1543,7 @@ the vulnerability library."
         false
     }
 
-    fn validate_input(&self, input: &Value, ctx: &ToolContext) -> Result<(), String> {
-        if let Some(msg) = self.src_method_rejection(input, ctx) {
-            return Err(msg);
-        }
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
         if input.get("batch").filter(|v| !v.is_null()).is_some() {
             if input.get("id").filter(|v| !v.is_null()).is_some() {
                 return Err("traffic_replay: `batch` cannot be combined with `id`".into());
@@ -1596,11 +1567,24 @@ the vulnerability library."
     }
 
     fn check_permissions(&self, input: &Value, ctx: &ToolContext) -> PermissionDecision {
-        // SRC non-destructive red line: hard Deny so neither allow rules nor
-        // `bypassPermissions` can let a worker send write methods via replay (BUG-32).
-        if let Some(msg) = self.src_method_rejection(input, ctx) {
-            return PermissionDecision::Deny(msg);
+        // SRC SQL-injection depth guard: proof-only PoCs are allowed; deep extraction /
+        // file / RCE / stacked destructive SQL / heavy time payloads are hard-denied.
+        if ctx.engagement_mode().is_src()
+            && let Some(reason) = crate::tools::sql_guard::detect_deep_sqli_replay_input(input)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 SQL 注入深入利用（{reason}）；SRC 只允许证明性 PoC（报错/布尔/字面量 UNION/≤5s 延时），禁止数据提取、写文件、命令执行与堆叠写 SQL"
+            ));
         }
+        if ctx.engagement_mode().is_src()
+            && let Some(reason) = crate::tools::rce_guard::detect_src_rce_post_exploit_value(input)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 RCE 后利用/越界行为（{reason}）；SRC 只允许无害命令证明（id/whoami/hostname/echo），禁止读文件/Webshell/反弹Shell/提权/横向/持久化"
+            ));
+        }
+        // SRC 允许写方法（DELETE/PUT/PATCH/POST 等），由远程写请求风险闸门做审批确认；
+        // SQL 注入深入守卫仍为硬拒绝（见上）。
         PermissionDecision::Allow
     }
 
@@ -1644,9 +1628,6 @@ the vulnerability library."
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        if let Some(msg) = self.src_method_rejection(&input, ctx) {
-            return Ok(ToolResult::error(msg).with_summary("traffic_replay: SRC method rejected"));
-        }
         if input.get("batch").filter(|v| !v.is_null()).is_some() {
             return run_batch_replay(&self.pool, &input, ctx).await;
         }
@@ -2322,6 +2303,29 @@ mod tests {
         assert!(inherited.reason.contains("DELETE"), "{}", inherited.reason);
         assert_eq!(inherited.target, format!("id:{del_id}"));
         assert_eq!(hit(&json!({"id": get_id})), None);
+
+        // Permission-checker integration: in the default bypassPermissions mode, non-safe
+        // replays are still intercepted by the dangerous-operation gate; GET stays allowed.
+        use crate::permissions::{PermissionChecker, PermissionEvaluation, PermissionMode, PermissionSettings};
+        let checker = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(crate::tools::risk::RiskGateSettings::default()),
+        );
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let input = json!({"url": "https://a.test/api", "method": method});
+            match checker.evaluate_request(&tool, &input, &ctx) {
+                PermissionEvaluation::Ask(req) => {
+                    assert!(req.reason.contains("危险操作"), "{method}: {}", req.reason);
+                    assert!(req.reason.contains(method), "{method}: {}", req.reason);
+                }
+                other => panic!("{method} replay must be asked even in bypass mode, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            checker.evaluate_request(&tool, &json!({"url": "https://a.test/api", "method": "GET"}), &ctx),
+            PermissionEvaluation::Allow
+        );
     }
 
     #[test]
@@ -4445,6 +4449,53 @@ mod tests {
     const SOFT404_BODY: &str = "<html><body>soft 404 placeholder page for unknown paths</body></html>";
     const REAL_BODY: &str = "<html><body>REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT</body></html>";
 
+    #[test]
+    fn src_sql_injection_depth_guard_allows_proof_and_blocks_deep_payloads() {
+        let dir = TempDir::new("traffic-sqli-guard");
+        let ctx = ctx_scoped_for_tests(
+            &dir,
+            ScopePolicy {
+                domains: vec!["example.test".into()],
+                ..Default::default()
+            },
+            true,
+        );
+        let tool = TrafficReplayTool::new();
+        let check = |url: &str| {
+            tool.check_permissions(&json!({"url": url, "method": "GET"}), &ctx)
+        };
+        // Proof-only SRC payloads are allowed to reach the target.
+        for url in [
+            "http://example.test/api?id=1'",
+            "http://example.test/api?id=1%20AND%201%3D2--",
+            "http://example.test/api?id=1%20ORDER%20BY%203--",
+            "http://example.test/api?id=1%20UNION%20SELECT%201%2C2%2C3--",
+            "http://example.test/api?id=1%20AND%20SLEEP(3)--",
+        ] {
+            assert_eq!(check(url), PermissionDecision::Allow, "proof must pass: {url}");
+        }
+        // Deep extraction / destructive SQL / heavy time payloads are hard-denied in SRC.
+        for (url, needle) in [
+            ("http://example.test/api?id=1%20UNION%20SELECT%20username,password%20FROM%20users--", "UNION SELECT"),
+            ("http://example.test/api?id=1%20AND%20extractvalue(1,concat(0x7e,(SELECT%20table_name%20FROM%20information_schema.tables)))--", "information_schema"),
+            ("http://example.test/api?id=1%20AND%20SLEEP(10)--", "时间盲注"),
+            ("http://example.test/api?id=1'%3B%20DROP%20TABLE%20users--", "DROP"),
+            ("http://example.test/api?id=1%20AND%20LOAD_FILE('/etc/passwd')--", "LOAD_FILE"),
+        ] {
+            match check(url) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("SQL 注入深入利用"), "{url}: {reason}");
+                    assert!(reason.to_lowercase().contains(&needle.to_lowercase()), "{url}: {reason}");
+                }
+                other => panic!("deep payload must be denied: {url}, got {other:?}"),
+            }
+        }
+        // Red-team mode is not restricted by the SRC depth guard.
+        let red_ctx = ctx_scoped_for_tests(&dir, ScopePolicy { domains: vec!["example.test".into()], ..Default::default() }, false);
+        let deep = json!({"url": "http://example.test/api?id=1%20UNION%20SELECT%20username,password%20FROM%20users--", "method": "GET"});
+        assert_eq!(tool.check_permissions(&deep, &red_ctx), PermissionDecision::Allow);
+    }
+
     fn ctx_scoped_for_tests(dir: &TempDir, scope: ScopePolicy, src: bool) -> ToolContext {
         use crate::agents::registry::AgentRegistry;
         use crate::agents::runtime::ParentAgentState;
@@ -4660,32 +4711,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn src_mode_rejects_write_methods_without_requests() {
-        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+    async fn src_mode_allows_write_methods_with_risk_assessment() {
+        let (_store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
         let (port, count, server) = spawn_probe_mock().await;
         let dir = TempDir::new("traffic-batch-src");
         let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), true);
         let tool = TrafficReplayTool::with_pool(pool);
 
-        let res = tool
-            .call(
-                json!({
-                    "batch": {
-                        "base_url": format!("http://127.0.0.1:{port}"),
-                        "paths": ["/real"],
-                        "method": "POST"
-                    }
-                }),
-                &ctx,
-            )
-            .await
-            .unwrap();
-        assert!(res.is_error, "{}", res.content);
-        assert!(res.content.contains("SRC mode") && res.content.contains("POST"), "{}", res.content);
-        assert_eq!(res.summary.as_deref(), Some("traffic_replay: SRC method rejected"));
+        let post_input = json!({
+            "batch": {
+                "base_url": format!("http://127.0.0.1:{port}"),
+                "paths": ["/real"],
+                "method": "POST"
+            }
+        });
+        assert!(
+            tool.risk_assessment(&post_input, &ctx).is_some(),
+            "SRC POST must still hit the remote write risk gate"
+        );
+        let res = tool.call(post_input, &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["tested"], 1);
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        assert!(store.is_empty());
+        assert!(count.load(Ordering::SeqCst) > 0, "SRC POST should reach the target for authorized testing");
 
         // GET remains allowed in SRC mode.
         let ok = tool

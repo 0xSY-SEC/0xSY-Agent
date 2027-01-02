@@ -55,10 +55,13 @@ mod config_api;
 mod files_api;
 pub mod events;
 mod intercepts_api;
+mod js_rules_api;
 mod logs_api;
 pub mod mcp_api;
 pub mod project_api;
 mod recon_api;
+pub(crate) mod auto_record;
+pub(crate) mod reviewer;
 pub(crate) mod runner;
 pub mod session_api;
 #[cfg(test)]
@@ -698,6 +701,13 @@ pub(crate) enum PendingOutputFormat {
 pub struct SessionSlot {
     /// Whether an agent loop is currently executing for this session.
     pub running: AtomicBool,
+    /// Whether the automated SRC reviewer（审查者）already interrupted the current run.
+    pub(crate) reviewer_tripped: AtomicBool,
+    /// Latest pending tool-call inputs (by tool-use id), consumed by the SRC reviewer judge
+    /// when a hard-denied tool result arrives.
+    pub(crate) pending_tool_inputs: Mutex<HashMap<String, crate::web::reviewer::PendingToolCall>>,
+    /// Rolling reviewer-audit buffer + counters for periodic SRC reviews.
+    pub(crate) reviewer_audit: Mutex<crate::web::reviewer::ReviewerAuditState>,
     /// Cooperative cancel flag handed to the context (`cancel_flag`).
     pub cancel: Arc<AtomicBool>,
     /// The agent context of the previous turn (taken while a run or the supervisor owns it).
@@ -755,6 +765,9 @@ impl SessionSlot {
     pub fn new() -> Self {
         Self {
             running: AtomicBool::new(false),
+            reviewer_tripped: AtomicBool::new(false),
+            pending_tool_inputs: Mutex::new(HashMap::new()),
+            reviewer_audit: Mutex::new(crate::web::reviewer::ReviewerAuditState::default()),
             cancel: Arc::new(AtomicBool::new(false)),
             ctx: AsyncMutex::new(None),
             pending_output_format: std::sync::Mutex::new(None),

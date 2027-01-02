@@ -1,11 +1,10 @@
 //! Dangerous-operation gate for the `bash` tool (design doc §5.3 step 2c).
 //!
-//! The default permission mode is `bypassPermissions`, where every call that no deny rule,
-//! tool hard-deny or SRC red line blocks runs silently. `bash` itself does not judge the
-//! command text, so `rm -rf /data` and `ls` produced the same decision. This module
-//! classifies a shell command into a [`RiskLevel`] and explains *why* in user-readable text so
-//! the permission checker can prompt before destructive operations (delete / move / overwrite /
-//! disk / remote destruction) even in bypass mode.
+//! This module classifies a shell command into a [`RiskLevel`] and explains *why* in
+//! user-readable text so the permission checker prompts before destructive operations
+//! (delete / move / overwrite / disk / remote destruction / non-safe HTTP method replays)
+//! in every permission mode including `bypassPermissions`. `risk_gate.enabled=false` turns
+//! the gate off.
 //!
 //! Design:
 //! * [`assess_bash_command`] is pure and synchronous (no filesystem access except optional

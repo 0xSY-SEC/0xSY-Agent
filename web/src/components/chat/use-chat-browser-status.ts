@@ -9,6 +9,8 @@ export interface UseChatBrowserStatusParams {
   items: TimelineItem[];
   sessionBrowserProjectId: string | null;
   browserViewOpen: boolean;
+  /** False on commander sessions, which have no browser view/side panel integration. */
+  enabled?: boolean;
 }
 
 export function useChatBrowserStatus({
@@ -16,6 +18,7 @@ export function useChatBrowserStatus({
   items,
   sessionBrowserProjectId,
   browserViewOpen,
+  enabled = true,
 }: UseChatBrowserStatusParams) {
   const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
 
@@ -28,6 +31,7 @@ export function useChatBrowserStatus({
   // biome-ignore lint/correctness/useExhaustiveDependencies: activeId intentionally refreshes browser status on session switch
   React.useEffect(() => {
     setBrowserStatus(null);
+    if (!enabled) return;
     const controller = new AbortController();
     void getBrowserStatus(controller.signal)
       .then((status) => {
@@ -37,10 +41,10 @@ export function useChatBrowserStatus({
         // Older backend without /api/browser/status (404) — simply never show the chip.
       });
     return () => controller.abort();
-  }, [activeId]);
+  }, [activeId, enabled]);
 
   React.useEffect(() => {
-    if (!hasBrowserTool) return;
+    if (!enabled || !hasBrowserTool) return;
     const controller = new AbortController();
     const poll = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
@@ -57,7 +61,7 @@ export function useChatBrowserStatus({
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [hasBrowserTool]);
+  }, [hasBrowserTool, enabled]);
 
   // The status endpoint is global; narrow it to instances owned by the currently open session so
   // the header chip never reflects another conversation's browser.
@@ -70,12 +74,12 @@ export function useChatBrowserStatus({
   React.useEffect(() => {
     const prev = prevBrowserViewOpenRef.current;
     prevBrowserViewOpenRef.current = browserViewOpen;
-    if (prev && !browserViewOpen) {
+    if (enabled && prev && !browserViewOpen) {
       void getBrowserStatus()
         .then((status) => setBrowserStatus(status))
         .catch(() => {});
     }
-  }, [browserViewOpen]);
+  }, [browserViewOpen, enabled]);
 
   return { scopedBrowserStatus };
 }

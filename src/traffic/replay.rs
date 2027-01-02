@@ -1465,9 +1465,8 @@ fn probe_input(url: String, method: String, timeout_ms: u64, caller: &ReplayCall
 
 /// Run rate-limited, scope-checked batch probing per the `traffic_replay.batch` contract.
 ///
-/// The caller is expected to have verified that `scope.is_enforced()` and that the engagement
-/// mode allows the chosen method; this function re-validates paths, scope, SRC method and
-/// bypass-path rules defensively, sends one soft-404 baseline request, then probes each path
+/// The caller is expected to have verified that `scope.is_enforced()`; this function
+/// re-validates paths, scope and bypass-path rules defensively, sends one soft-404 baseline request, then probes each path
 /// through [`execute_replay_impl`] (reusing SSRF policy, DNS pinning, timeouts and per-request
 /// error isolation).
 pub async fn execute_batch_probes(
@@ -1509,11 +1508,6 @@ pub async fn execute_batch_probes(
     reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| {
         ReplayError::bad_request(format!("invalid HTTP `method` `{method}`"))
     })?;
-    if spec.src_mode && !is_safe_probe_method(&method) {
-        return Err(ReplayError::forbidden(format!(
-            "method `{method}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)"
-        )));
-    }
 
     let base_trimmed = base_raw.trim_end_matches('/');
     let mut rejected_paths: Vec<String> = Vec::new();

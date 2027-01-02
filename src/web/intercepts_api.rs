@@ -165,23 +165,10 @@ fn outcome_for(action: &str, decision: Option<&str>) -> &'static str {
     }
 }
 
-/// 审批记录是否属于同一条拦截（防跨项目/会话伪造 `request_id` 串联）。
+/// 审批记录是否属于同一条拦截（防跨项目/会话伪造 `request_id` 串联）；缺失归属字段
+/// 不再视为通配，避免把其他范围或未归属的审批结果挂到当前拦截项。
 fn approval_matches_block(approval: &LogRecord, block: &LogRecord) -> bool {
-    if let (Some(block_project), Some(approval_project)) = (
-        block.project_id.as_deref(),
-        approval.project_id.as_deref(),
-    ) && block_project != approval_project
-    {
-        return false;
-    }
-    if let (Some(block_session), Some(approval_session)) = (
-        block.session_id.as_deref(),
-        approval.session_id.as_deref(),
-    ) && block_session != approval_session
-    {
-        return false;
-    }
-    true
+    approval.project_id == block.project_id && approval.session_id == block.session_id
 }
 
 /// 读取全部 `risk_block` 与关联审批，按 `request_id` 关联并生成合并记录（已按筛选条件过滤，
@@ -205,6 +192,9 @@ fn collect_intercepts(
         return Vec::new();
     }
     let approval_filter = LogFilter {
+        project_id: owner.project_id.clone(),
+        session_id: owner.session_id.clone(),
+        task_id: owner.task_id.clone(),
         category: Some(LogCategory::Pentest),
         event: Some("approval".to_string()),
         ..LogFilter::default()
@@ -787,6 +777,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_linking_uses_owner_filter_and_strict_project_session_match() {
+        let dir = TempDir::new("intercepts-approval-scope");
+        let (state, app, proj_a, proj_b) = make_state(&dir);
+        save_session(&state, "sess-a1", &proj_a);
+        save_session(&state, "sess-b1", &proj_b);
+        seed_block(
+            &state,
+            "rb-shared",
+            1_000,
+            "req-shared",
+            Some(&proj_a),
+            Some("sess-a1"),
+            None,
+            "requires_approval",
+            "high",
+            "delete",
+            "/tmp/shared",
+            "rm -rf /tmp/shared",
+            "递归删除",
+        );
+        // Forged/unrelated approvals with the same request_id from another project, missing
+        // attribution, and the same project but another session.
+        seed_approval(
+            &state, "ap-foreign", 2_000, Some("req-shared"), "allow", false,
+            Some(&proj_b), Some("sess-b1"), None,
+        );
+        seed_approval(
+            &state, "ap-unowned", 3_000, Some("req-shared"), "allow", false,
+            None, None, None,
+        );
+        seed_approval(
+            &state, "ap-other-session", 4_000, Some("req-shared"), "allow", false,
+            Some(&proj_a), Some("sess-other"), None,
+        );
+
+        let (st, v) = get_json(&app, &format!("/api/intercepts?project_id={proj_a}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["id"], "rb-shared");
+        assert_eq!(items[0]["outcome"], "pending", "foreign approvals must not link: {v}");
+        assert!(items[0]["decision"].is_null(), "{v}");
+        assert!(items[0]["decided_at"].is_null(), "{v}");
+
+        // A correctly-scoped approval for the same request links normally.
+        seed_approval(
+            &state, "ap-owner", 5_000, Some("req-shared"), "allow", false,
+            Some(&proj_a), Some("sess-a1"), None,
+        );
+        let (st, v) = get_json(&app, &format!("/api/intercepts?project_id={proj_a}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let item = &v["items"][0];
+        assert_eq!(item["outcome"], "allowed", "{v}");
+        assert_eq!(item["decision"], "allow", "{v}");
+        assert_eq!(item["decided_at"], 5_000, "{v}");
+    }
+
+    #[tokio::test]
     async fn project_and_session_isolation_is_enforced() {
         let dir = TempDir::new("intercepts-isolation");
         let (state, app, proj_a, proj_b) = make_state(&dir);
@@ -1171,8 +1219,12 @@ mod tests {
 
         let gate = RiskGateSettings::default();
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &PermissionSettings {
+                allow: vec!["*".to_string()],
+                ask: vec![],
+                deny: vec![],
+            },
             Some(gate.clone()),
         );
         let bash = crate::tools::bash::BashTool::new();

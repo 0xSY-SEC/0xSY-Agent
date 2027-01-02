@@ -130,24 +130,57 @@ pub fn provider_kind_for_config(cfg: &Config) -> ProviderKind {
     if cfg.model.trim().starts_with(openai::OPENAI_MODEL_PREFIX) {
         return ProviderKind::OpenAI;
     }
+    explicit_provider_kind(cfg).unwrap_or(ProviderKind::Anthropic)
+}
+
+/// Provider explicitly selected by settings/env (ignores the configured model's prefix):
+/// `cfg.provider`, then `OXSY_PROVIDER`, then legacy `<oxsy_home>/settings.json`.
+fn explicit_provider_kind(cfg: &Config) -> Option<ProviderKind> {
     if let Some(kind) = cfg
         .provider
         .as_deref()
         .and_then(provider_kind_from_name)
     {
-        return kind;
+        return Some(kind);
     }
     if let Ok(env_provider) = std::env::var("OXSY_PROVIDER") {
         if let Some(kind) = provider_kind_from_name(&env_provider) {
-            return kind;
+            return Some(kind);
         }
     }
     if let Some(home) = oxsy_home_dir() {
         if let Ok(text) = std::fs::read_to_string(home.join("settings.json")) {
             if let Some(kind) = provider_kind_from_settings_text(&text) {
-                return kind;
+                return Some(kind);
             }
         }
+    }
+    None
+}
+
+/// Provider kind for an explicit model override / fallback candidate routed from `cfg` (A-14).
+///
+/// The requested model's own `openai/` prefix wins. Otherwise an explicitly configured
+/// provider (`cfg.provider`, `OXSY_PROVIDER`, settings.json) decides. When the base
+/// configuration relies solely on the main model's `openai/` prefix (no explicit provider),
+/// unprefixed override/fallback models inherit OpenAI instead of falling back to the
+/// Anthropic default; clearly Anthropic model names (`claude...`) still route to Anthropic so
+/// cross-protocol fallbacks keep working. A non-prefixed base model keeps the Anthropic
+/// default.
+pub fn provider_kind_for_routed_model(cfg: &Config, model: &str) -> ProviderKind {
+    let trimmed = model.trim();
+    if trimmed.starts_with(openai::OPENAI_MODEL_PREFIX) {
+        return ProviderKind::OpenAI;
+    }
+    if let Some(kind) = explicit_provider_kind(cfg) {
+        return kind;
+    }
+    if cfg.model.trim().starts_with(openai::OPENAI_MODEL_PREFIX) {
+        let normalized = trimmed.to_ascii_lowercase();
+        if normalized.starts_with("claude") || normalized.contains("claude-") {
+            return ProviderKind::Anthropic;
+        }
+        return ProviderKind::OpenAI;
     }
     ProviderKind::Anthropic
 }
@@ -162,11 +195,14 @@ pub fn build_llm_client_for_config(cfg: &Config) -> Result<Arc<dyn LlmProvider>,
 
 /// Build a provider for an explicit model id (subagent override, session model switch), routing
 /// each model independently: `openai/<model>` (or OpenAI provider selection) uses
-/// [`OpenAiClient`], everything else uses the Anthropic [`LlmClient`].
+/// [`OpenAiClient`], everything else uses the Anthropic [`LlmClient`]. When the main model is
+/// routed to OpenAI only by its `openai/` prefix, unprefixed OpenAI-style overrides inherit
+/// that protocol ([`provider_kind_for_routed_model`], A-14).
 pub fn routed_provider_for_model(cfg: &Config, model: &str) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    let provider_kind = provider_kind_for_routed_model(cfg, model);
     let mut scoped = cfg.clone();
     scoped.model = model.trim().to_string();
-    match provider_kind_for_config(&scoped) {
+    match provider_kind {
         ProviderKind::OpenAI => Ok(Arc::new(OpenAiClient::from_config(&scoped)?)),
         ProviderKind::Anthropic => Ok(Arc::new(LlmClient::from_config(&scoped)?)),
     }
@@ -175,16 +211,18 @@ pub fn routed_provider_for_model(cfg: &Config, model: &str) -> Result<Arc<dyn Ll
 /// Build a provider for one explicit model with the model fallback chain disabled.
 ///
 /// Used by the provider clients while walking `llm_fallback_models`: each candidate is routed
-/// to the protocol that serves it (`openai/...` → OpenAI, otherwise Anthropic) without
-/// re-entering another fallback chain.
+/// to the protocol that serves it (`openai/...` → OpenAI, `provider`/env selection, or the
+/// main model's `openai/` prefix for unprefixed OpenAI-style overrides) without re-entering
+/// another fallback chain.
 pub fn routed_provider_for_model_without_fallbacks(
     cfg: &Config,
     model: &str,
 ) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    let provider_kind = provider_kind_for_routed_model(cfg, model);
     let mut scoped = cfg.clone();
     scoped.model = model.trim().to_string();
     scoped.llm_fallback_models.clear();
-    match provider_kind_for_config(&scoped) {
+    match provider_kind {
         ProviderKind::OpenAI => Ok(Arc::new(OpenAiClient::from_config(&scoped)?)),
         ProviderKind::Anthropic => Ok(Arc::new(LlmClient::from_config(&scoped)?)),
     }
@@ -310,6 +348,84 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(provider_kind_for_config(&prefixed), ProviderKind::OpenAI);
+    }
+
+    #[tokio::test]
+    async fn routed_model_inherits_prefix_only_openai_protocol() {
+        use ProviderKind::{Anthropic, OpenAI};
+        let _guard = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+        struct RestoreEnv {
+            provider: Option<String>,
+            home: Option<String>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: guarded by OXSY_HOME_ENV_LOCK and restores the previous values.
+                unsafe {
+                    match &self.provider {
+                        Some(value) => std::env::set_var("OXSY_PROVIDER", value),
+                        None => std::env::remove_var("OXSY_PROVIDER"),
+                    }
+                    match &self.home {
+                        Some(value) => std::env::set_var("OXSY_HOME", value),
+                        None => std::env::remove_var("OXSY_HOME"),
+                    }
+                }
+            }
+        }
+        let restore = RestoreEnv {
+            provider: std::env::var("OXSY_PROVIDER").ok(),
+            home: std::env::var("OXSY_HOME").ok(),
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "oxsy-routed-provider-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::fs::write(tmp.join("settings.json"), "{}").unwrap();
+        // SAFETY: guarded by OXSY_HOME_ENV_LOCK above; restored by RestoreEnv::drop.
+        unsafe {
+            std::env::set_var("OXSY_HOME", &tmp);
+            std::env::remove_var("OXSY_PROVIDER");
+        }
+
+        let prefix_only = Config {
+            model: "openai/gpt-4.1".into(),
+            provider: None,
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_config(&prefix_only), OpenAI);
+        // Unprefixed OpenAI-style overrides/fallbacks inherit the main model's protocol (A-14).
+        assert_eq!(provider_kind_for_routed_model(&prefix_only, "gpt-4o-mini"), OpenAI);
+        assert_eq!(provider_kind_for_routed_model(&prefix_only, "openai/gpt-4o"), OpenAI);
+        // Clearly Anthropic models still route to Anthropic for cross-protocol fallbacks.
+        assert_eq!(provider_kind_for_routed_model(&prefix_only, "claude-sonnet-5"), Anthropic);
+
+        // An explicit provider still governs unprefixed overrides.
+        let explicit_anthropic = Config {
+            model: "openai/main".into(),
+            provider: Some("anthropic".into()),
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_routed_model(&explicit_anthropic, "gpt-4o-mini"), Anthropic);
+
+        // A non-prefixed Anthropic main model keeps the Anthropic default; `openai/` override
+        // still routes to OpenAI.
+        let anthropic_base = Config {
+            model: "claude-main".into(),
+            provider: None,
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_routed_model(&anthropic_base, "gpt-4o-mini"), Anthropic);
+        assert_eq!(provider_kind_for_routed_model(&anthropic_base, "openai/gpt-4o-mini"), OpenAI);
+
+        // Env-selected OpenAI applies to unprefixed overrides of a non-prefixed base config.
+        // SAFETY: guarded by OXSY_HOME_ENV_LOCK above; restored by RestoreEnv::drop.
+        unsafe { std::env::set_var("OXSY_PROVIDER", "openai") };
+        assert_eq!(provider_kind_for_routed_model(&anthropic_base, "gpt-4o-mini"), OpenAI);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        drop(restore);
     }
 
     #[test]

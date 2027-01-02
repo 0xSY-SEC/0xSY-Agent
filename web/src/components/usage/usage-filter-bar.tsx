@@ -1,6 +1,7 @@
 "use client";
 
 import { CircleAlert, Loader2, RefreshCw, Search, X } from "lucide-react";
+import * as React from "react";
 import { useAppStore } from "@/components/app-store";
 import {
   PROJECT_FILTER_ACTIVE,
@@ -13,7 +14,13 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { shortModelName } from "@/lib/format";
 import { findProjectById, projectColorHex } from "@/lib/projects";
-import { USAGE_RANGE_OPTIONS, type UsageFilterProject, type UsageRange, usageSourceLabel } from "@/lib/usage";
+import {
+  normalizeUsageProjectToken,
+  USAGE_RANGE_OPTIONS,
+  type UsageFilterProject,
+  type UsageRange,
+  usageSourceLabel,
+} from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 export interface UsageFilterBarProps {
@@ -78,13 +85,13 @@ export function UsageFilterBar({
       ? "正在加载筛选项…"
       : "筛选项不可用，暂无法按关键词筛选"
     : "会话 ID / Agent ID（精确匹配）";
-  const effectiveProjectToken =
-    projectToken !== PROJECT_FILTER_ALL &&
-    projectToken !== PROJECT_FILTER_UNASSIGNED &&
-    projectToken.startsWith("project:") &&
-    !projectOptions.some((project) => projectFilterToken(project.id) === projectToken)
-      ? PROJECT_FILTER_ALL
-      : projectToken;
+  const effectiveProjectToken = normalizeUsageProjectToken(projectToken, projectOptions, PROJECT_FILTER_ALL);
+
+  // Propagate a normalized/stale selection to the owner so queries and exports use the same
+  // project token the dropdown shows.
+  React.useEffect(() => {
+    if (effectiveProjectToken !== projectToken) onProjectTokenChange(effectiveProjectToken);
+  }, [effectiveProjectToken, projectToken, onProjectTokenChange]);
 
   // Keep the current selection visible in the trigger even if it fell out of the options list.
   const modelOptions = models.includes(model) || model === "all" ? models : [model, ...models];

@@ -33,14 +33,15 @@ pub const AGENT_DESCRIPTION: &str = "\
 Launch a subagent to handle a self-contained task and return its final report.\n\
 \n\
 ## When to use\n\
-- Delegate independent work you can run in parallel, broad searches, or tasks with large intermediate output (scan results, JS bundles, HTTP bodies) that would flood your context.\n\
-- For security testing, prefer delegating concrete execution to workers; keep planning, synthesis and user communication to yourself.\n\
-- Do NOT delegate a trivial single-fact lookup you can answer directly from context, and once you delegate a search do not also run the same search yourself — wait for the worker.\n\
+- Handle small/single-step work yourself when one or a few direct tool calls finish it faster: one lookup, one request/replay, one quick verification, or a follow-up on context you already have. Do NOT spawn a worker for a trivial single-fact lookup or a single quick check.\n\
+- Delegate work that benefits from parallelism, fresh context, or background execution: independent branches, long-running or bulk scans, broad searches, or large intermediate output (scan results, JS bundles, HTTP bodies) that would flood your context.\n\
+- For security testing, do quick checks directly and delegate concrete larger execution to workers; keep planning, synthesis and user communication to yourself.\n\
+- Once you delegate a search or batch, do not also run the same work yourself — wait for the worker (or reuse it with `send_message`).\n\
 \n\
 ## Background and results\n\
 - Subagents run in the background by default: the call returns an `agentId` immediately and a `<task-notification>` arrives when finished. After launching background workers, end your turn with a brief status update — do NOT hold the session open with a long `task_output` (`block: true`) wait. Use `task_output` with `block: false` for a quick status peek.\n\
 - Never fabricate or predict a pending worker's results — the notification is never something you write yourself. If the user asks before it arrives, say it is still running.\n\
-- Pass `run_in_background: false` only for short tasks whose result you need immediately in this turn.\n\
+- Pass `run_in_background: false` for a single short task whose result you need immediately in this turn (one tool-call round-trip instead of waiting for a notification); use background workers when you can continue other work in parallel.\n\
 - A subagent's report is NOT shown to the user — relay what matters in your own words.\n\
 \n\
 ## Context and continuation\n\
@@ -49,7 +50,7 @@ Launch a subagent to handle a self-contained task and return its final report.\n
 - Call `agent` multiple times in one response to run independent workers in parallel. Subagents cannot spawn further subagents.\n\
 \n\
 ## Agent types and options\n\
-- Built-in types: `general-purpose` (full execution tools), `explore` (read-only codebase search: read/glob/grep), `research` (web research: web_search/web_fetch/browser/traffic tools, no shell, cited report). Custom types come from `.0xsy/agents/*.md` and `~/.0xsy/agents/*.md`.\n\
+- Built-in types: `general-purpose` (full execution tools), `explore` (read-only codebase search: read/glob/grep), `research` (web research: web_search/web_fetch/browser/traffic tools, no shell, cited report), `recon` (attack-surface mapping from captured JS/traffic without shell), `指挥` (master controller for the 0xSY Recon asset platform: list projects/scope, dispatch discovery tasks, wait and fetch assets/sites). Custom types come from `.0xsy/agents/*.md` and `~/.0xsy/agents/*.md`.\n\
 - `context: \"fork\"` inherits your history, system prompt and tools (shares prompt cache); `isolation: \"worktree\"` runs in a separate git worktree.\n\
 - `max_turns` (1–500) overrides the turn budget (defaults to agent definition `max_turns` or `subagent_max_turns`).\n\
 - For security-testing tasks, the `prompt` MUST instruct the worker to record confirmed/suspected vulnerabilities with `traffic_annotate` (with reproducible PoC) before finishing. Fork subagents cannot use this tool: it is inherited only because a fork shares the parent's tool array for prompt caching, and calling it from a fork is rejected.";
@@ -468,6 +469,17 @@ mod tests {
         assert!(description.contains("MUST instruct the worker to record"), "{description}");
         assert!(description.contains("`traffic_annotate`"), "{description}");
         assert!(description.contains("with reproducible PoC"), "{description}");
+        // Hybrid delegation policy: direct small work, delegate only when it pays off.
+        assert!(description.contains("Handle small/single-step work yourself"), "{description}");
+        assert!(description.contains("Do NOT spawn a worker for a trivial single-fact lookup"), "{description}");
+        assert!(
+            description.contains("Delegate work that benefits from parallelism, fresh context, or background execution"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("prefer delegating concrete execution to workers"),
+            "old blanket delegation guidance must be gone: {description}"
+        );
         for section in [
             "## When to use",
             "## Background and results",
@@ -751,7 +763,7 @@ mod tests {
         let child_t1 = &seen[1];
         assert_eq!(
             child_t1.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "recon_platform", "respond_to_parent"],
             "general-purpose keeps all tools except agent"
         );
         assert!(child_t1.system.contains("general-purpose subagent"), "{}", child_t1.system);
@@ -2364,7 +2376,7 @@ mod tests {
         assert!(seen[0].system.contains("general-purpose subagent"), "{}", seen[0].system);
         assert_eq!(
             seen[0].tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "respond_to_parent"]
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "update_topology", "blackboard", "js_analyze", "recon_platform", "respond_to_parent"]
         );
         assert!(!seen[0].tool_names.contains(&"agent".to_string()));
     }

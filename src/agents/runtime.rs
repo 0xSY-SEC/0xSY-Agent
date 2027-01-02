@@ -125,6 +125,10 @@ pub struct ParentAgentState {
     pub system_prompt: SystemPrompt,
     /// Whether the parent runs in coordinator mode (forces every worker to launch async).
     pub coordinator_mode: bool,
+    /// Whether the parent runs in commander mode (「指挥」 session). Children inherit it for
+    /// session identity, but only the root (`agent_depth == 0`) is tool-restricted, so derived
+    /// workers keep the full tool registry.
+    pub commander_mode: bool,
     /// Engagement workflow mode inherited by derived child contexts (`red_team` default; SRC
     /// appends the SRC worker rules to every child system prompt).
     pub engagement_mode: EngagementMode,
@@ -193,6 +197,7 @@ impl ParentAgentState {
             messages: ctx.messages.clone(),
             system_prompt: ctx.system_prompt.clone(),
             coordinator_mode: ctx.coordinator_mode,
+            commander_mode: ctx.commander_mode,
             engagement_mode: ctx.engagement_mode,
             usage_store: ctx.usage_store.clone(),
             agent_type: ctx.agent_type.clone(),
@@ -331,7 +336,7 @@ fn last_assistant_tool_use_ids(messages: &[MessageParam]) -> Vec<String> {
 /// shared with the parent and other forks.
 pub const FORK_ROLE_OVERRIDE_SECTION: &str = "\
 # Fork subagent execution role\n\
-You are a fork subagent running on a task delegated by the parent agent. Any `# Main agent role: ...` section above (including `# Main agent role: dispatch and advise only` and `# Main agent role: SRC mode ...`) was inherited from the parent conversation and does NOT apply to you as a dispatch role: ignore ONLY its rules against executing tools directly and its parent-only tool restrictions that conflict with this fork role (plus any coordinator scheduling instructions inherited from the parent). The SRC red lines and scope constraints continue to apply and are NOT overridden by this fork role: stay inside the authorized scope and the active engagement mode, and honor every SRC non-destructive rule (no post-exploitation or write-type exploitation, no webshell/backdoor, no privilege escalation, lateral movement or persistence, no bulk data export, no DoS). Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`) or `update_plan`; they are parent-only. Those parent-only tools remain in your tool list only because a fork shares the parent's exact tool array for prompt caching; their schemas state that they are unavailable to forks, and every call is rejected. The session `blackboard` tool IS shared with the parent and other agents — check it for existing findings before starting and `post` useful results (hosts, credentials, vulnerabilities, flags, paths, conclusions) so other agents can reuse them. The `update_topology` tool IS shared too: when it is available, incrementally record discovered hosts, subnets, credentials, vulnerabilities and attack edges in the session topology (add/update `nodes` and `edges` only; the main agent owns clear/remove). If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
+You are a fork subagent running on a task delegated by the parent agent. Any `# Main agent role: ...` section above (including the red-team lead role and the SRC hybrid/coordinator role) was inherited from the parent conversation and does NOT apply to you as a dispatch role: ignore ONLY its coordination rules and parent-only tool restrictions that conflict with this fork role (plus any coordinator scheduling instructions inherited from the parent). The SRC red lines and scope constraints continue to apply and are NOT overridden by this fork role: stay inside the authorized scope and the active engagement mode, and honor every SRC non-destructive rule (no post-exploitation or write-type exploitation, no webshell/backdoor, no privilege escalation, lateral movement or persistence, no bulk data export, no DoS). Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`) or `update_plan`; they are parent-only. Those parent-only tools remain in your tool list only because a fork shares the parent's exact tool array for prompt caching; their schemas state that they are unavailable to forks, and every call is rejected. The session `blackboard` tool IS shared with the parent and other agents — check it for existing findings before starting and `post` useful results (hosts, credentials, vulnerabilities, flags, paths, conclusions) so other agents can reuse them. The `update_topology` tool IS shared too: when it is available, incrementally record discovered hosts, subnets, credentials, vulnerabilities and attack edges in the session topology (add/update `nodes` and `edges` only; the main agent owns clear/remove). If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
 
 /// Fork rules card prepended to the child's prompt (design doc §2.8): you are a fork, do not
 /// spawn further agents, execute directly, and finish with a concise structured report.
@@ -733,6 +738,7 @@ fn derive_fresh_child_context(
         cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
+        commander_mode: parent.commander_mode,
         engagement_mode: parent.engagement_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
@@ -872,6 +878,7 @@ fn derive_fork_child_context(
         cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
+        commander_mode: parent.commander_mode,
         engagement_mode: parent.engagement_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
@@ -1705,6 +1712,7 @@ pub async fn run_subagent(
         outcome.usage,
         outcome.duration_ms,
         kept_worktree.as_ref(),
+        child.max_turns,
     );
     if transient_task {
         // `notified` was pre-set, so this terminal transition emits no notification; the entry
@@ -1894,6 +1902,26 @@ pub fn resume_async_subagent(
     transcript_path: &Path,
     message: &str,
 ) -> Result<AsyncAgentLaunch, ResumeError> {
+    resume_async_subagent_with_parent_tool_use_id(
+        parent,
+        agent_id,
+        transcript_path,
+        message,
+        None,
+    )
+}
+
+/// [`resume_async_subagent`] with an optional parent `tool_use` id override for subagent
+/// event forwarding (A-03). When `parent_tool_use_id` is `None` the id saved in metadata at
+/// launch is reused; only runs launched without a parent `tool_use` id (CLI/tests) stay
+/// without a forwarder.
+pub fn resume_async_subagent_with_parent_tool_use_id(
+    parent: &ParentAgentState,
+    agent_id: &str,
+    transcript_path: &Path,
+    message: &str,
+    parent_tool_use_id: Option<&str>,
+) -> Result<AsyncAgentLaunch, ResumeError> {
     let meta_path = transcript_path.with_extension("json");
     let metadata_text = std::fs::read_to_string(&meta_path).map_err(|err| {
         ResumeError::Failed(format!(
@@ -1940,6 +1968,13 @@ pub fn resume_async_subagent(
         .as_u64()
         .and_then(|turns| u32::try_from(turns).ok())
         .filter(|turns| *turns >= 1);
+    // Restore the launching `agent` tool_use id so resumed runs keep forwarding their events
+    // to the slot sink tagged with the same parent card (A-03).
+    let saved_parent_tool_use_id = metadata["parent_tool_use_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
     let worktree = restored_worktree(&metadata);
     // Non-worktree runs persist their effective cwd; restore it when it still exists so a
     // resumed agent keeps working in the same project directory instead of the parent cwd.
@@ -2027,6 +2062,12 @@ pub fn resume_async_subagent(
         isolation: worktree
             .as_ref()
             .map(|_| crate::agents::definition::WORKTREE_ISOLATION.to_string()),
+        parent_tool_use_id: parent_tool_use_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or(saved_parent_tool_use_id)
+            .or_else(|| parent.tool_ctx.parent_tool_use_id.clone()),
         ..SubagentOptions::default()
     };
     match spawn_background_agent(
@@ -2156,9 +2197,10 @@ fn spawn_background_agent(
             Some(sid)
         }
     };
-    if options.subagent_event_tx.is_some()
-        && let Some(sink) = session_key.and_then(background_event_sink)
-    {
+    if let Some(sink) = session_key.and_then(background_event_sink) {
+        // Attach the slot sink even when the caller did not supply a per-run event channel
+        // (for example `send_message` resumes a terminal background agent): the forwarder
+        // needs a sender + the parent tool_use id, otherwise all resumed events are dropped.
         options.subagent_event_tx = Some(sink);
     }
     let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -2485,6 +2527,7 @@ async fn run_background_subagent(
                     total_usage,
                     duration_ms,
                     kept_worktree.as_ref(),
+                    max_turns_budget,
                 )
             });
         }
@@ -2528,6 +2571,7 @@ async fn run_background_subagent(
                                 total_usage,
                                 duration_ms,
                                 kept_worktree.as_ref(),
+                                max_turns_budget,
                             )
                         });
                     }
@@ -2738,6 +2782,7 @@ fn persist_transcript(
     usage: UsageTotals,
     duration_ms: u64,
     worktree: Option<&WorktreeIsolation>,
+    max_turns: u32,
 ) -> Option<PathBuf> {
     let dir = dir.map(Path::to_path_buf).unwrap_or_else(default_transcript_dir);
     if let Err(err) = std::fs::create_dir_all(&dir) {
@@ -2783,7 +2828,8 @@ fn persist_transcript(
         "context_mode": resolve_context_mode(options, def).as_str(),
         "allowed_tools": options.allowed_tools,
         "effort": child.reasoning_effort,
-        "max_turns": child.max_turns,
+        "max_turns": max_turns,
+        "parent_tool_use_id": options.parent_tool_use_id,
         "cwd": child.cwd.display().to_string(),
         "isolation": worktree.map(|_| crate::agents::definition::WORKTREE_ISOLATION),
         "usage": {
@@ -3002,6 +3048,7 @@ mod tests {
             UsageTotals::default(),
             5,
             None,
+            child.max_turns,
         )
         .expect("persisted");
 
@@ -4107,7 +4154,7 @@ mod tests {
             "rendered fork prompt must include the override"
         );
         assert!(
-            child.system_prompt.render().contains("# Main agent role: dispatch and advise only") == false
+            child.system_prompt.render().contains("# Main agent role:") == false
                 || child.system_prompt.render().contains("does NOT apply to you"),
             "inherited main-agent role must be explicitly overridden"
         );
@@ -4792,6 +4839,7 @@ mod tests {
             outcome.usage,
             outcome.duration_ms,
             Some(&worktree),
+            child.max_turns,
         )
         .expect("transcript persisted");
         let metadata: serde_json::Value =
@@ -6168,6 +6216,145 @@ mod tests {
             .unwrap();
         assert_eq!(state.status, TaskStatus::Completed);
         unregister_background_event_sink(session_id);
+    }
+
+    #[tokio::test]
+    async fn resumed_background_agent_forwards_events_to_slot_sink() {
+        let dir = TempDir::new("bg-resume-sink");
+        let transcripts = dir.path().join("transcripts");
+        let scripted = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("first answer"),
+            end_turn_reply("resumed answer"),
+        ]));
+        let mut parent = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let session_id = "bg-resume-sink-sess";
+        parent.session_id = session_id.to_string();
+        parent.tool_ctx.session_id = Some(session_id.to_string());
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+
+        let (sink_tx, mut sink_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        register_background_event_sink(session_id, sink_tx);
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "first task",
+            SubagentOptions {
+                description: "resume sink".into(),
+                transcript_dir: Some(transcripts.clone()),
+                parent_tool_use_id: Some("toolu_resume_parent".into()),
+                // No per-run event channel: spawn_background_agent must still attach the sink.
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+
+        let metadata: Value = serde_json::from_str(
+            &std::fs::read_to_string(transcripts.join(format!("{}.json", launch.agent_id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata["parent_tool_use_id"], "toolu_resume_parent");
+
+        // Drain first-run events before resuming.
+        while sink_rx.try_recv().is_ok() {}
+
+        let resumed = resume_async_subagent(&snap, &launch.agent_id, &launch.output_file, "continue")
+            .expect("resume starts");
+        assert_eq!(resumed.agent_id, launch.agent_id);
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+        assert_eq!(state.result.as_deref(), Some("resumed answer"));
+
+        let mut saw_resumed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), sink_rx.recv()).await {
+                Ok(Some(AgentEvent::SubagentEvent {
+                    parent_tool_use_id,
+                    agent_id,
+                    event,
+                    ..
+                })) => {
+                    if parent_tool_use_id == "toolu_resume_parent"
+                        && agent_id == launch.agent_id.as_str()
+                        && matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text == "resumed answer")
+                    {
+                        saw_resumed = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(
+            saw_resumed,
+            "resumed background agent events must reach the slot sink tagged with the launch tool_use id"
+        );
+        unregister_background_event_sink(session_id);
+    }
+
+    #[tokio::test]
+    async fn persisted_metadata_uses_full_max_turns_budget_not_truncated_child_budget() {
+        let dir = TempDir::new("meta-max-turns-budget");
+        let transcripts = dir.path().join("transcripts");
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let parent = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let mut child = derive_child_context(&snap, &def, "do it", "amaxbudget1");
+        // Simulates a background continuation that shrank `child.max_turns` to its remaining
+        // slice; metadata must still record the full per-run budget (A-16).
+        child.max_turns = 2;
+        let options = SubagentOptions {
+            description: "budget metadata".into(),
+            transcript_dir: Some(transcripts.clone()),
+            ..SubagentOptions::default()
+        };
+        persist_transcript(
+            Some(&transcripts),
+            "amaxbudget1",
+            &def,
+            &options,
+            &child,
+            "do it",
+            "completed",
+            3,
+            UsageTotals::default(),
+            1,
+            None,
+            5,
+        )
+        .expect("persisted");
+        let metadata: Value = serde_json::from_str(
+            &std::fs::read_to_string(transcripts.join("amaxbudget1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            metadata["max_turns"], 5,
+            "metadata must persist the configured per-run max_turns budget, not the remaining slice"
+        );
     }
 
     #[tokio::test]

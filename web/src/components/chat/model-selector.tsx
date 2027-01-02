@@ -16,7 +16,7 @@ import { modelSourceLabel, reasoningLabel } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
 const triggerClass =
-  "inline-flex h-control-sm max-w-full items-center gap-2 rounded-sm border border-transparent px-2 text-xs outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50";
+  "inline-flex h-control-sm max-w-full items-center gap-1.5 rounded-md border border-transparent px-2 text-xs outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50";
 
 /** Compact model + reasoning-effort selectors shown at the top of the chat composer. */
 export function ModelControls({ disabled = false }: { disabled?: boolean }) {
@@ -33,7 +33,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
   const singleLevel = levels.length <= 1;
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1">
+    <div className="flex min-w-0 flex-nowrap items-center gap-0.5">
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
@@ -41,13 +41,10 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
             disabled={disabled}
             aria-label="选择模型"
             title={triggerTitle}
-            className={cn(triggerClass, "min-w-0 text-foreground/85")}
+            className={cn(triggerClass, "min-w-0 shrink text-foreground/85")}
           >
             <Cpu className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="min-w-0 truncate font-medium">
-              {modelLabel}
-              {sourceLabel ? <span className="font-normal text-muted-foreground"> · {sourceLabel}</span> : null}
-            </span>
+            <span className="max-w-40 min-w-0 truncate font-medium">{modelLabel}</span>
             <ChevronDown className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
         </DropdownMenuTrigger>
@@ -107,7 +104,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
           className={cn(triggerClass, "cursor-not-allowed text-muted-foreground")}
         >
           <Brain className="size-icon shrink-0" aria-hidden="true" />
-          <span>推理：{effortLabel}</span>
+          <span className="whitespace-nowrap">{effortLabel}</span>
         </button>
       ) : (
         <DropdownMenu>
@@ -120,7 +117,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
               className={cn(triggerClass, effortIsNone ? "text-muted-foreground" : "text-foreground/85")}
             >
               <Brain className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="whitespace-nowrap">推理：{effortLabel}</span>
+              <span className="whitespace-nowrap">{effortLabel}</span>
               <ChevronDown className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
             </button>
           </DropdownMenuTrigger>

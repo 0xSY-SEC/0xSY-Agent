@@ -35,6 +35,15 @@ use tokio::sync::broadcast;
 pub const TRAFFIC_EVENT_CHANNEL_CAP: usize = 256;
 /// Maximum WebSocket frames retained per connection entry (`size` keeps cumulative bytes).
 pub const MAX_WS_FRAMES_PER_ENTRY: usize = 500;
+/// Maximum retained size of one WebSocket frame payload in bytes (256 KiB). Longer frames are
+/// truncated and marked `truncated`.
+pub const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
+/// Maximum cumulative retained WebSocket frame bytes per connection entry (8 MiB). When
+/// exceeded, oldest frames are dropped and `frames_truncated` is set.
+pub const MAX_WS_CONNECTION_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized size of one persisted JSONL traffic snapshot line (16 MiB). Oversized
+/// entries drop their WS frames / bodies before persistence (or are skipped if still too big).
+pub const MAX_PERSIST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 /// Synthetic `traffic_id` range reserved for vulnerability records created from `traffic_annotate`
 /// URL mode (`crate::vulns::manual_traffic_id`). `TrafficStore` never allocates ids at or above
 /// this base so the two id spaces cannot collide.
@@ -57,6 +66,8 @@ pub const MAX_CAPTURED_HEADERS: usize = 128;
 pub const REDACTED_HEADER_VALUE: &str = "[REDACTED]";
 /// Replacement inserted for configured secret values found in captured bodies / WS frames.
 pub const SECRET_REDACTED_VALUE: &str = "***";
+/// Replacement inserted for sensitive URL components (userinfo, secret query values).
+pub const URL_REDACTED_VALUE: &str = "***";
 /// Rewrite the JSONL snapshot after this many appended snapshot lines to keep the file bounded
 /// (the append log contains superseded full snapshots for every phase/update).
 pub const PERSIST_REWRITE_AFTER_APPENDS: u32 = 256;
@@ -113,6 +124,83 @@ pub fn merge_redaction_secrets(extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = values.into_iter().collect();
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out
+}
+
+/// Truncate one WebSocket frame payload to [`MAX_WS_FRAME_BYTES`] (UTF-8 safe). Returns
+/// whether the payload was cut.
+fn truncate_ws_frame_data(data: &mut String) -> bool {
+    if data.len() <= MAX_WS_FRAME_BYTES {
+        return false;
+    }
+    let (cut, _) = truncate_body(data, MAX_WS_FRAME_BYTES, BodyEncoding::Text);
+    *data = cut;
+    true
+}
+
+/// Enforce both the per-connection frame-count cap and the cumulative byte quota, dropping the
+/// oldest frames first. Sets `frames_truncated` when any frame was dropped (for either cap).
+fn enforce_ws_frame_limits(frames: &mut Vec<WsFrame>, frames_truncated: &mut bool) {
+    let count_excess = frames.len().saturating_sub(MAX_WS_FRAMES_PER_ENTRY);
+    if count_excess > 0 {
+        frames.drain(0..count_excess);
+        *frames_truncated = true;
+    }
+    let mut total: usize = frames.iter().map(|f| f.data.len()).sum();
+    if total <= MAX_WS_CONNECTION_BYTES {
+        return;
+    }
+    let mut excess = 0usize;
+    while total > MAX_WS_CONNECTION_BYTES && excess < frames.len() {
+        total = total.saturating_sub(frames[excess].data.len());
+        excess += 1;
+    }
+    if excess > 0 {
+        frames.drain(0..excess);
+        *frames_truncated = true;
+    }
+}
+
+/// Serialize one entry for JSONL persistence within [`MAX_PERSIST_ENTRY_BYTES`]. Oversized
+/// entries first drop WS frames (marking `frames_truncated`), then drop bodies, and return
+/// `None` when the snapshot line is still too large.
+fn serialize_entry_for_persist(entry: &StoredEntry) -> Option<String> {
+    serialize_entry_for_persist_with_limit(entry, MAX_PERSIST_ENTRY_BYTES)
+}
+
+fn serialize_entry_for_persist_with_limit(entry: &StoredEntry, max_bytes: usize) -> Option<String> {
+    let mut detail = entry.to_detail();
+    let json = serde_json::to_string(&detail).ok()?;
+    if json.len() <= max_bytes {
+        return Some(json);
+    }
+    if !detail.frames.is_empty() {
+        detail.frames.clear();
+        detail.frames_truncated = true;
+        let json = serde_json::to_string(&detail).ok()?;
+        if json.len() <= max_bytes {
+            return Some(json);
+        }
+    }
+    let mut dropped_body = false;
+    if let Some(req) = detail.request.as_mut()
+        && req.body.take().is_some()
+    {
+        req.body_truncated = true;
+        dropped_body = true;
+    }
+    if let Some(resp) = detail.response.as_mut()
+        && resp.body.take().is_some()
+    {
+        resp.body_truncated = true;
+        dropped_body = true;
+    }
+    if dropped_body {
+        let json = serde_json::to_string(&detail).ok()?;
+        if json.len() <= max_bytes {
+            return Some(json);
+        }
+    }
+    None
 }
 
 /// Replace every occurrence of each secret value in `text` with [`SECRET_REDACTED_VALUE`].
@@ -239,6 +327,126 @@ pub fn redact_ws_payload(data: &str, opcode: u16, secrets: &[String]) -> String 
     } else {
         data.to_string()
     }
+}
+
+/// Whether a query parameter name is sensitive and its value must be masked before storage.
+fn is_sensitive_url_query_key(key: &str) -> bool {
+    let decoded = decode_url_component(key).to_ascii_lowercase();
+    let normalized = decoded.replace('-', "_");
+    if normalized.is_empty() {
+        return false;
+    }
+    let compact = normalized.replace('_', "");
+    normalized.contains("token")
+        || normalized.contains("secret")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized == "pwd"
+        || normalized.contains("signature")
+        || normalized == "sign"
+        || normalized == "sig"
+        || normalized == "auth"
+        || normalized == "authorization"
+        || normalized.contains("credential")
+        || compact.contains("apikey")
+        || normalized == "key"
+        || normalized.ends_with("_key")
+        || normalized.starts_with("key_")
+        || normalized.contains("sessionid")
+        || normalized.contains("session_id")
+        || normalized.contains("ticket")
+}
+
+/// Decode `%XX` escapes (and `+` as space) for query key comparison only.
+fn decode_url_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Remove `userinfo@` from `scheme://userinfo@host/...` (or `//userinfo@host/...`).
+fn strip_url_userinfo(base: &str) -> String {
+    let auth_start = match base.find("://") {
+        Some(idx) => idx + 3,
+        None if base.starts_with("//") => 2,
+        None => return base.to_string(),
+    };
+    let rest = &base[auth_start..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let Some(at) = authority.rfind('@') else {
+        return base.to_string();
+    };
+    let mut out = String::with_capacity(base.len() - at - 1);
+    out.push_str(&base[..auth_start]);
+    out.push_str(&rest[at + 1..]);
+    out
+}
+
+fn redact_url_query_pairs(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| {
+            if pair.is_empty() {
+                return String::new();
+            }
+            match pair.split_once('=') {
+                Some((key, _value)) if is_sensitive_url_query_key(key) => {
+                    format!("{key}={URL_REDACTED_VALUE}")
+                }
+                _ => pair.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Redact a URL before captured traffic stores or emits it: strips `scheme://userinfo@`
+/// credentials and masks values of sensitive query keys (`token`, `api_key`, `key`,
+/// `signature`, `password`, `secret`, ...) with [`URL_REDACTED_VALUE`] while keeping the URL
+/// structure and non-sensitive query parameters readable. Idempotent.
+pub fn redact_traffic_url(raw: &str) -> String {
+    let original = raw.trim();
+    if original.is_empty() {
+        return String::new();
+    }
+    let (before_fragment, fragment) = match original.find('#') {
+        Some(idx) => (&original[..idx], Some(&original[idx..])),
+        None => (original, None),
+    };
+    let (base, query) = match before_fragment.find('?') {
+        Some(idx) => (&before_fragment[..idx], Some(&before_fragment[idx + 1..])),
+        None => (before_fragment, None),
+    };
+    let mut out = strip_url_userinfo(base);
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(&redact_url_query_pairs(query));
+    }
+    if let Some(fragment) = fragment {
+        out.push_str(fragment);
+    }
+    out
 }
 
 fn jsonl_meta_line(next_id: u64) -> String {
@@ -430,9 +638,10 @@ pub struct TrafficDetail {
     pub error: Option<String>,
     #[serde(default)]
     pub frames: Vec<WsFrame>,
-    /// True when this connection produced more than [`MAX_WS_FRAMES_PER_ENTRY`] frames and the
-    /// oldest frames were dropped (so `frames.len() == MAX_WS_FRAMES_PER_ENTRY` means "capped",
-    /// not "exactly this many frames in total").
+    /// True when this connection produced more than [`MAX_WS_FRAMES_PER_ENTRY`] frames or more
+    /// than [`MAX_WS_CONNECTION_BYTES`] of retained frame payload and the oldest frames were
+    /// dropped (so `frames.len() == MAX_WS_FRAMES_PER_ENTRY` means "capped", not "exactly this
+    /// many frames in total").
     #[serde(default)]
     pub frames_truncated: bool,
     #[serde(default)]
@@ -1205,7 +1414,7 @@ impl TrafficStore {
                 persisted_next_id = persisted_next_id.max(next_id);
                 continue;
             }
-            if let Ok(detail) = serde_json::from_str::<TrafficDetail>(trimmed) {
+            if let Ok(mut detail) = serde_json::from_str::<TrafficDetail>(trimmed) {
                 if detail.summary.id >= MANUAL_TRAFFIC_ID_BASE {
                     // Never let persisted/foreign rows collide with the synthetic manual-id range.
                     tracing::debug!(
@@ -1216,6 +1425,14 @@ impl TrafficStore {
                 }
                 if is_inline_data_url(&detail.summary.url) {
                     continue;
+                }
+                // Migrate legacy rows: strip userinfo / mask sensitive query values on load.
+                let redacted = redact_traffic_url(&detail.summary.url);
+                if redacted != detail.summary.url {
+                    let (host, path) = split_host_path(&redacted);
+                    detail.summary.url = redacted;
+                    detail.summary.host = host;
+                    detail.summary.path = path;
                 }
                 // Deduplicate by `key`: keep the snapshot with the highest `id` (later line wins
                 // on equal ids). A stale/out-of-order lower-id line must never shadow a newer
@@ -1249,7 +1466,7 @@ impl TrafficStore {
         // failed rewrite never truncates the previous snapshot.
         let mut content = String::new();
         for (_, entry) in &guard.entries {
-            if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+            if let Some(json) = serialize_entry_for_persist(entry) {
                 content.push_str(&json);
                 content.push('\n');
             }
@@ -1274,7 +1491,11 @@ impl TrafficStore {
     fn persist_entry_locked(guard: &mut StoreInner, path: &Option<PathBuf>, idx: usize) {
         let Some(path_buf) = path else { return };
         let Some((_, entry)) = guard.entries.get(idx) else { return };
-        let Ok(json) = serde_json::to_string(&entry.to_detail()) else {
+        let Some(json) = serialize_entry_for_persist(entry) else {
+            tracing::debug!(
+                key = %entry.summary.key,
+                "skipping oversized traffic entry for JSONL persistence"
+            );
             return;
         };
         if guard.file.is_none() {
@@ -1541,10 +1762,18 @@ impl TrafficStore {
         let raw_data = params.get("data").and_then(Value::as_str).unwrap_or("");
         // Redact configured secret values from WS payloads (text and base64-encoded binary).
         let secrets = redaction_secrets();
-        let data = redact_ws_payload(raw_data, opcode, &secrets);
-        let truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let mut data = redact_ws_payload(raw_data, opcode, &secrets);
+        let mut truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+            || params
+                .get("bytes_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if truncate_ws_frame_data(&mut data) {
+            truncated = true;
+        }
         let data_len = data.len() as u64;
-        let url_param = params.get("url").and_then(Value::as_str).filter(|u| !u.is_empty());
+        let summary_url = redact_traffic_url(params.get("url").and_then(Value::as_str).unwrap_or(""));
+        let url_param = (!summary_url.is_empty()).then_some(summary_url);
         let (p_owner, p_tab_id) = owner_tab_from_params(params);
         let max_entries = self.config.max_entries;
 
@@ -1581,11 +1810,7 @@ impl TrafficStore {
                     data,
                     truncated,
                 });
-                if entry.frames.len() > MAX_WS_FRAMES_PER_ENTRY {
-                    let excess = entry.frames.len() - MAX_WS_FRAMES_PER_ENTRY;
-                    entry.frames.drain(0..excess);
-                    entry.frames_truncated = true;
-                }
+                enforce_ws_frame_limits(&mut entry.frames, &mut entry.frames_truncated);
                 entry.ws_total_bytes = entry.ws_total_bytes.saturating_add(data_len);
                 entry.summary.size = entry.ws_total_bytes;
                 entry.summary.body_bytes = entry.ws_total_bytes;
@@ -1593,7 +1818,7 @@ impl TrafficStore {
                 entry.summary.state = TrafficState::Complete;
                 entry.summary.resource_type = Some("WebSocket".to_string());
                 entry.summary.method = "WS".to_string();
-                if let Some(u) = url_param {
+                if let Some(u) = url_param.as_deref() {
                     if entry.summary.url.is_empty() {
                         let (h, p) = split_host_path(u);
                         entry.summary.url = u.to_string();
@@ -1607,13 +1832,16 @@ impl TrafficStore {
                 idx
             }
             None => {
-                let (url, host, path) = match url_param {
+                let (url, host, path) = match url_param.as_deref() {
                     Some(u) => {
                         let (h, p) = split_host_path(u);
                         (u.to_string(), h, p)
                     }
                     None => (String::new(), String::new(), "/".to_string()),
                 };
+                let mut frames = vec![WsFrame { time: ts, direction, opcode, data, truncated }];
+                let mut frames_truncated = false;
+                enforce_ws_frame_limits(&mut frames, &mut frames_truncated);
                 let entry = StoredEntry {
                     summary: TrafficSummary {
                         id,
@@ -1646,8 +1874,8 @@ impl TrafficStore {
                     request_body_bytes: None,
                     response_body_bytes: None,
                     error: None,
-                    frames: vec![WsFrame { time: ts, direction, opcode, data, truncated }],
-                    frames_truncated: false,
+                    frames,
+                    frames_truncated,
                     replayed_from: None,
                     ws_total_bytes: data_len,
                 };
@@ -1746,14 +1974,15 @@ impl TrafficStore {
             guard.evict_for_capacity(max_entries);
         }
 
-        let (host, path) = split_host_path(url);
+        let url = redact_traffic_url(url);
+        let (host, path) = split_host_path(&url);
         let mut entry = StoredEntry {
             summary: TrafficSummary {
                 id,
                 key: if stored { format!("replay-{id}") } else { "replay-unstored".to_string() },
                 time: now_unix_ms(),
                 method: method.to_string(),
-                url: url.to_string(),
+                url,
                 host,
                 path,
                 status: Some(status),
@@ -1817,8 +2046,12 @@ impl TrafficStore {
         if !self.config.enabled || self.config.max_entries == 0 {
             return None;
         }
-        let url = exchange.url.trim();
-        if url.is_empty() || is_inline_data_url(url) {
+        let raw_url = exchange.url.trim();
+        if raw_url.is_empty() || is_inline_data_url(raw_url) {
+            return None;
+        }
+        let url = redact_traffic_url(raw_url);
+        if url.is_empty() {
             return None;
         }
         let max_entries = self.config.max_entries;
@@ -1860,16 +2093,15 @@ impl TrafficStore {
             .into_iter()
             .map(|mut f| {
                 f.data = redact_ws_payload(&f.data, f.opcode, &secrets);
+                if truncate_ws_frame_data(&mut f.data) {
+                    f.truncated = true;
+                }
                 f
             })
             .collect();
         let mut frames_truncated = false;
-        if frames.len() > MAX_WS_FRAMES_PER_ENTRY {
-            let excess = frames.len() - MAX_WS_FRAMES_PER_ENTRY;
-            frames.drain(0..excess);
-            frames_truncated = true;
-        }
-        let (host, path) = split_host_path(url);
+        enforce_ws_frame_limits(&mut frames, &mut frames_truncated);
+        let (host, path) = split_host_path(&url);
         let trim_opt = |v: Option<String>| {
             v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         };
@@ -1939,7 +2171,7 @@ impl TrafficStore {
                     let m = exchange.method.trim();
                     if m.is_empty() { "GET".to_string() } else { m.to_string() }
                 },
-                url: url.to_string(),
+                url,
                 host,
                 path,
                 status: exchange.status,
@@ -2250,7 +2482,7 @@ impl TrafficStore {
         let Some(path) = path else { return };
         let mut content = String::new();
         for (_, entry) in &guard.entries {
-            if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+            if let Some(json) = serialize_entry_for_persist(entry) {
                 content.push_str(&json);
                 content.push('\n');
             }
@@ -2332,10 +2564,11 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                     .map(str::trim)
                     .filter(|m| !m.is_empty())
                     .unwrap_or("GET");
-                let url = req.get("url").and_then(Value::as_str).unwrap_or("");
-                let (host, path) = split_host_path(url);
+                let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("");
+                let url = redact_traffic_url(raw_url);
+                let (host, path) = split_host_path(&url);
                 entry.summary.method = method.to_string();
-                entry.summary.url = url.to_string();
+                entry.summary.url = url;
                 entry.summary.host = host;
                 entry.summary.path = path;
                 if let Some(ts) = json_u64(req.get("timestamp_ms")) {
@@ -2881,6 +3114,116 @@ mod tests {
     }
 
     #[test]
+    fn traffic_url_redaction_strips_userinfo_and_masks_sensitive_query_keys() {
+        assert_eq!(
+            redact_traffic_url("https://user:pass@example.com:8443/api/v1?token=SECRET&page=2&api_key=k&signature=s#frag"),
+            "https://example.com:8443/api/v1?token=***&page=2&api_key=***&signature=***#frag"
+        );
+        assert_eq!(
+            redact_traffic_url("wss://alice:sec@ws.test/socket?access_token=abc&room=42"),
+            "wss://ws.test/socket?access_token=***&room=42"
+        );
+        assert_eq!(
+            redact_traffic_url("http://example.com/path?q=Needle&x=1"),
+            "http://example.com/path?q=Needle&x=1"
+        );
+        assert_eq!(
+            redact_traffic_url("http://h/a?api-key=1&access%5Fkey=2&password=pw&secret_key=sk&session_id=sid"),
+            "http://h/a?api-key=***&access%5Fkey=***&password=***&secret_key=***&session_id=***"
+        );
+        let once = redact_traffic_url("http://u:p@h.test/a?password=pw&next=/x");
+        assert_eq!(once, "http://h.test/a?password=***&next=/x");
+        assert_eq!(redact_traffic_url(&once), once, "idempotent");
+        assert_eq!(redact_traffic_url(""), "");
+    }
+
+    #[test]
+    fn store_redacts_urls_for_http_ws_replay_exchange_persistence_and_legacy_load() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-url-redact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            assert!(store.handle_notification(&req(
+                "r1",
+                "GET",
+                "https://user:pa55word@h.test/api?a=1&token=HTTP_SECRET_1&page=2",
+                1
+            )));
+            let d = store.get(1).unwrap();
+            assert_eq!(d.summary.url, "https://h.test/api?a=1&token=***&page=2");
+            assert_eq!(d.summary.host, "h.test");
+            assert_eq!(d.summary.path, "/api?a=1&token=***&page=2");
+
+            assert!(store.handle_ws_notification(
+                &json!({
+                    "socket_key": "ws1",
+                    "url": "wss://u:p@ws.test/socket?access_token=WS_SECRET_2&room=42",
+                    "direction": "sent",
+                    "opcode": 1,
+                    "data": "hello",
+                    "timestamp_ms": 10
+                }),
+                Some("s1"),
+                Some("s1"),
+            ));
+            let w = store.get(2).unwrap();
+            assert_eq!(w.summary.url, "wss://ws.test/socket?access_token=***&room=42");
+            assert_eq!(w.summary.path, "/socket?access_token=***&room=42");
+
+            let body = |b: &str| {
+                build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024)
+            };
+            let replay = store.record_replay_with_owner(
+                "GET",
+                "http://u:p@replay.test/r?api_key=REPLAY_SECRET_3&ok=1",
+                body(""),
+                body("ok"),
+                2,
+                200,
+                "OK".into(),
+                None,
+                1.0,
+                None,
+                None,
+                None,
+                None,
+                Some("main".into()),
+            );
+            assert_eq!(replay.url, "http://replay.test/r?api_key=***&ok=1");
+
+            let ex = store
+                .record_exchange(exchange(
+                    "http://admin:pw@agent.test/x?token=AGENT_SECRET_4&ok=1",
+                    "GET",
+                    200,
+                ))
+                .unwrap();
+            assert_eq!(ex.url, "http://agent.test/x?token=***&ok=1");
+            assert_eq!(ex.path, "/x?token=***&ok=1");
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in ["HTTP_SECRET_1", "pa55word", "WS_SECRET_2", "REPLAY_SECRET_3", "AGENT_SECRET_4"] {
+            assert!(!raw.contains(secret), "secret {secret} leaked into JSONL: {raw}");
+        }
+
+        // Legacy JSONL rows containing raw credentials are redacted when loaded.
+        let legacy_path = dir.join("legacy.jsonl");
+        let persisted = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let mut legacy = serde_json::to_value(persisted.get(1).unwrap()).unwrap();
+        legacy["url"] = json!("https://user:pw@h.test/api?token=LEGACY_SECRET_5&page=2");
+        legacy["host"] = json!("h.test");
+        legacy["path"] = json!("/api?token=LEGACY_SECRET_5&page=2");
+        std::fs::write(&legacy_path, format!("{legacy}\n{}\n", jsonl_meta_line(10))).unwrap();
+        let loaded = TrafficStore::new(TrafficConfig::default()).with_persist_path(&legacy_path);
+        let d = loaded.get(1).unwrap();
+        assert_eq!(d.summary.url, "https://h.test/api?token=***&page=2");
+        assert_eq!(d.summary.path, "/api?token=***&page=2");
+        assert!(!serde_json::to_string(&d).unwrap().contains("LEGACY_SECRET_5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn websocket_frames_merge_cap_and_emit_new_update() {
         let store = TrafficStore::new(TrafficConfig::default());
         let mut rx = store.subscribe();
@@ -2954,6 +3297,107 @@ mod tests {
         assert_eq!(d2.summary.size, 12 + 600 * 4);
         assert_eq!(d2.summary.body_bytes, 12 + 600 * 4);
         assert_eq!(d2.summary.wire_bytes, 12 + 600 * 4);
+    }
+
+    #[test]
+    fn websocket_single_frame_and_connection_byte_caps_and_persist_limit() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let big = "a".repeat(MAX_WS_FRAME_BYTES + 1024);
+        assert!(store.handle_ws_notification(
+            &json!({"socket_key":"sockB","url":"wss://b.test/ws","direction":"received","opcode":1,"data":big,"timestamp_ms":1}),
+            Some("s1"),
+            Some("s1"),
+        ));
+        let d = store.get(1).unwrap();
+        assert_eq!(d.frames[0].data.len(), MAX_WS_FRAME_BYTES);
+        assert!(d.frames[0].truncated, "oversized single frame must be marked truncated");
+        assert!(!d.frames_truncated, "single-frame cut is not an old-frame drop");
+        assert_eq!(d.summary.size, MAX_WS_FRAME_BYTES as u64);
+
+        // A sidecar that already dropped/truncated bytes marks the frame truncated.
+        store.handle_ws_notification(
+            &json!({"socket_key":"sockB","url":"wss://b.test/ws","direction":"sent","opcode":1,"data":"","bytes_truncated":true,"timestamp_ms":2}),
+            Some("s1"),
+            Some("s1"),
+        );
+        assert!(store.get(1).unwrap().frames[1].truncated);
+
+        // Per-connection cumulative byte quota drops the oldest frames and keeps the newest.
+        let store2 = TrafficStore::new(TrafficConfig::default());
+        let chunk = "x".repeat(250 * 1024);
+        let frames_to_exceed = MAX_WS_CONNECTION_BYTES / chunk.len() + 2;
+        for i in 0..frames_to_exceed {
+            assert!(store2.handle_ws_notification(
+                &json!({
+                    "socket_key":"sockC",
+                    "url":"wss://c.test/ws",
+                    "direction":"received",
+                    "opcode":1,
+                    "data":chunk,
+                    "timestamp_ms":100 + i as u64
+                }),
+                Some("s1"),
+                Some("s1"),
+            ));
+        }
+        let d = store2.get(1).unwrap();
+        let retained: usize = d.frames.iter().map(|f| f.data.len()).sum();
+        assert!(retained <= MAX_WS_CONNECTION_BYTES, "retained {retained} exceeds quota");
+        assert!(d.frames.len() < frames_to_exceed);
+        assert!(d.frames_truncated, "byte-cap drop must set frames_truncated");
+        assert_eq!(d.summary.size as usize, frames_to_exceed * chunk.len(), "size stays cumulative");
+        assert_eq!(d.frames.last().unwrap().time, 100 + (frames_to_exceed - 1) as u64);
+        assert!(d.frames[0].time > 100, "oldest frames were dropped");
+        assert!(d.frames[0].data.len() <= MAX_WS_FRAME_BYTES);
+
+        // Persistence serializer bounds one entry: WS frames are dropped first, then bodies.
+        let (trimmed_frames, too_small) = {
+            let guard = store.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = &guard.entries[0].1;
+            (
+                serialize_entry_for_persist_with_limit(entry, 4_000),
+                serialize_entry_for_persist_with_limit(entry, 10),
+            )
+        };
+        let trimmed_frames = trimmed_frames.expect("frames-dropped snapshot should fit");
+        assert!(trimmed_frames.len() <= 4_000);
+        let v: Value = serde_json::from_str(&trimmed_frames).unwrap();
+        assert_eq!(v["frames"], json!([]));
+        assert_eq!(v["frames_truncated"], true);
+        assert!(too_small.is_none());
+
+        let store3 = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 10,
+            max_body_bytes: 8_000,
+            ..TrafficConfig::default()
+        });
+        let mut ex = exchange("http://big.test/x", "GET", 200);
+        ex.response = Some(TrafficBody {
+            headers: BTreeMap::new(),
+            body: Some("y".repeat(8_000)),
+            body_encoding: BodyEncoding::Text,
+            body_truncated: false,
+            body_unavailable: false,
+            body_partial: false,
+        });
+        ex.wire_bytes = None;
+        let summary = store3.record_exchange(ex).unwrap();
+        assert_eq!(summary.id, 1);
+        let trimmed_body = {
+            let guard = store3.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = &guard.entries[0].1;
+            serialize_entry_for_persist_with_limit(entry, 4_000).expect("body-dropped snapshot")
+        };
+        assert!(trimmed_body.len() <= 4_000);
+        let v: Value = serde_json::from_str(&trimmed_body).unwrap();
+        assert_eq!(v["response"]["body"], Value::Null);
+        assert_eq!(v["response"]["body_truncated"], true);
+        assert!(serialize_entry_for_persist_with_limit(
+            &store3.inner.lock().unwrap_or_else(|p| p.into_inner()).entries[0].1,
+            10
+        )
+        .is_none());
     }
 
     #[test]

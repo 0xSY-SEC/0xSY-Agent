@@ -4,8 +4,9 @@
 //! matched in `DOCKER-USER` (forwarded traffic) and in `INPUT` (traffic to host-local
 //! services, including the platform's own listeners). When the project has an enforced
 //! `ScopePolicy`, only the resolved authorized destinations and the platform ports are
-//! accepted and everything else is dropped. Without a scope only the cloud metadata address
-//! `169.254.169.254` is blocked.
+//! accepted and everything else is dropped. Without a scope the unsafe IPv4 baseline below
+//! (`169.254.0.0/16` link-local/metadata, `100.64.0.0/10` CGNAT/cloud metadata, `0.0.0.0/8`
+//! and `127.0.0.0/8`) is blocked in both the forward and input chains.
 //!
 //! The same policy is installed in the IPv6 firewall with `ip6tables`. IPv6 jumps match the
 //! project bridge interface (`-i br-...`) rather than a single source subnet so they cover
@@ -31,6 +32,17 @@ const IPV6_METADATA_DESTS: &[&str] = &[
 
 /// Loopback and link-local destinations are always denied in the IPv6 chains.
 const IPV6_LOCAL_LINK_DESTS: &[&str] = &["::1/128", "fe80::/10"];
+
+/// Unsafe IPv4 destinations always denied in the project firewall (both the no-scope baseline
+/// and every scoped policy): link-local / cloud metadata (`169.254.0.0/16`, covers
+/// `169.254.169.254`), CGNAT / Alibaba Cloud metadata (`100.64.0.0/10`, covers
+/// `100.100.100.200`), "this network" (`0.0.0.0/8`) and loopback (`127.0.0.0/8`).
+const IPV4_BASELINE_BLOCK_DESTS: &[&str] = &[
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+];
 
 #[derive(Debug, Clone)]
 pub struct RulesApplied {
@@ -677,15 +689,21 @@ pub async fn apply_rules(
     ensure_chain(iptables, &input_chain).await?;
 
     let mut forward_rules: Vec<Vec<String>> = Vec::new();
-    forward_rules.push(vec![
-        s("-s"),
-        s(subnet),
-        s("-d"),
-        s("169.254.169.254/32"),
-        s("-j"),
-        s("DROP"),
-    ]);
     let mut input_rules: Vec<Vec<String>> = Vec::new();
+    // Baseline unsafe-destination blocks apply with or without a scope, in both chains, and
+    // are emitted before scope allows / platform port accepts.
+    for dest in IPV4_BASELINE_BLOCK_DESTS {
+        let rule = vec![
+            s("-s"),
+            s(subnet),
+            s("-d"),
+            s(*dest),
+            s("-j"),
+            s("DROP"),
+        ];
+        forward_rules.push(rule.clone());
+        input_rules.push(rule);
+    }
 
     if let Some(resolved) = &resolved {
         forward_rules.extend(exclude_rules(Some(subnet), &resolved.excludes_v4));

@@ -192,6 +192,20 @@ impl Tool for BrowserTool {
     }
 
     fn check_permissions(&self, input: &Value, ctx: &ToolContext) -> PermissionDecision {
+        if ctx.engagement_mode().is_src()
+            && let Some(reason) = crate::tools::sql_guard::detect_deep_sqli_value(input)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 SQL 注入深入利用（{reason}）；SRC 只允许证明性 PoC"
+            ));
+        }
+        if ctx.engagement_mode().is_src()
+            && let Some(reason) = crate::tools::rce_guard::detect_src_rce_post_exploit_value(input)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 RCE 后利用/越界行为（{reason}）；SRC 只允许无害命令证明（id/whoami/hostname/echo），禁止读文件/Webshell/反弹Shell/提权/横向/持久化"
+            ));
+        }
         if let Some(reason) = self.src_redline(input, ctx) {
             return PermissionDecision::Ask(reason);
         }

@@ -72,6 +72,38 @@ class DomainPolicyTests(unittest.TestCase):
         with self.assertRaises(UrlBlockedError):
             exact.validate_sync("http://10.0.0.6/")
 
+    def test_host_port_patterns_restrict_matching_port(self) -> None:
+        policy = DomainPolicy(
+            allow_domains=["127.0.0.1:8080", "[::1]:8080"],
+            block_private=True,
+        )
+        self.assertEqual(policy.validate_sync("http://127.0.0.1:8080/x"), "http://127.0.0.1:8080/x")
+        self.assertEqual(policy.validate_sync("https://127.0.0.1:8080/"), "https://127.0.0.1:8080/")
+        self.assertEqual(policy.validate_sync("http://[::1]:8080/"), "http://[::1]:8080/")
+        for url in ("http://127.0.0.1:6379/", "http://127.0.0.1/", "http://[::1]:6379/"):
+            with self.assertRaises(UrlBlockedError, msg=url):
+                policy.validate_sync(url)
+
+        # A port-qualified exact allowance must not exempt other ports from block_private.
+        port_exempt = DomainPolicy(allow_domains=["10.0.0.5:8080"], block_private=True)
+        self.assertEqual(port_exempt.validate_sync("http://10.0.0.5:8080/"), "http://10.0.0.5:8080/")
+        with self.assertRaises(UrlBlockedError):
+            port_exempt.validate_sync("http://10.0.0.5:6379/")
+
+        # block_domains with an explicit port only blocks that port.
+        blocked = DomainPolicy(block_domains=["evil.test:8080", "[::1]:9000"], block_private=False)
+        with self.assertRaises(UrlBlockedError):
+            blocked.validate_sync("http://evil.test:8080/x")
+        self.assertEqual(blocked.validate_sync("http://evil.test:9090/x"), "http://evil.test:9090/x")
+        with self.assertRaises(UrlBlockedError):
+            blocked.validate_sync("http://[::1]:9000/")
+        self.assertEqual(blocked.validate_sync("http://[::1]:9001/"), "http://[::1]:9001/")
+
+        # Port-less patterns keep matching every port.
+        any_port = DomainPolicy(allow_domains=["127.0.0.1"], block_private=True)
+        self.assertEqual(any_port.validate_sync("http://127.0.0.1:6379/"), "http://127.0.0.1:6379/")
+        self.assertEqual(any_port.validate_sync("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/")
+
     def test_allow_metadata_explicitly_opens_metadata(self) -> None:
         policy = DomainPolicy(block_private=False, allow_metadata=True)
         self.assertEqual(policy.validate_sync("http://169.254.169.254/latest"), "http://169.254.169.254/latest")

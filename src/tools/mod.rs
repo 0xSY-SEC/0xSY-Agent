@@ -13,6 +13,7 @@ pub mod grep;
 pub mod js_analyze;
 pub mod mcp_resources;
 pub mod memory;
+pub mod recon_platform;
 pub mod orchestrator;
 pub mod registry;
 pub mod respond_to_parent;
@@ -20,6 +21,8 @@ pub mod risk;
 pub mod send_message;
 pub mod skill;
 pub mod spawn_agent;
+pub mod rce_guard;
+pub mod sql_guard;
 pub mod task_output;
 pub mod task_stop;
 pub mod tool_search;
@@ -47,6 +50,7 @@ pub use mcp_resources::{
     LIST_MCP_RESOURCES_TOOL, ListMcpResourcesTool, READ_MCP_RESOURCE_TOOL, ReadMcpResourceTool,
 };
 pub use memory::MemoryTool;
+pub use recon_platform::{RECON_PLATFORM_TOOL_NAME, ReconPlatformTool};
 pub use orchestrator::{
     MAX_CONCURRENT_TOOL_CALLS, ToolBatch, execute_tool_uses, partition_tool_calls,
 };

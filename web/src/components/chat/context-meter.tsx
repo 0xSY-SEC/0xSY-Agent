@@ -50,7 +50,6 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow, c
   // over-threshold context is not hidden behind a misleading "100%".
   const rawPercent = ratio * 100;
   const baseLabel = threshold > 0 ? "自动压缩阈值" : "模型窗口";
-  const shortBaseLabel = threshold > 0 ? "阈值" : "窗口";
 
   const barClass = ratio >= 0.9 ? "bg-destructive" : ratio >= 0.7 ? "bg-amber-500" : "bg-primary/70";
 
@@ -76,21 +75,26 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow, c
       aria-valuenow={Math.round(percent)}
       aria-valuetext={tooltip}
       className={cn(
-        "inline-flex h-control-xs items-center gap-2 text-2xs text-muted-foreground tabular-nums select-none",
-        compact && "max-w-full",
+        "inline-flex h-control-sm shrink-0 items-center gap-1.5 rounded-full border border-border/60 bg-muted/35 px-2.5 text-2xs text-muted-foreground tabular-nums select-none",
+        compact && "h-control-xs gap-1 px-2",
       )}
       title={tooltip}
     >
-      <span className="whitespace-nowrap">上下文 {formatContextTokens(tokens)}</span>
-      <div className={cn("overflow-hidden rounded-full bg-muted", compact ? "h-2 w-12" : "h-2 w-24")}>
+      {compact ? (
+        <span className="hidden whitespace-nowrap font-medium text-foreground/65 min-[420px]:inline">上下文</span>
+      ) : (
+        <span className="whitespace-nowrap font-medium text-foreground/65">上下文</span>
+      )}
+      {compact ? null : <span className="whitespace-nowrap text-foreground/80">{formatContextTokens(tokens)}</span>}
+      <div className={cn("overflow-hidden rounded-full bg-border/70", compact ? "h-1 w-10" : "h-1.5 w-14")}>
         <div
           data-slot="context-meter-bar"
           className={cn("h-full rounded-full transition-all", barClass)}
           style={{ width: `${percent}%` }}
         />
       </div>
-      <span className="whitespace-nowrap">
-        {ratioBase > 0 ? `${Math.round(rawPercent)}% ${compact ? shortBaseLabel : baseLabel}` : "0%"}
+      <span className="whitespace-nowrap font-medium text-foreground/70">
+        {ratioBase > 0 ? `${Math.round(rawPercent)}%` : "0%"}
       </span>
     </div>
   );

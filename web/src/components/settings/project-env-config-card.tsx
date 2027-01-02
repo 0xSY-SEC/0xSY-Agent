@@ -3,13 +3,15 @@
 import { CheckCircle2, CircleAlert, Loader2 } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { mapBackendConfigErrorToFields } from "@/components/settings/draft";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { DEFAULT_PROJECT_ENV_IMAGE } from "@/lib/config";
+import { ApiError } from "@/lib/api";
+import { DEFAULT_PROJECT_ENV_IMAGE, validateProjectEnvImage } from "@/lib/config";
 import { type AppConfig, getConfig, updateConfig } from "@/lib/config-api";
 import { errorMessage, isAbortError } from "@/lib/utils";
 
@@ -110,9 +112,10 @@ export function ProjectEnvConfigCard() {
   const handleSaveConfig = async () => {
     if (savingConfig || !config) return;
     const image = draft.image.trim();
+    const imageError = validateProjectEnvImage(draft.image);
     const idleMinutes = parseIdleMinutes(draft.idleMinutes);
     const nextErrors = {
-      image: image ? null : "镜像名称不能为空",
+      image: imageError,
       idleMinutes: idleMinutes === null ? "空闲自动暂停分钟数需为不小于 0 的整数" : null,
     };
     setFieldErrors(nextErrors);
@@ -137,7 +140,14 @@ export function ProjectEnvConfigCard() {
       toast.success("项目环境配置已保存", { description: "修改已立即生效" });
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted || isAbortError(err)) return;
-      setSaveError(errorMessage(err));
+      const message = errorMessage(err);
+      setSaveError(message);
+      if (err instanceof ApiError && err.status === 400) {
+        const mapped = mapBackendConfigErrorToFields(message);
+        if (mapped.project_env_image) {
+          setFieldErrors((prev) => ({ ...prev, image: mapped.project_env_image ?? null }));
+        }
+      }
     } finally {
       if (saveAbortRef.current === controller) saveAbortRef.current = null;
       if (mountedRef.current && !controller.signal.aborted) setSavingConfig(false);

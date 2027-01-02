@@ -9,14 +9,15 @@
 
 use crate::context::attachments::ContextView;
 use crate::context::compact::{
-    AutoCompactOutcome, autocompact_with_retry, microcompact, should_microcompact,
+    AutoCompactOutcome, autocompact_with_retry, microcompact, should_autocompact,
+    should_microcompact,
 };
 use crate::core::context::{AgentContext, LiveToolImage};
 use crate::core::events::{AgentEvent, AssistantTurn, ToolUseInfo, TurnDone, UsageTotals};
 use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
 use crate::providers::{LlmProvider, LlmTurnRequest};
 use crate::providers::llm::wait_for_cancel;
-use crate::tools::orchestrator::execute_tool_uses_with_pre_errors;
+use crate::tools::orchestrator::execute_tool_uses_with_pre_errors_and_rejections;
 use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{
     ContentBlock, ContentBlockParam, ImageBlockParamSource, MessageContentParam, MessageParam,
@@ -394,6 +395,19 @@ pub fn spawn_agent_loop(mut ctx: AgentContext) -> mpsc::UnboundedReceiver<AgentE
     rx
 }
 
+/// Whether a commander root agent (`commander_mode && agent_depth == 0`) may call `name`.
+///
+/// The whitelist lives in `prompts::commander` and is accessed through the
+/// `commander_main_tool_names!` macro because that module is private to `prompts`. `coverage`
+/// additionally follows the existing SRC-only visibility rule, so a red-team commander never
+/// sees or executes it.
+fn commander_root_tool_allowed(name: &str, src_mode: bool) -> bool {
+    if name == crate::tools::COVERAGE_TOOL_NAME && !src_mode {
+        return false;
+    }
+    crate::commander_main_tool_names!().contains(&name)
+}
+
 /// Run the agent loop until the model finishes (`end_turn` / `stop_sequence`) or an error
 /// occurs. Every step is reported through `tx`; the returned value is the final summary.
 ///
@@ -530,14 +544,19 @@ async fn run_agent_loop_inner(
         // Recompute the tool list every turn: `tool_search` can activate deferred tools while
         // the loop runs, and they must appear in the very next request (design doc §5.6).
         // Visibility filters are request-only: `ctx.tools` keeps the full registry so derived
-        // workers still inherit execution tools (notably in coordinator mode), while the model
-        // never sees `coverage` outside SRC sessions and a coordinator root only sees its
-        // delegation/planning tool set.
+        // workers still inherit execution tools (notably in coordinator and commander mode),
+        // while the model never sees `coverage` outside SRC sessions, a coordinator root only
+        // sees its delegation/planning tool set, and a commander root only sees the commander
+        // main-agent whitelist.
+        let commander_root = ctx.commander_mode && ctx.agent_depth == 0;
         let coordinator_root = ctx.coordinator_mode && ctx.agent_depth == 0;
         let src_mode = ctx.engagement_mode.is_src();
         let mut sdk_tools = ctx.tools.to_sdk_tools_filtered(|name| {
             if name == crate::tools::COVERAGE_TOOL_NAME && !src_mode {
                 return false;
+            }
+            if commander_root {
+                return crate::commander_main_tool_names!().contains(&name);
             }
             if coordinator_root {
                 return crate::prompts::COORDINATOR_TOOL_NAMES.contains(&name);
@@ -1003,8 +1022,8 @@ async fn run_agent_loop_inner(
                     );
                     if retry_allowed {
                         retrying_empty_tool_use = true;
-                        ctx.messages.push(MessageParam::user(
-                            "<system-reminder>\nThe previous response reported stop_reason=tool_use but contained no tool calls. Either call the intended tool with valid arguments or answer normally in text.\n</system-reminder>",
+                        ctx.inject_user_content(MessageContentParam::Text(
+                            "<system-reminder>\nThe previous response reported stop_reason=tool_use but contained no tool calls. Either call the intended tool with valid arguments or answer normally in text.\n</system-reminder>".to_string(),
                         ));
                         persist_main_session(ctx);
                         continue;
@@ -1026,6 +1045,36 @@ async fn run_agent_loop_inner(
                 // `structured_output` tool is handled here (not registered in the tool
                 // registry) and spliced back in original `tool_use` order so every
                 // `tool_use` gets exactly one matching `tool_result`.
+                // Hard execution gate for the commander root: tool calls outside the commander
+                // whitelist are rejected with a paired error result and never reach the tool
+                // handler, even if the model hallucinated/injected a hidden tool_use. The
+                // rejection map is enforced by the orchestrator before partitioning, so it
+                // covers both serial and concurrent batches as well as the structured-output
+                // branch below. Derived workers (agent_depth > 0) are never gated.
+                let commander_rejections: HashMap<String, String> = if commander_root {
+                    allowed_tool_uses
+                        .iter()
+                        .filter(|block| !commander_root_tool_allowed(&block.name, src_mode))
+                        .map(|block| {
+                            (
+                                block.id.clone(),
+                                format!(
+                                    "tool `{}` is not available in commander mode",
+                                    block.name
+                                ),
+                            )
+                        })
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                if !commander_rejections.is_empty() {
+                    tracing::warn!(
+                        turn,
+                        count = commander_rejections.len(),
+                        "rejecting commander root tool calls outside the whitelist"
+                    );
+                }
                 let env = ctx.execution_env();
                 let mut accepted_structured = false;
                 let mut results: Vec<ToolResultBlockParam> = if let Some(schema) = ctx
@@ -1048,13 +1097,14 @@ async fn run_agent_loop_inner(
                         if other_uses.is_empty() {
                             VecDeque::new()
                         } else {
-                            execute_tool_uses_with_pre_errors(
+                            execute_tool_uses_with_pre_errors_and_rejections(
                                 &other_uses,
                                 &ctx.tools,
                                 &env,
                                 turn,
                                 &tx,
                                 &malformed_tool_calls,
+                                &commander_rejections,
                             )
                             .await
                             .into()
@@ -1131,13 +1181,14 @@ async fn run_agent_loop_inner(
                     }
                     results
                 } else {
-                    execute_tool_uses_with_pre_errors(
+                    execute_tool_uses_with_pre_errors_and_rejections(
                         allowed_tool_uses,
                         &ctx.tools,
                         &env,
                         turn,
                         &tx,
                         &malformed_tool_calls,
+                        &commander_rejections,
                     )
                     .await
                 };
@@ -1282,7 +1333,9 @@ async fn run_agent_loop_inner(
                 if !abnormal_tool_stop || !message.content.is_empty() {
                     ctx.messages.push(message.into());
                 }
-                ctx.messages.push(MessageParam::user(PAUSE_CONTINUE_PROMPT));
+                ctx.inject_user_content(MessageContentParam::Text(
+                    PAUSE_CONTINUE_PROMPT.to_string(),
+                ));
                 persist_main_session(ctx);
             }
             Some(StopReason::MaxTokens) => {
@@ -1646,7 +1699,7 @@ fn handle_structured_end_turn(
     }
     *end_turn_reminders += 1;
     let reminder = structured::end_turn_reminder_message(&errors);
-    ctx.messages.push(MessageParam::user(reminder));
+    ctx.inject_user_content(MessageContentParam::Text(reminder));
     persist_main_session(ctx);
     StructuredEndTurnOutcome::Continue
 }
@@ -1719,8 +1772,9 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
         if ctx.agent_depth == 0 {
             let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
             // Merge into a trailing user message (for example a `tool_result` message) so the
-            // history never contains two consecutive user messages.
-            ctx.begin_user_turn_content(MessageContentParam::Text(message.clone()));
+            // history never contains two consecutive user messages. Internal mid-run delivery
+            // keeps the current run's inline skill `allowed-tools` intact (A-17).
+            ctx.inject_user_content(MessageContentParam::Text(message.clone()));
         } else {
             // Child inbox: messages come from the main agent's `send_message`. Mark the
             // channel clearly (ZCode's "Message from coordinator") so the subagent treats it
@@ -1728,7 +1782,7 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
             let wrapped = format!(
                 "Message from the main agent:\n{message}\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
             );
-            ctx.begin_user_turn_content(MessageContentParam::Text(wrapped));
+            ctx.inject_user_content(MessageContentParam::Text(wrapped));
         }
     }
     if let Some(task_id) = &ctx.task_id {
@@ -1757,8 +1811,8 @@ fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
     let batched = notifications.join("\n\n");
     tracing::debug!(count, chars = batched.len(), "injecting batched task/subagent notifications");
     // Merge with a trailing user message (e.g. a `tool_result` message) instead of pushing a
-    // second consecutive user message.
-    ctx.begin_user_turn_content(MessageContentParam::Text(batched));
+    // second consecutive user message. Internal injection keeps the run's inline skill rules.
+    ctx.inject_user_content(MessageContentParam::Text(batched));
     count
 }
 
@@ -1962,10 +2016,17 @@ async fn prepare_request_context(
             compact_provider.as_deref().unwrap_or(ctx.llm.as_ref());
         // Full pre-compaction transcript archive path for read-back. Written BEFORE compaction
         // from the exact in-memory history that is about to be summarized, because
-        // `persist_main_session` overwrites `<session_id>.jsonl` (BUG-29). Removed again if
+        // `persist_main_session` overwrites `<session_id>.jsonl` (BUG-29). Only write it when
+        // `autocompact_with_retry` will actually run (same threshold predicate); otherwise a
+        // long session would serialize and fsync its whole history on every request only to
+        // delete the file immediately when compaction is skipped (A-01). Removed again if
         // compaction is skipped or fails without truncating anything.
         let mut archive_path: Option<std::path::PathBuf> = None;
-        if ctx.agent_depth == 0 && !ctx.session_id.trim().is_empty() {
+        if ctx.agent_depth == 0
+            && !ctx.session_id.trim().is_empty()
+            && !ctx.messages.is_empty()
+            && should_autocompact(&ctx.messages, ctx.last_context_tokens, &compact)
+        {
             match crate::session::precompact_archive_path(&ctx.session_dir, &ctx.session_id)
                 .and_then(|path| {
                     crate::session::save_transcript_to_path(&path, &ctx.messages)?;
@@ -2092,8 +2153,9 @@ async fn prepare_request_context(
             ctx.user_context.current_date = day.to_string();
         }
         // Merge into a trailing user message (for example the `tool_result` message produced
-        // by the previous turn) instead of creating two consecutive user messages.
-        ctx.begin_user_turn_content(MessageContentParam::Text(attachment.content));
+        // by the previous turn) instead of creating two consecutive user messages. Internal
+        // injection keeps the current run's inline skill `allowed-tools` (A-17).
+        ctx.inject_user_content(MessageContentParam::Text(attachment.content));
     }
 }
 
@@ -2219,6 +2281,43 @@ mod tests {
         }
         fn is_read_only(&self, _input: &Value) -> bool {
             true
+        }
+    }
+
+    /// Test tool that counts how many times it was actually invoked (used to verify the
+    /// commander hard gate rejects hidden tool calls without reaching the handler).
+    struct CountingNamedTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+        concurrency_safe: bool,
+    }
+
+    impl CountingNamedTool {
+        fn new(name: &'static str, calls: Arc<AtomicUsize>, concurrency_safe: bool) -> Self {
+            Self { name, calls, concurrency_safe }
+        }
+    }
+
+    #[async_trait]
+    impl Tool for CountingNamedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "counting test tool"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::ok(format!("{} executed", self.name)))
+        }
+        fn is_read_only(&self, _input: &Value) -> bool {
+            true
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            self.concurrency_safe
         }
     }
 
@@ -2386,6 +2485,15 @@ mod tests {
     fn test_ctx(provider: ScriptedProvider, max_turns: u32) -> AgentContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool));
+        ctx_with_registry(provider, registry, max_turns)
+    }
+
+    /// Build a test context over an explicit registry (shared setup with [`test_ctx`]).
+    fn ctx_with_registry(
+        provider: ScriptedProvider,
+        registry: ToolRegistry,
+        max_turns: u32,
+    ) -> AgentContext {
         let cfg = crate::config::Config {
             model: "test-model".into(),
             max_turns,
@@ -3205,6 +3313,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_turn_with_only_partial_tool_calls_merges_continuation_without_two_users() {
+        // PauseTurn carrying only an incomplete tool_use: the tool call is discarded, no
+        // assistant message is kept, and the continuation must merge into the trailing user
+        // message instead of producing two consecutive user messages (A-13).
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block("toolu_partial", "echo", json!({"text": "x"}))]),
+                    "pause_turn",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert!(
+            !ctx.messages.windows(2).any(|pair| pair[0].kind() == "user" && pair[1].kind() == "user"),
+            "pause_turn continuation must not create consecutive user messages: {:?}",
+            ctx.messages
+        );
+        assert_eq!(ctx.messages.len(), 2, "{:?}", ctx.messages);
+        let first_text = message_text(&ctx.messages[0]);
+        assert!(first_text.contains("hello") && first_text.contains("pause_turn"), "{first_text}");
+        let seen = provider.seen();
+        let request = seen[1].messages.as_array().unwrap();
+        assert_eq!(request.len(), 2, "meta + one merged user message: {request:?}");
+        assert!(serde_json::to_string(&request[1]).unwrap().contains("pause_turn"));
+    }
+
+    #[tokio::test]
+    async fn structured_empty_tool_use_reminder_merges_without_two_users() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                // tool_use stop with no content at all: no assistant message is kept.
+                message: message_json(json!([]), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([text_block("{\"name\":\"Ada\",\"age\":36}")]),
+                    "end_turn",
+                ),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(person_schema());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(ctx.structured_output, Some(json!({"name": "Ada", "age": 36})));
+        assert!(
+            !ctx.messages.windows(2).any(|pair| pair[0].kind() == "user" && pair[1].kind() == "user"),
+            "structured-output retry must not produce consecutive user messages: {:?}",
+            ctx.messages
+        );
+        assert_eq!(ctx.messages.len(), 2, "{:?}", ctx.messages);
+        assert_eq!(ctx.messages[0].kind(), "user");
+        assert_eq!(ctx.messages[1].kind(), "assistant");
+        assert!(message_text(&ctx.messages[0]).contains("hello"));
+        let events = drain_events(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ModelAnomalyWarning { category, .. } if category == "empty_tool_use"
+        )));
+        let seen = provider.seen();
+        let second_request = seen[1].messages.as_array().unwrap();
+        assert_eq!(
+            second_request.len(),
+            2,
+            "meta + single merged user message (no extra user reminder): {second_request:?}"
+        );
+        assert!(serde_json::to_string(&second_request[1]).unwrap().contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn empty_tool_use_retry_merges_reminder_without_two_users() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(json!([]), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(json!([text_block("final")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider, 10);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert!(
+            !ctx.messages.windows(2).any(|pair| pair[0].kind() == "user" && pair[1].kind() == "user"),
+            "empty tool_use retry must not produce consecutive user messages: {:?}",
+            ctx.messages
+        );
+        assert_eq!(ctx.messages.len(), 2, "{:?}", ctx.messages);
+        assert!(message_text(&ctx.messages[0]).contains("no tool calls"));
+        assert_eq!(message_text(&ctx.messages[1]), "final");
+    }
+
+    #[tokio::test]
+    async fn internal_task_notification_keeps_run_scoped_skill_allow_rules() {
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider, 10);
+        ctx.skill_allow_rules = crate::permissions::parse_allow_rules(&["Read".to_string()]);
+        ctx.tasks.push_notification("<task-notification>done</task-notification>".to_string());
+        let injected = inject_task_notifications(&mut ctx);
+        assert_eq!(injected, 1);
+        assert_eq!(
+            ctx.skill_allow_rules.len(),
+            1,
+            "internal notification injection must keep inline skill allowed-tools (A-17)"
+        );
+        assert!(
+            !ctx.messages.windows(2).any(|pair| pair[0].kind() == "user" && pair[1].kind() == "user"),
+            "notification must merge into trailing user: {:?}",
+            ctx.messages
+        );
+        assert!(message_text(ctx.messages.last().unwrap()).contains("task-notification"));
+    }
+
+    #[tokio::test]
     async fn tool_panic_free_error_returns_error_result() {
         struct FailingTool;
 
@@ -3583,6 +3820,27 @@ mod tests {
         assert_eq!(messages[1]["content"], "hello");
         // No summary in history: [hello, reply].
         assert_eq!(ctx.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn skipped_autocompact_does_not_write_or_delete_precompact_archive() {
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.compact.auto_compact = true;
+        ctx.compact.auto_compact_threshold_tokens = 150_000;
+        // Unique isolated session dir used by this context; it starts nonexistent.
+        let _ = std::fs::remove_dir_all(&ctx.session_dir);
+        assert!(!ctx.session_dir.exists());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        prepare_request_context(&mut ctx, 1, &tx).await;
+        // The skipped compaction path must not touch the filesystem at all (no archive
+        // snapshot is serialized/written and deleted again on every request, A-01).
+        assert!(
+            !ctx.session_dir.exists(),
+            "skipped autocompact must not create the session dir/archive: {}",
+            ctx.session_dir.display()
+        );
+        assert!(provider.seen().is_empty());
     }
 
     #[tokio::test]
@@ -5492,6 +5750,16 @@ mod tests {
         mode: crate::engagement::EngagementMode,
         coordinator_mode: bool,
     ) -> Vec<String> {
+        advertised_tools_full(names, mode, coordinator_mode, false, 0).await
+    }
+
+    async fn advertised_tools_full(
+        names: &[&'static str],
+        mode: crate::engagement::EngagementMode,
+        coordinator_mode: bool,
+        commander_mode: bool,
+        agent_depth: u32,
+    ) -> Vec<String> {
         let provider = ScriptedProvider::new(vec![end_turn_text("ok")]);
         let mut registry = ToolRegistry::new();
         for name in names {
@@ -5508,6 +5776,8 @@ mod tests {
         ctx.system_prompt = "test system prompt".into();
         ctx.user_context = UserContext::date_only("2026-01-01");
         ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-visibility");
+        ctx.commander_mode = commander_mode;
+        ctx.agent_depth = agent_depth;
         isolate_session(&mut ctx);
         ctx.push_user_message("hi");
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -5547,6 +5817,273 @@ mod tests {
             registry.register(Arc::new(NamedTool(name)));
         }
         assert!(registry.get("bash").is_some());
+    }
+
+    #[tokio::test]
+    async fn request_tool_visibility_limits_commander_root_to_whitelist_and_leaves_normal_sessions_alone() {
+        use crate::engagement::EngagementMode;
+        let names = [
+            "recon_platform",
+            "agent",
+            "task_output",
+            "task_stop",
+            "send_message",
+            "update_plan",
+            "update_topology",
+            "blackboard",
+            "coverage",
+            "bash",
+            "read",
+            "browser",
+            "traffic_replay",
+            "js_analyze",
+            "site_map",
+            "skill",
+        ];
+        let expected_red_commander = vec![
+            "recon_platform",
+            "agent",
+            "task_output",
+            "task_stop",
+            "send_message",
+            "update_plan",
+            "update_topology",
+            "blackboard",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        let commander_red = advertised_tools_full(&names, EngagementMode::RedTeam, false, true, 0).await;
+        assert_eq!(
+            commander_red, expected_red_commander,
+            "red-team commander root sees only whitelisted tools (coverage hidden outside SRC)"
+        );
+
+        let commander_src = advertised_tools_full(&names, EngagementMode::Src, false, true, 0).await;
+        let mut expected_src = expected_red_commander.clone();
+        expected_src.push("coverage".to_string());
+        assert_eq!(commander_src, expected_src, "SRC commander root also sees coverage");
+
+        // Non-commander sessions are untouched (only the existing SRC coverage rule applies).
+        let normal_red = advertised_tools_full(&names, EngagementMode::RedTeam, false, false, 0).await;
+        let expected_normal_red: Vec<String> = names
+            .iter()
+            .filter(|name| **name != "coverage")
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(
+            normal_red, expected_normal_red,
+            "non-commander red-team sessions keep all tools except coverage"
+        );
+        let normal_src = advertised_tools_full(&names, EngagementMode::Src, false, false, 0).await;
+        assert_eq!(
+            normal_src,
+            names.iter().map(|name| name.to_string()).collect::<Vec<_>>(),
+            "non-commander SRC sessions are unaffected"
+        );
+
+        // Derived workers inherit commander_mode but are gated on agent_depth == 0 only, so a
+        // child keeps the full tool registry (needed to dispatch general-purpose/recon workers).
+        let child = advertised_tools_full(&names, EngagementMode::RedTeam, false, true, 1).await;
+        assert_eq!(child, expected_normal_red, "commander child keeps execution tools");
+    }
+
+    #[tokio::test]
+    async fn commander_root_exposes_virtual_structured_output_and_rejects_hidden_calls_in_structured_branch() {
+        let bash_calls = Arc::new(AtomicUsize::new(0));
+        let recon_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingNamedTool::new(
+            "bash",
+            Arc::clone(&bash_calls),
+            true,
+        )));
+        registry.register(Arc::new(CountingNamedTool::new(
+            "recon_platform",
+            Arc::clone(&recon_calls),
+            true,
+        )));
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: Vec::new(),
+            message: message_json(
+                json!([
+                    tool_use_block("s1", "structured_output", json!({"ok": true})),
+                    tool_use_block("hidden", "bash", json!({"command": "id"})),
+                ]),
+                "tool_use",
+            ),
+        }]);
+        let mut ctx = ctx_with_registry(provider.clone(), registry, 10);
+        ctx.commander_mode = true;
+        ctx.set_output_format(json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"]
+        }));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+        assert_eq!(ctx.structured_output, Some(json!({"ok": true})));
+        assert_eq!(bash_calls.load(Ordering::SeqCst), 0, "hidden bash must not execute");
+
+        let seen = provider.seen();
+        assert!(
+            seen[0].tool_names.contains(&"structured_output".to_string()),
+            "virtual structured_output is appended after the whitelist filter: {:?}",
+            seen[0].tool_names
+        );
+        assert!(seen[0].tool_names.contains(&"recon_platform".to_string()), "{:?}", seen[0].tool_names);
+        assert!(!seen[0].tool_names.contains(&"bash".to_string()), "{:?}", seen[0].tool_names);
+
+        let events = drain_events(&mut rx);
+        let hidden_result = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { id, is_error, content, .. } if id == "hidden" => {
+                    Some((*is_error, content.clone()))
+                }
+                _ => None,
+            })
+            .expect("hidden tool result event");
+        assert!(hidden_result.0);
+        assert!(
+            hidden_result.1.contains("tool `bash` is not available in commander mode"),
+            "{}",
+            hidden_result.1
+        );
+    }
+
+    #[tokio::test]
+    async fn commander_root_rejects_hidden_tool_calls_and_children_still_execute_them() {
+        let replies = || {
+            ScriptedProvider::new(vec![
+                ScriptedReply::Message {
+                    deltas: Vec::new(),
+                    message: message_json(
+                        json!([
+                            tool_use_block("hidden", "bash", json!({"command": "id"})),
+                            tool_use_block("allowed", "blackboard", json!({"action": "list"})),
+                        ]),
+                        "tool_use",
+                    ),
+                },
+                ScriptedReply::Message {
+                    deltas: vec!["done".into()],
+                    message: message_json(json!([text_block("done")]), "end_turn"),
+                },
+            ])
+        };
+        let build_ctx = |provider: ScriptedProvider,
+                         bash_calls: Arc<AtomicUsize>,
+                         blackboard_calls: Arc<AtomicUsize>,
+                         depth: u32| {
+            let mut registry = ToolRegistry::new();
+            // Both tools are concurrency-safe so the same turn exercises the concurrent
+            // batch path; the rejection is applied before partitioning.
+            registry.register(Arc::new(CountingNamedTool::new(
+                "bash",
+                Arc::clone(&bash_calls),
+                true,
+            )));
+            registry.register(Arc::new(CountingNamedTool::new(
+                "blackboard",
+                Arc::clone(&blackboard_calls),
+                true,
+            )));
+            let mut ctx = ctx_with_registry(provider, registry, 10);
+            ctx.commander_mode = true;
+            ctx.agent_depth = depth;
+            ctx
+        };
+
+        // Commander root: hidden call rejected with an error result, whitelisted call runs.
+        let bash_calls = Arc::new(AtomicUsize::new(0));
+        let board_calls = Arc::new(AtomicUsize::new(0));
+        let provider = replies();
+        let mut ctx = build_ctx(
+            provider.clone(),
+            Arc::clone(&bash_calls),
+            Arc::clone(&board_calls),
+            0,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(bash_calls.load(Ordering::SeqCst), 0, "hidden tool must never be invoked");
+        assert_eq!(board_calls.load(Ordering::SeqCst), 1, "whitelisted tool must still run");
+
+        let events = drain_events(&mut rx);
+        let results: Vec<(String, bool, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { id, is_error, content, .. } => {
+                    Some((id.clone(), *is_error, content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        let hidden = results.iter().find(|(id, ..)| id == "hidden").expect("hidden result");
+        assert!(hidden.1, "{hidden:?}");
+        assert!(
+            hidden.2.contains("tool `bash` is not available in commander mode"),
+            "{}",
+            hidden.2
+        );
+        let allowed = results.iter().find(|(id, ..)| id == "allowed").expect("allowed result");
+        assert!(!allowed.1, "{allowed:?}");
+        assert!(allowed.2.contains("blackboard executed"), "{}", allowed.2);
+
+        // The rejection is paired in history as an is_error tool_result for the next request.
+        let history = serde_json::to_value(&ctx.messages).unwrap();
+        let tool_result_msg = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| {
+                message["role"] == "user"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_result" && block["tool_use_id"] == "hidden"
+                        })
+                    })
+            })
+            .expect("paired hidden tool_result message");
+        let hidden_block = tool_result_msg["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["tool_use_id"] == "hidden")
+            .unwrap();
+        assert_eq!(hidden_block["is_error"], true, "{hidden_block}");
+        assert!(
+            hidden_block["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not available in commander mode"),
+            "{hidden_block}"
+        );
+
+        // Derived worker (depth 1) with the inherited commander flag is NOT restricted.
+        let child_bash = Arc::new(AtomicUsize::new(0));
+        let child_board = Arc::new(AtomicUsize::new(0));
+        let child_provider = replies();
+        let mut child = build_ctx(
+            child_provider,
+            Arc::clone(&child_bash),
+            Arc::clone(&child_board),
+            1,
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut child, tx).await.unwrap();
+        assert_eq!(
+            child_bash.load(Ordering::SeqCst),
+            1,
+            "commander worker must still be able to call bash"
+        );
+        assert_eq!(child_board.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

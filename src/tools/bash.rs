@@ -195,6 +195,22 @@ impl Tool for BashTool {
         input: &serde_json::Value,
         ctx: &ToolContext,
     ) -> PermissionDecision {
+        if ctx.engagement_mode().is_src()
+            && let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
+            && let Some(reason) = crate::tools::sql_guard::detect_deep_sqli_command(command)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 SQL 注入深入利用（{reason}）；SRC 只允许证明性 PoC，禁止数据提取、写文件、命令执行与 sqlmap 深入导出"
+            ));
+        }
+        if ctx.engagement_mode().is_src()
+            && let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
+            && let Some(reason) = crate::tools::rce_guard::detect_src_rce_post_exploit_command(command)
+        {
+            return PermissionDecision::Deny(format!(
+                "SRC mode 非破坏红线：检测到 RCE 后利用/越界行为（{reason}）；SRC 只允许无害命令证明（id/whoami/hostname/echo），禁止读文件/Webshell/反弹Shell/提权/横向/持久化"
+            ));
+        }
         match self.src_redline(input, ctx) {
             Some(reason) => PermissionDecision::Ask(reason),
             None => PermissionDecision::Allow,

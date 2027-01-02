@@ -91,6 +91,32 @@ pub async fn execute_tool_uses_with_pre_errors(
     tx: &mpsc::UnboundedSender<AgentEvent>,
     pre_errors: &HashMap<String, String>,
 ) -> Vec<ToolResultBlockParam> {
+    execute_tool_uses_with_pre_errors_and_rejections(
+        tool_uses,
+        tools,
+        env,
+        turn,
+        tx,
+        pre_errors,
+        &HashMap::new(),
+    )
+    .await
+}
+
+/// Like [`execute_tool_uses_with_pre_errors`], but tool calls whose id appears in `rejected`
+/// are also never executed: each gets a paired error result carrying the rejection reason
+/// (for example the commander-mode hard gate for tools outside the main-agent whitelist).
+/// Rejections are decided before partitioning, so both the serial and concurrent batch paths
+/// skip the tool handler and hooks/permissions entirely.
+pub async fn execute_tool_uses_with_pre_errors_and_rejections(
+    tool_uses: &[ToolUseBlock],
+    tools: &Arc<ToolRegistry>,
+    env: &ToolExecutionEnv,
+    turn: u32,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    pre_errors: &HashMap<String, String>,
+    rejected: &HashMap<String, String>,
+) -> Vec<ToolResultBlockParam> {
     // Announce every call first, in input order.
     for block in tool_uses {
         let _ = tx.send(AgentEvent::ToolUseStart {
@@ -104,8 +130,9 @@ pub async fn execute_tool_uses_with_pre_errors(
     let mut outcomes: Vec<Option<ToolExecutionOutcome>> =
         (0..tool_uses.len()).map(|_| None).collect();
 
-    // Pre-execution errors (malformed arguments / empty tool name): no tool execution,
-    // no hooks or permissions; the model gets an error result it can correct.
+    // Pre-execution errors (malformed arguments / empty tool name) and rejected calls (for
+    // example commander-mode whitelist violations): no tool execution, no hooks or
+    // permissions; the model gets an error result it can correct.
     let mut executable_blocks: Vec<ToolUseBlock> = Vec::new();
     let mut executable_positions: Vec<usize> = Vec::new();
     for (index, block) in tool_uses.iter().enumerate() {
@@ -115,6 +142,17 @@ pub async fn execute_tool_uses_with_pre_errors(
                 content: format!("<tool_use_error>Error: {message}</tool_use_error>"),
                 is_error: true,
                 summary: format!("malformed tool call: {}", one_line_error(&block.name)),
+                duration_ms: 0,
+                images: Vec::new(),
+            };
+            emit_tool_result(tx, turn, block, &outcome);
+            outcomes[index] = Some(outcome);
+        } else if let Some(reason) = rejected.get(&block.id) {
+            let message = one_line_error(reason);
+            let outcome = ToolExecutionOutcome {
+                content: format!("<tool_use_error>Error: {message}</tool_use_error>"),
+                is_error: true,
+                summary: format!("error: {message}"),
                 duration_ms: 0,
                 images: Vec::new(),
             };

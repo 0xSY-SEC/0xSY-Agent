@@ -35,9 +35,12 @@ pub const MAX_SSE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const ERROR_BODY_DISPLAY_CHARS: usize = 500;
 /// Connect timeout for OpenAI HTTP clients.
 pub const OPENAI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Total request timeout (connect + headers + body) for OpenAI HTTP clients.
+/// Legacy total-request timeout constant. Retained for API compatibility only: it is NOT
+/// applied to OpenAI HTTP clients because a total request timeout would abort healthy long
+/// streaming responses (A-02); liveness is enforced by connect timeout + per-chunk idle
+/// timeouts instead.
 pub const OPENAI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Default idle timeout while waiting for the next streamed chunk from OpenAI.
+/// Default idle timeout while waiting for response headers / the next streamed chunk.
 pub const OPENAI_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn default_retry_sleep() -> RetrySleepFn {
@@ -106,9 +109,12 @@ where
 }
 
 fn build_openai_http_client() -> Result<reqwest::Client, LlmError> {
+    // No total `.timeout()` here: it bounds the whole response body read and would abort a
+    // healthy long-lived SSE stream (A-02). Connect timeout handles unreachable endpoints;
+    // response headers, every stream chunk and error-body reads have their own idle timeouts
+    // in `attempt_stream` / the response consumers.
     reqwest::Client::builder()
         .connect_timeout(OPENAI_CONNECT_TIMEOUT)
-        .timeout(OPENAI_REQUEST_TIMEOUT)
         .build()
         .map_err(|err| LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}")))
 }
@@ -555,6 +561,9 @@ struct StreamAccumulator {
     text: String,
     thinking: String,
     tool_calls: BTreeMap<u64, ToolCallAcc>,
+    /// Last slot targeted by a streamed tool-call delta. Used to keep appending shards that
+    /// omit `index` to the same call while still opening new slots on a new id/function name.
+    last_tool_call_slot: Option<u64>,
     finish_reason: Option<String>,
     /// Whether an SSE `[DONE]` sentinel was received.
     saw_done: bool,
@@ -571,11 +580,104 @@ impl StreamAccumulator {
             text: String::new(),
             thinking: String::new(),
             tool_calls: BTreeMap::new(),
+            last_tool_call_slot: None,
             finish_reason: None,
             saw_done: false,
             prompt_tokens: 0,
             cache_read_tokens: 0,
             output_tokens: 0,
+        }
+    }
+
+    fn next_free_tool_call_slot(&self) -> u64 {
+        self.tool_calls.keys().next_back().map_or(0, |key| key.saturating_add(1))
+    }
+
+    /// Resolve the slot for a streamed tool-call delta that omitted `index` (A-15).
+    ///
+    /// Some OpenAI-compatible gateways omit `index` entirely. Falling back to the array
+    /// position merges every parallel call into slot `0`. Instead: reuse an existing slot
+    /// with the same `id`, continue the last slot for argument-only shards, and open a new
+    /// slot when a new `id` appears or a different non-empty `function.name` is sent.
+    fn implicit_tool_call_slot(&mut self, tc: &Value) -> u64 {
+        let id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let name = tc
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(id) = id
+            && let Some((&slot, _)) = self
+                .tool_calls
+                .iter()
+                .find(|(_, entry)| entry.id.as_deref() == Some(id))
+        {
+            return slot;
+        }
+        if let Some(last_slot) = self.last_tool_call_slot
+            && let Some(entry) = self.tool_calls.get(&last_slot)
+        {
+            let continues_last = match (id, name) {
+                // A late-arriving id attaches to the id-less slot it belongs to as long as
+                // the function name is compatible.
+                (Some(_), Some(name)) => {
+                    entry.id.is_none()
+                        && (entry.name.is_empty() || (entry.name == name && entry.arguments.is_empty()))
+                }
+                (Some(_), None) => entry.id.is_none(),
+                // A non-empty `function.name` on the last slot already named means a new
+                // tool call started (even when it reuses the same tool name).
+                (None, Some(_)) => entry.name.is_empty(),
+                (None, None) => true,
+            };
+            if continues_last {
+                return last_slot;
+            }
+        }
+        self.next_free_tool_call_slot()
+    }
+
+    fn apply_tool_call_delta(&mut self, position: usize, tc: &Value, streaming: bool) {
+        let explicit_index = tc.get("index").and_then(Value::as_u64);
+        let slot = match explicit_index {
+            Some(index) => index,
+            None if streaming => self.implicit_tool_call_slot(tc),
+            // Non-streaming `tool_calls` entries are complete calls listed positionally.
+            None => position as u64,
+        };
+        if streaming {
+            self.last_tool_call_slot = Some(slot);
+        }
+        let entry = self.tool_calls.entry(slot).or_default();
+        if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            if entry.id.is_none() || !streaming {
+                entry.id = Some(id.to_string());
+            }
+        }
+        if let Some(function) = tc.get("function") {
+            if let Some(name) =
+                function.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())
+            {
+                if entry.name.is_empty() || entry.name != name {
+                    entry.name.push_str(name);
+                }
+            }
+            if streaming {
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(arguments);
+                }
+            } else {
+                match function.get("arguments") {
+                    Some(Value::String(arguments)) => entry.arguments.push_str(arguments),
+                    Some(other) if !other.is_null() => entry.arguments = other.to_string(),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -703,26 +805,7 @@ impl StreamAccumulator {
                             progress.saw_tool_use = true;
                         }
                         for (position, tc) in tool_calls.iter().enumerate() {
-                            let index = tc
-                                .get("index")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(position as u64);
-                            let entry = self.tool_calls.entry(index).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                if entry.id.is_none() {
-                                    entry.id = Some(id.to_string());
-                                }
-                            }
-                            if let Some(function) = tc.get("function") {
-                                if let Some(name) =
-                                    function.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
-                                {
-                                    entry.name.push_str(name);
-                                }
-                                if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                                    entry.arguments.push_str(args);
-                                }
-                            }
+                            self.apply_tool_call_delta(position, tc, true);
                         }
                     }
                 }
@@ -941,23 +1024,7 @@ fn parse_non_streaming_value(
         acc.text.push_str(&collect_text_from_content(msg.get("content")));
         if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
             for (position, tc) in tool_calls.iter().enumerate() {
-                let index = tc.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
-                let entry = acc.tool_calls.entry(index).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    entry.id = Some(id.to_string());
-                }
-                if let Some(function) = tc.get("function") {
-                    if let Some(name) = function.get("name").and_then(Value::as_str) {
-                        entry.name.push_str(name);
-                    }
-                    match function.get("arguments") {
-                        Some(Value::String(s)) => entry.arguments.push_str(s),
-                        Some(other) if !other.is_null() => {
-                            entry.arguments = other.to_string();
-                        }
-                        _ => {}
-                    }
-                }
+                acc.apply_tool_call_delta(position, tc, false);
             }
         }
     }
@@ -1608,7 +1675,7 @@ impl OpenAiClient {
         let cfg = self.base_cfg.as_ref()?;
         let mut scoped = cfg.clone();
         scoped.model = model.trim().to_string();
-        if crate::providers::provider_kind_for_config(&scoped)
+        if crate::providers::provider_kind_for_routed_model(cfg, model)
             != crate::providers::ProviderKind::Anthropic
         {
             return None;
@@ -1659,23 +1726,40 @@ impl OpenAiClient {
             request = request.bearer_auth(key);
         }
 
-        let send_result = match cancel {
-            Some(flag) => {
-                tokio::select! {
-                    result = request.send() => result,
-                    _ = wait_for_cancel(Arc::clone(flag)) => {
-                        return Err(cancelled_failure(StreamProgress::default()));
+        let send_result = {
+            let send_with_timeout = tokio::time::timeout(self.stream_idle_timeout, request.send());
+            match cancel {
+                Some(flag) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(Arc::clone(flag)) => {
+                            return Err(cancelled_failure(StreamProgress::default()));
+                        }
+                        result = send_with_timeout => result,
                     }
                 }
+                None => send_with_timeout.await,
             }
-            None => request.send().await,
         };
-        let mut response = send_result.map_err(|err| AttemptFailure {
-            reason: format!("OpenAI request could not be sent: {err}"),
-            retryable: is_retryable_send_error(&err),
-            retry_after_ms: None,
-            progress: StreamProgress::default(),
-        })?;
+        let mut response = match send_result {
+            Ok(result) => result.map_err(|err| AttemptFailure {
+                reason: format!("OpenAI request could not be sent: {err}"),
+                retryable: is_retryable_send_error(&err),
+                retry_after_ms: None,
+                progress: StreamProgress::default(),
+            })?,
+            Err(_) => {
+                return Err(AttemptFailure {
+                    reason: format!(
+                        "OpenAI request timed out after {} ms waiting for response headers (idle timeout)",
+                        self.stream_idle_timeout.as_millis()
+                    ),
+                    retryable: true,
+                    retry_after_ms: None,
+                    progress: StreamProgress::default(),
+                });
+            }
+        };
         if is_cancel_requested(cancel) {
             return Err(cancelled_failure(StreamProgress::default()));
         }
@@ -1685,11 +1769,33 @@ impl OpenAiClient {
             let retry_after_ms = parse_retry_after_ms(response.headers());
             let mut bytes = Vec::new();
             while bytes.len() < ERROR_BODY_READ_CAP {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
+                if is_cancel_requested(cancel) {
+                    return Err(cancelled_failure(StreamProgress::default()));
+                }
+                // Error bodies are best-effort previews: bound each read by the stream idle
+                // timeout and observe cancellation instead of reading forever (A-02).
+                let chunk_result = {
+                    let chunk_future =
+                        tokio::time::timeout(self.stream_idle_timeout, response.chunk());
+                    match cancel {
+                        Some(flag) => {
+                            tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(Arc::clone(flag)) => {
+                                    return Err(cancelled_failure(StreamProgress::default()));
+                                }
+                                result = chunk_future => result,
+                            }
+                        }
+                        None => chunk_future.await,
+                    }
+                };
+                match chunk_result {
+                    Ok(Ok(Some(chunk))) => {
                         let remaining = ERROR_BODY_READ_CAP - bytes.len();
                         bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                     }
+                    // EOF, read error or idle timeout: keep the preview read so far.
                     _ => break,
                 }
             }
@@ -2473,6 +2579,96 @@ mod tests {
     }
 
     #[test]
+    fn accumulator_missing_tool_call_index_opens_new_slots_by_id_and_function_name() {
+        let mut on_text = |_s: &str| {};
+        let mut on_thinking = |_s: &str| {};
+        let mut progress = StreamProgress::default();
+
+        // 1) Argument shards without index continue slot 0; a new id starts slot 1.
+        let mut acc = StreamAccumulator::new("m");
+        let chunks = [
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_A","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"echo hi\"}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_B","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        for chunk in chunks {
+            acc.apply_data(&chunk.to_string(), &mut on_text, &mut on_thinking, &mut progress)
+                .unwrap();
+        }
+        let resp = acc.into_turn_response().unwrap();
+        assert_eq!(resp.stop_reason, Some(StopReason::ToolUse));
+        let tools: Vec<_> = resp.message.tool_uses().collect();
+        assert_eq!(tools.len(), 2, "missing-index parallel calls must not merge: {tools:?}");
+        assert_eq!(tools[0].id, "call_A");
+        assert_eq!(tools[0].name, "bash");
+        assert_eq!(tools[0].input, json!({"command": "echo hi"}));
+        assert_eq!(tools[1].id, "call_B");
+        assert_eq!(tools[1].name, "read");
+        assert_eq!(tools[1].input, json!({"path": "a.txt"}));
+
+        // 2) A repeated id + repeated name is a continuation of the same slot (name is not
+        //    duplicated).
+        let mut repeated = StreamAccumulator::new("m");
+        for chunk in [
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_C","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_C","function":{"name":"bash","arguments":"\"pwd\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ] {
+            repeated
+                .apply_data(&chunk.to_string(), &mut on_text, &mut on_thinking, &mut progress)
+                .unwrap();
+        }
+        let repeated_tools: Vec<_> = repeated.into_turn_response().unwrap().message.tool_uses().cloned().collect();
+        assert_eq!(repeated_tools.len(), 1);
+        assert_eq!(repeated_tools[0].name, "bash");
+        assert_eq!(repeated_tools[0].input, json!({"command": "pwd"}));
+
+        // 3) Two calls without index or id but with new function.name values open two slots
+        //    (even when the same tool name is used twice).
+        let mut by_name = StreamAccumulator::new("m");
+        for chunk in [
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ] {
+            by_name
+                .apply_data(&chunk.to_string(), &mut on_text, &mut on_thinking, &mut progress)
+                .unwrap();
+        }
+        let named_tools: Vec<_> = by_name.into_turn_response().unwrap().message.tool_uses().cloned().collect();
+        assert_eq!(named_tools.len(), 2, "new function.name must open a new slot: {named_tools:?}");
+        assert_eq!(named_tools[0].input, json!({"command": "ls"}));
+        assert_eq!(named_tools[1].input, json!({"command": "pwd"}));
+        assert_ne!(named_tools[0].id, named_tools[1].id);
+
+        // 4) Non-streaming responses missing index still split positionally.
+        let value = json!({
+            "id": "chatcmpl-ns",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}},
+                        {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"x\"}"}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let ns = parse_non_streaming_value(&value, "m", &mut on_text, &mut on_thinking).unwrap();
+        let ns_tools: Vec<_> = ns.message.tool_uses().collect();
+        assert_eq!(ns_tools.len(), 2, "non-streaming tool_calls without index must split");
+        assert_eq!(ns_tools[0].id, "call_1");
+        assert_eq!(ns_tools[0].input, json!({"command": "ls"}));
+        assert_eq!(ns_tools[1].id, "call_2");
+        assert_eq!(ns_tools[1].input, json!({"path": "x"}));
+    }
+
+    #[test]
     fn request_body_includes_function_tools_and_reasoning_effort() {
         let schema = ToolInputSchema::from_raw(json!({
             "type": "object",
@@ -2525,6 +2721,7 @@ mod tests {
         body: String,
         splits: Vec<usize>,
         truncated: bool,
+        delay_before_headers: Duration,
         delay_before_body: Duration,
     }
 
@@ -2537,6 +2734,7 @@ mod tests {
                 body,
                 splits: Vec::new(),
                 truncated: false,
+                delay_before_headers: Duration::ZERO,
                 delay_before_body: Duration::ZERO,
             }
         }
@@ -2549,6 +2747,7 @@ mod tests {
                 body: body.to_string(),
                 splits: Vec::new(),
                 truncated: false,
+                delay_before_headers: Duration::ZERO,
                 delay_before_body: Duration::ZERO,
             }
         }
@@ -2570,6 +2769,11 @@ mod tests {
 
         fn with_delay_before_body(mut self, delay: Duration) -> Self {
             self.delay_before_body = delay;
+            self
+        }
+
+        fn with_delay_before_headers(mut self, delay: Duration) -> Self {
+            self.delay_before_headers = delay;
             self
         }
     }
@@ -2649,7 +2853,11 @@ mod tests {
 
     async fn write_mock_response(socket: &mut TcpStream, reply: MockResponse) {
         let body_bytes = reply.body.as_bytes();
+        let delay_before_headers = reply.delay_before_headers;
         let delay_before_body = reply.delay_before_body;
+        if !delay_before_headers.is_zero() {
+            tokio::time::sleep(delay_before_headers).await;
+        }
         let declared =
             if reply.truncated { body_bytes.len() + 100_000 } else { body_bytes.len() };
         let mut head = format!(
@@ -3389,6 +3597,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_response_headers_wait_is_bounded_by_idle_timeout() {
+        let ok_sse = text_sse_string(&["recovered"], 1, 1);
+        let first = ok_sse.clone();
+        let server = spawn_mock_server(move |index, _body| {
+            if index == 0 {
+                MockResponse::sse(first.clone())
+                    .with_delay_before_headers(Duration::from_millis(400))
+            } else {
+                MockResponse::sse(ok_sse.clone())
+            }
+        })
+        .await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 1, vec![], sleep)
+            .with_stream_idle_timeout(Duration::from_millis(60));
+        let messages = vec![MessageParam::user("hi")];
+        let started = std::time::Instant::now();
+        let (result, text, _thinking, notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("header idle timeout must be retryable");
+        assert_eq!(resp.message.text(), "recovered");
+        assert_eq!(text, "recovered");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].reason.contains("timed out"), "{}", notices[0].reason);
+        assert!(
+            started.elapsed() < Duration::from_millis(380),
+            "stalled headers must time out at the idle timeout, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_error_body_read_observes_cancel_promptly() {
+        let server = spawn_mock_server(|_index, _body| {
+            MockResponse::json(500, json!({"error": {"message": "internal failure"}}))
+                .with_delay_before_body(Duration::from_millis(500))
+        })
+        .await;
+        let (sleep, _delays) = instant_sleep();
+        // max_retries = 0 so the turn fails immediately after this single request.
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let system = SystemPrompt::from_text("sys");
+        let messages = vec![MessageParam::user("hi")];
+        let mut text = String::new();
+        let mut on_text = |delta: &str| text.push_str(delta);
+        let mut on_thinking = |_delta: &str| {};
+        let started = std::time::Instant::now();
+        let result = client
+            .stream_turn_cancellable(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    on_retry: None,
+                    usage: None,
+                },
+                &mut on_text,
+                &mut on_thinking,
+                Some(flag),
+            )
+            .await;
+        let err = match result {
+            Ok(_) => panic!("cancelled error-body read must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "error body read must observe cancel promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_error_body_read_is_bounded_by_idle_timeout() {
+        let server = spawn_mock_server(|_index, _body| {
+            MockResponse::json(500, json!({"error": {"message": "internal failure"}}))
+                .with_delay_before_body(Duration::from_millis(500))
+        })
+        .await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep)
+            .with_stream_idle_timeout(Duration::from_millis(60));
+        let messages = vec![MessageParam::user("hi")];
+        let started = std::time::Instant::now();
+        let (result, _text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(_) => panic!("HTTP 500 must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("500"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "stalled error body must not block past the idle timeout, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn from_config_requires_openai_key_and_ignores_anthropic_credentials() {
         let _guard = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
         struct RestoreEnv {
@@ -3977,6 +4295,7 @@ mod tests {
             body: "{broken json".into(),
             splits: Vec::new(),
             truncated: false,
+            delay_before_headers: Duration::ZERO,
             delay_before_body: Duration::ZERO,
         })
         .await;
@@ -4002,6 +4321,7 @@ mod tests {
             body: big_body.clone(),
             splits: Vec::new(),
             truncated: false,
+            delay_before_headers: Duration::ZERO,
             delay_before_body: Duration::ZERO,
         })
         .await;

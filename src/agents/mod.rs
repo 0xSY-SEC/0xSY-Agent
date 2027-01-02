@@ -23,7 +23,7 @@ pub use definition::{
     parse_agent_markdown,
 };
 pub use registry::{
-    AgentRegistry, EXPLORE_AGENT, GENERAL_PURPOSE_AGENT, builtin_agents,
+    AgentRegistry, COMMANDER_AGENT, EXPLORE_AGENT, GENERAL_PURPOSE_AGENT, builtin_agents,
 };
 pub use runtime::{
     AsyncAgentLaunch, DEFAULT_SUBAGENT_MAX_TURNS, FORK_PLACEHOLDER_TOOL_RESULT, ParentAgentState,

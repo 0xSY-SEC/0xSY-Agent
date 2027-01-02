@@ -49,6 +49,8 @@ export interface Meta {
   cwd: string;
   model: string;
   permission_mode: string;
+  /** Dangerous-operation gate snapshot (`GET /api/meta`; defaults to enabled on older backends). */
+  risk_gate?: { enabled: boolean; level?: string; exempt_paths?: string[] };
   coordinator_mode?: boolean;
   /** Global default engagement mode (`GET /api/meta`; absent on older backends). */
   engagement_mode?: string;
@@ -139,6 +141,8 @@ export interface CreatedProjectSession {
   project_id: string;
   cwd: string;
   engagement_mode?: string;
+  /** True when the created session's main agent runs in 「指挥」 commander mode. */
+  commander?: boolean;
   /** Optional session-level scope override (backend `SessionMeta.scope`). */
   scope?: ScopePolicy | null;
 }
@@ -153,6 +157,14 @@ export interface SessionSummary {
   project_id?: string | null;
   project_name?: string | null;
   engagement_mode?: string;
+  /** True when this session's main agent runs in 「指挥」 commander mode. */
+  commander?: boolean;
+  /** True while this session has an in-flight backend run. */
+  running?: boolean;
+  /** True when the persisted transcript ends in an interrupted state (not running). */
+  interrupted?: boolean;
+  /** Backend-derived status: running | interrupted | idle. */
+  status?: "running" | "interrupted" | "idle";
   /** Optional session-level scope override. */
   scope?: ScopePolicy | null;
 }
@@ -201,8 +213,12 @@ export interface SessionDetail {
   output_schema?: Record<string, unknown> | boolean | null;
   /** Still-pending interactive permission approvals (`GET /api/sessions/{id}` `pending_approvals`). */
   pending_approvals?: PendingApprovalInfo[];
+  /** Persisted SRC reviewer（审查者）interruption reports. */
+  reviewer_reports?: ReviewerReport[];
   /** Persisted network topology snapshot carried by `GET /api/sessions/{id}` (no extra request needed). */
   topology?: SessionTopology | null;
+  /** True when this session's main agent runs in 「指挥」 commander mode. */
+  commander?: boolean;
 }
 
 /** One still-pending interactive permission request returned by the session snapshot / approvals API. */
@@ -364,6 +380,51 @@ export interface ErrorEvent {
   cancelled?: boolean;
 }
 
+/** SSE event published by the automated SRC reviewer（审查者）when it interrupts a session. */
+export interface ReviewerReportEvent {
+  type: "reviewer_report";
+  seq?: number;
+  run_id?: string;
+  session_id?: string;
+  report_id?: string;
+  reviewer?: string;
+  category?: string;
+  rule?: string;
+  tool_name?: string;
+  detail?: string;
+  action?: string;
+  created_at_ms?: number;
+}
+
+/** SSE event published when the SRC reviewer judges a hard block as a false positive. */
+export interface ReviewerVerdictEvent {
+  type: "reviewer_verdict";
+  seq?: number;
+  run_id?: string;
+  session_id?: string;
+  reviewer?: string;
+  verdict?: string;
+  category?: string;
+  rule?: string;
+  tool_name?: string;
+  detail?: string;
+  created_at_ms?: number;
+}
+
+/** Persisted SRC reviewer report (returned by `GET /api/sessions/{id}`). */
+export interface ReviewerReport {
+  id: string;
+  session_id: string;
+  run_id?: string;
+  reviewer?: string;
+  category?: string;
+  rule?: string;
+  tool_name?: string;
+  detail?: string;
+  action?: string;
+  created_at_ms?: number;
+}
+
 export interface DoneEvent {
   type: "done";
   seq?: number;
@@ -373,6 +434,12 @@ export interface DoneEvent {
   cancelled?: boolean;
   context_tokens?: number | null;
   compact_threshold?: number;
+  /** Total model rounds consumed by the finished run. */
+  turns?: number | null;
+  /** Cumulative token usage across all model calls of the run. */
+  usage?: Usage | null;
+  /** Wall-clock duration of the finished run in milliseconds. */
+  duration_ms?: number | null;
 }
 
 /** Auto-generated session title pushed by the backend after summarization. */
@@ -528,6 +595,8 @@ export type SseEvent =
   | TurnDoneEvent
   | SubagentEvent
   | ErrorEvent
+  | ReviewerReportEvent
+  | ReviewerVerdictEvent
   | DoneEvent
   | RunStartEvent
   | UserMessageEvent
@@ -663,4 +732,58 @@ export interface ErrorItem {
   createdAt?: number;
 }
 
-export type TimelineItem = UserItem | AssistantTextItem | ThinkingItem | ToolItem | NoticeItem | ErrorItem;
+/** Inline reviewer（审查者）interruption report shown in the transcript. */
+export interface ReviewerReportItem {
+  kind: "reviewer_report";
+  id: string;
+  reviewer: string;
+  category: string;
+  rule: string;
+  toolName: string;
+  detail: string;
+  action: string;
+  createdAt: number;
+}
+
+/** Per-run performance summary shown after an AI response finishes. */
+export interface RunStatsItem {
+  kind: "run_stats";
+  id: string;
+  /** Wall-clock duration of the run in milliseconds. */
+  durationMs: number;
+  /** Number of model turns consumed by the run. */
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** Output tokens per second over the whole run. */
+  tokensPerSec: number;
+  /** Local run generation that produced this summary. */
+  runId?: number;
+  /** Local creation time in epoch ms; preserved across reconnect reconciles. */
+  createdAt: number;
+}
+
+export type TimelineItem =
+  | UserItem
+  | AssistantTextItem
+  | ThinkingItem
+  | ToolItem
+  | NoticeItem
+  | ErrorItem
+  | ReviewerReportItem
+  | RunStatsItem;
+
+export interface JsSecretRule {
+  id: string;
+  kind: string;
+  label: string;
+  description: string;
+  custom: boolean;
+  enabled: boolean;
+  regex: string;
+}
+
+export interface JsSecretRulesResult {
+  rules: JsSecretRule[];
+  rules_file?: string | null;
+}

@@ -121,6 +121,24 @@ export interface UsageFilterProject {
   name: string;
 }
 
+/** Fallback token used when a pinned usage project filter no longer matches any project. */
+export const USAGE_PROJECT_FILTER_ALL = "all";
+const USAGE_PROJECT_FILTER_PREFIX = "project:";
+
+/**
+ * Normalize a usage page project filter token: a pinned `project:<id>` that is no longer in the
+ * available project options falls back to «全部项目» so the dropdown and the request agree.
+ */
+export function normalizeUsageProjectToken(
+  token: string,
+  projectOptions: readonly Pick<UsageFilterProject, "id">[],
+  allToken: string = USAGE_PROJECT_FILTER_ALL,
+): string {
+  if (!token.startsWith(USAGE_PROJECT_FILTER_PREFIX)) return token;
+  const valid = projectOptions.some((project) => project.id && token === `${USAGE_PROJECT_FILTER_PREFIX}${project.id}`);
+  return valid ? token : allToken;
+}
+
 export interface UsageFilterAgent {
   id: string;
   type: string;

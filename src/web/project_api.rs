@@ -249,6 +249,7 @@ pub(crate) fn create_session_for_project(
     state: &WebState,
     project: &Project,
     mode: EngagementMode,
+    commander: bool,
 ) -> Result<SessionMeta, String> {
     let id = session::new_session_id();
     let cwd = if project.cwd.trim().is_empty() {
@@ -256,9 +257,11 @@ pub(crate) fn create_session_for_project(
     } else {
         project.cwd.clone()
     };
-    let meta = SessionMeta::fresh(id, DEFAULT_TITLE, cwd)
+    let title = if commander { "指挥 · 新任务" } else { DEFAULT_TITLE };
+    let meta = SessionMeta::fresh(id, title, cwd)
         .with_project_id(Some(project.id.clone()))
-        .with_engagement_mode(mode);
+        .with_engagement_mode(mode)
+        .with_commander(commander);
     let _guard = super::lock_meta_io();
     session_meta::save(&state.session_dir, &meta)?;
     Ok(meta)
@@ -636,6 +639,8 @@ fn session_owned_by_project(state: &WebState, session_id: &str, project_id: &str
 struct CreateProjectSessionRequest {
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    commander: Option<bool>,
 }
 
 async fn create_project_session(
@@ -684,7 +689,8 @@ async fn create_project_session(
         },
         None => state.config_snapshot().engagement_mode,
     };
-    match create_session_for_project(&state, &project, mode) {
+    let commander = parsed.commander.unwrap_or(false);
+    match create_session_for_project(&state, &project, mode, commander) {
         Ok(meta) => Json(json!({
             "ok": true,
             "id": meta.id,
@@ -692,6 +698,7 @@ async fn create_project_session(
             "project_id": meta.project_id,
             "cwd": meta.cwd,
             "engagement_mode": meta.engagement_mode.as_str(),
+            "commander": meta.commander,
         }))
         .into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),

@@ -669,6 +669,9 @@ async fn browser_view_stream(
     if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
+    if let Err(r) = require_browser_scope(session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
@@ -715,18 +718,12 @@ async fn browser_view_stream(
             }
         }
     } else {
-        match state.browser_pool.most_recent_instance() {
-            Some(existing) => {
-                existing.touch();
-                Ok(existing)
-            }
-            None => {
-                state
-                    .browser_pool
-                    .get_or_create_checked_with_project(None, None, None)
-                    .await
-            }
-        }
+        // Unscoped stream requests are rejected by `require_browser_scope`; never fall back to
+        // the globally most-recent instance (which may belong to another project/session).
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "project_id or session_id is required",
+        );
     };
     let inst = match inst_res {
         Ok(i) => i,
@@ -1329,24 +1326,58 @@ fn screenshot_content_type(filename: &str) -> &'static str {
     }
 }
 
-async fn candidate_dirs(state: &WebState) -> Vec<PathBuf> {
+fn instance_owner_project(state: &WebState, inst: &BrowserInstance) -> Option<String> {
+    inst.manager
+        .project_id()
+        .or_else(|| inst.project_id.clone())
+        .or_else(|| {
+            let session_id = inst.session_id.as_deref()?;
+            let meta = session_meta::load(&state.session_dir, session_id);
+            state.session_project_id(meta.as_ref())
+        })
+}
+
+/// Candidate screenshot directories for a scoped lookup: only the shared root (unscoped,
+/// legacy files without an owning instance) plus instance directories owned by the requested
+/// project/session. Unscoped lookups are limited to the implicit default project and
+/// unattributed instances so they can never read another project's screenshots.
+fn candidate_dirs(
+    state: &WebState,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let explicit_scope = session_id.is_some() || project_id.is_some();
+    let implicit_project = if explicit_scope {
+        None
+    } else {
+        state.projects.default_project_id()
+    };
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_dir = |d: PathBuf| {
         if !dirs.contains(&d) {
             dirs.push(d);
         }
     };
-    push_dir(state.browser_files_dir.clone());
-    for d in state.browser_pool.all_screenshot_dirs() {
-        push_dir(d);
+    if !explicit_scope {
+        push_dir(state.browser_files_dir.clone());
     }
-    if let Ok(mut read_dir) = tokio::fs::read_dir(&state.browser_files_dir).await {
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
-            if let Ok(ft) = entry.file_type().await {
-                if ft.is_dir() {
-                    push_dir(entry.path());
-                }
+    for inst in state.browser_pool.all_instances() {
+        let owner_project = instance_owner_project(state, &inst);
+        let matches = if let Some(session_id) = session_id {
+            let session_ok = inst.session_id.as_deref() == Some(session_id);
+            let project_ok =
+                project_id.is_none_or(|pid| owner_project.as_deref() == Some(pid));
+            session_ok && project_ok
+        } else if let Some(project_id) = project_id {
+            owner_project.as_deref() == Some(project_id)
+        } else {
+            match owner_project.as_deref() {
+                Some(owner) => implicit_project.as_deref() == Some(owner),
+                None => true,
             }
+        };
+        if matches {
+            push_dir(inst.manager.screenshot_dir().to_path_buf());
         }
     }
     dirs
@@ -1354,6 +1385,7 @@ async fn candidate_dirs(state: &WebState) -> Vec<PathBuf> {
 
 async fn browser_tool_file(
     State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
     path: Result<Path<String>, PathRejection>,
 ) -> Response {
     let filename = match path {
@@ -1363,8 +1395,21 @@ async fn browser_tool_file(
     if !is_valid_screenshot_filename(&filename) {
         return json_error(StatusCode::BAD_REQUEST, "invalid screenshot filename");
     }
+    let clean_q = |key: &str| {
+        query
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let session_id = clean_q("session_id").or_else(|| clean_q("session"));
+    let project_id = clean_q("project_id");
+    if let Err(response) =
+        validate_browser_target(&state, session_id.as_deref(), project_id.as_deref())
+    {
+        return response;
+    }
 
-    for dir in candidate_dirs(&state).await {
+    for dir in candidate_dirs(&state, session_id.as_deref(), project_id.as_deref()) {
         let full_path = dir.join(&filename);
         match tokio::fs::metadata(&full_path).await {
             Ok(meta) if meta.is_file() => {
@@ -2617,5 +2662,92 @@ mod view_tests {
         assert!(state.browser_pool.find(Some("req-a"), None).is_some());
 
         inst.manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tool_files_and_view_stream_enforce_owner_scope() {
+        let dir = TempDir::new("tool-file-scope");
+        let fake = FakeSidecar::new("tool-file-scope-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        let proj_a = create_project_via_http(&app, "Screenshot A").await;
+        let proj_b = create_project_via_http(&app, "Screenshot B").await;
+        seed_session_in_project(&state, "sess-a", Some(&proj_a));
+        seed_session_in_project(&state, "sess-b", Some(&proj_b));
+        let inst_a =
+            state
+                .browser_pool
+                .get_or_create_with_project(Some("sess-a"), None, Some(&proj_a));
+        let inst_b =
+            state
+                .browser_pool
+                .get_or_create_with_project(Some("sess-b"), None, Some(&proj_b));
+        std::fs::create_dir_all(inst_a.manager.screenshot_dir()).unwrap();
+        std::fs::create_dir_all(inst_b.manager.screenshot_dir()).unwrap();
+        std::fs::write(inst_a.manager.screenshot_dir().join("shot-a.png"), b"A").unwrap();
+        std::fs::write(inst_b.manager.screenshot_dir().join("shot-b.png"), b"B").unwrap();
+        std::fs::create_dir_all(&state.browser_files_dir).unwrap();
+        std::fs::write(state.browser_files_dir.join("root.png"), b"R").unwrap();
+
+        // Legacy root files remain readable without scope, but another project's instance
+        // screenshot is not.
+        let res = app
+            .clone()
+            .oneshot(get("/api/tool-files/browser/root.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(get("/api/tool-files/browser/shot-b.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Matching project/session scope can read the owner's screenshot.
+        for uri in [
+            format!("/api/tool-files/browser/shot-b.png?project_id={proj_b}"),
+            "/api/tool-files/browser/shot-b.png?session_id=sess-b".to_string(),
+        ] {
+            let res = app.clone().oneshot(get(&uri)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&bytes[..], b"B");
+        }
+
+        // Wrong project/session (or conflicting pair) never returns the other owner's file.
+        for uri in [
+            format!("/api/tool-files/browser/shot-b.png?project_id={proj_a}"),
+            "/api/tool-files/browser/shot-b.png?session_id=sess-a".to_string(),
+        ] {
+            let res = app.clone().oneshot(get(&uri)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        let res = app
+            .clone()
+            .oneshot(get(&format!(
+                "/api/tool-files/browser/shot-b.png?session_id=sess-a&project_id={proj_b}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app
+            .clone()
+            .oneshot(get("/api/tool-files/browser/shot-b.png?project_id=missing"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Unscoped view stream no longer falls back to the globally most-recent instance.
+        let res = app
+            .clone()
+            .oneshot(get("/api/browser/view/stream"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

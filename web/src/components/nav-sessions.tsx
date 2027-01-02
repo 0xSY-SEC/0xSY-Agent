@@ -109,6 +109,44 @@ function SessionActionMenu({ id, title, href, isRunning, onNavigate, onOpenRenam
   );
 }
 
+type SessionRuntimeStatus = "running" | "interrupted" | "idle";
+
+function sessionRuntimeStatus(
+  localRunning: boolean,
+  session: { running?: boolean; interrupted?: boolean; status?: "running" | "interrupted" | "idle" },
+): SessionRuntimeStatus {
+  if (localRunning || session.running === true || session.status === "running") return "running";
+  if (session.interrupted === true || session.status === "interrupted") return "interrupted";
+  return "idle";
+}
+
+function SessionStatusBadge({ status }: { status: SessionRuntimeStatus }) {
+  const running = status === "running";
+  const interrupted = status === "interrupted";
+  const label = running ? "运行中" : interrupted ? "已中断" : "空闲";
+  const tone = running
+    ? "text-emerald-700 dark:text-emerald-300"
+    : interrupted
+      ? "text-amber-700 dark:text-amber-300"
+      : "text-muted-foreground/65";
+  const dot = running
+    ? "bg-emerald-500 animate-pulse"
+    : interrupted
+      ? "bg-amber-500"
+      : "bg-muted-foreground/35";
+  return (
+    <span
+      className={cn("inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs", tone)}
+      data-testid="session-status-badge"
+      data-status={status}
+      title={`会话状态：${label}`}
+    >
+      <span className={cn("size-2 shrink-0 rounded-full", dot)} aria-hidden="true" />
+      {label}
+    </span>
+  );
+}
+
 export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavigate?: () => void }) {
   const {
     sessions,
@@ -127,23 +165,33 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   } = useAppStore();
   const navigate = useAppNavigate();
   const path = normalizePathname(pathname);
-  const onChat = path === "/chat";
+  const commanderRoute = path === "/commander";
+  const basePath = commanderRoute ? "/commander" : "/chat";
+  const onChat = path === "/chat" || commanderRoute;
   const draftActive = onChat && !activeChatSessionId && Boolean(activeProjectId);
+  // `/commander` lists only commander sessions; `/chat` lists only regular (non-commander) ones.
+  const matchesRouteMode = React.useCallback(
+    (sessionCommander: boolean | undefined) => (commanderRoute ? sessionCommander === true : sessionCommander !== true),
+    [commanderRoute],
+  );
   const visible = React.useMemo(() => {
     const scoped = activeProjectId
-      ? sessions.filter((session) => !session.project_id || session.project_id === activeProjectId)
+      ? sessions.filter(
+          (session) =>
+            (!session.project_id || session.project_id === activeProjectId) && matchesRouteMode(session.commander),
+        )
       : [];
     return scoped.slice(0, MAX_SESSIONS);
-  }, [sessions, activeProjectId]);
+  }, [sessions, activeProjectId, matchesRouteMode]);
 
   const sessionHref = React.useCallback(
     (sessionId: string, projectId?: string | null) => {
       const pid = projectId ?? activeProjectId;
       const query = new URLSearchParams({ session: sessionId });
       if (pid) query.set("project", pid);
-      return `/chat?${query.toString()}`;
+      return `${basePath}?${query.toString()}`;
     },
-    [activeProjectId],
+    [activeProjectId, basePath],
   );
 
   // Draft-style new chat: open /chat in draft mode (no session is created until the first send).
@@ -153,11 +201,15 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       navigate("/projects");
       return;
     }
-    navigate(`/chat?${new URLSearchParams({ project: activeProjectId }).toString()}`);
-  }, [activeProjectId, navigate, onNavigate]);
+    navigate(`${basePath}?${new URLSearchParams({ project: activeProjectId }).toString()}`);
+  }, [activeProjectId, basePath, navigate, onNavigate]);
 
   const [query, setQuery] = React.useState("");
   const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
+  const visibleSearchResults = React.useMemo(
+    () => searchResults.filter((result) => matchesRouteMode(result.commander)),
+    [searchResults, matchesRouteMode],
+  );
   const [searchLoading, setSearchLoading] = React.useState(false);
   const [searchError, setSearchError] = React.useState<string | null>(null);
   const searchAbortRef = React.useRef<AbortController | null>(null);
@@ -190,6 +242,16 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   React.useEffect(() => {
     setQuery("");
   }, [activeProjectId]);
+
+  // Keep sidebar status (running / interrupted / idle) fresh for background sessions started
+  // elsewhere (ULab dispatcher, another tab, subagent supervisor) without requiring a reload.
+  React.useEffect(() => {
+    if (!activeProjectId) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshSessions();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [activeProjectId, refreshSessions]);
 
   // Debounced full-text session search scoped to the active project (250 ms, AbortController cancels stale).
   React.useEffect(() => {
@@ -280,7 +342,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     if (!deleteTarget || deleting) return;
     const target = deleteTarget;
     const sessionId = target.id;
-    const draftHref = activeProjectId ? `/chat?project=${encodeURIComponent(activeProjectId)}` : "/chat";
+    const draftHref = activeProjectId ? `${basePath}?project=${encodeURIComponent(activeProjectId)}` : basePath;
     if (runningSessionId === sessionId) {
       toast.error("无法删除会话", { description: "会话正在运行中，请先停止生成" });
       setDeleteTarget(null);
@@ -332,10 +394,14 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     runningSessionId,
     setActiveChatSessionId,
     setRunningSessionId,
+    basePath,
   ]);
 
   const scopedTotal = activeProjectId
-    ? sessions.filter((session) => !session.project_id || session.project_id === activeProjectId).length
+    ? sessions.filter(
+        (session) =>
+          (!session.project_id || session.project_id === activeProjectId) && matchesRouteMode(session.commander),
+      ).length
     : 0;
   const listBusy = loading || (Boolean(activeProjectId) && sessionsLoading && visible.length === 0);
 
@@ -417,7 +483,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
 
           {searching ? (
             <div className="mt-2 pr-1 group-data-[collapsible=icon]:hidden" data-testid="session-search-results">
-              {searchLoading && searchResults.length === 0 ? (
+              {searchLoading && visibleSearchResults.length === 0 ? (
                 <p className="flex items-center gap-2 px-2 py-3 text-xs text-sidebar-foreground/60" role="status">
                   <Loader2 className="size-icon animate-spin" />
                   正在搜索…
@@ -426,14 +492,14 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                 <p className="px-2 py-3 text-xs text-destructive/85" role="status" data-testid="session-search-error">
                   搜索失败：{searchError}
                 </p>
-              ) : searchResults.length === 0 ? (
+              ) : visibleSearchResults.length === 0 ? (
                 <p className="px-2 py-3 text-xs text-sidebar-foreground/60" data-testid="session-search-empty">
                   未找到匹配会话
                 </p>
               ) : (
                 <div className="scrollbar-thin max-h-[min(46vh,380px)] overflow-x-hidden overflow-y-auto py-1">
                   <SidebarMenu className="gap-1">
-                    {searchResults.map((result) => {
+                    {visibleSearchResults.map((result) => {
                       const active = onChat && activeChatSessionId === result.id;
                       const isRunning = runningSessionId === result.id;
                       const href = sessionHref(result.id, result.project_id ?? activeProjectId);
@@ -523,38 +589,55 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                   {visible.map((session) => {
                     const active = onChat && activeChatSessionId === session.id;
                     const isRunning = runningSessionId === session.id;
+                    const runtimeStatus = sessionRuntimeStatus(isRunning, session);
+                    const runningNow = runtimeStatus === "running";
                     const href = sessionHref(session.id, session.project_id ?? activeProjectId);
                     const mode = normalizeEngagementMode(session.engagement_mode);
                     return (
-                      <SidebarMenuItem key={session.id} data-testid="session-list-item" data-session-id={session.id}>
-                        <SidebarMenuButton asChild isActive={active} tooltip={session.title} className="pr-8">
+                      <SidebarMenuItem
+                        key={session.id}
+                        data-testid="session-list-item"
+                        data-session-id={session.id}
+                        data-runtime-status={runtimeStatus}
+                      >
+                        <SidebarMenuButton
+                          asChild
+                          isActive={active}
+                          tooltip={session.title}
+                          className="h-auto min-h-control-lg items-start py-2 pr-8"
+                        >
                           <AppLink href={href} onClick={onNavigate} data-session-id={session.id}>
-                            <MessageSquare className="text-muted-foreground" />
-                            <span className="min-w-0 flex-1 truncate">{session.title}</span>
-                            <Badge
-                              variant="outline"
-                              className={cn(
-                                "shrink-0 px-1 text-2xs font-normal group-data-[collapsible=icon]:hidden",
-                                mode === "src"
-                                  ? engagementModeBadgeClass(mode)
-                                  : "border-border/70 bg-transparent text-muted-foreground",
-                              )}
-                              title={`${engagementModeLabel(mode)}：${engagementModeDescription(mode)}`}
-                              data-testid="session-engagement-mode-badge"
-                              data-mode={mode}
-                            >
-                              {engagementModeShortLabel(mode)}
-                            </Badge>
-                            <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground group-data-[collapsible=icon]:hidden">
-                              {formatRelativeTime(session.updated_at)}
-                            </span>
+                            <MessageSquare className="mt-0.5 text-muted-foreground" />
+                            <div className="flex min-w-0 flex-1 flex-col gap-1 group-data-[collapsible=icon]:hidden">
+                              <span className="min-w-0 truncate text-xs font-medium">{session.title}</span>
+                              <div className="flex min-w-0 items-center gap-2 text-2xs font-normal">
+                                <SessionStatusBadge status={runtimeStatus} />
+                                <Badge
+                                  variant="outline"
+                                  className={cn(
+                                    "shrink-0 px-1 text-2xs font-normal",
+                                    mode === "src"
+                                      ? engagementModeBadgeClass(mode)
+                                      : "border-border/70 bg-transparent text-muted-foreground",
+                                  )}
+                                  title={`${engagementModeLabel(mode)}：${engagementModeDescription(mode)}`}
+                                  data-testid="session-engagement-mode-badge"
+                                  data-mode={mode}
+                                >
+                                  {engagementModeShortLabel(mode)}
+                                </Badge>
+                                <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
+                                  {formatRelativeTime(session.updated_at)}
+                                </span>
+                              </div>
+                            </div>
                           </AppLink>
                         </SidebarMenuButton>
                         <SessionActionMenu
                           id={session.id}
                           title={session.title}
                           href={href}
-                          isRunning={isRunning}
+                          isRunning={runningNow}
                           onNavigate={onNavigate}
                           onOpenRename={openRename}
                           onDelete={openDeleteConfirm}

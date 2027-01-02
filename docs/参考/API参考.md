@@ -25,7 +25,7 @@
 
 ### 危险操作拦截闸门配置
 
-危险操作闸门（删除 / 移动 / 覆盖 / 磁盘 / 远程破坏，见 `docs/design/10-安全加固与近期批次.md` §16.47）**本次仅通过 `settings.json` 与环境变量配置**，未加入 `PUT /api/config` 白名单，也没有设置页界面。
+危险操作闸门（删除 / 移动 / 覆盖 / 磁盘 / 远程破坏 / SQL / VCS / 权限 / 无法判断等类别，见 `docs/design/10-安全加固与近期批次.md` §16.47）可通过 `PUT /api/config` 的 `risk_gate` 字段或设置页配置，也支持 `settings.json` 与环境变量。闸门**在包括 `bypassPermissions` 在内的所有模式生效**（`bypassPermissions` 仅跳过普通工具级 `Ask`）：非安全方法重放（PUT/PATCH/DELETE/POST）、删除、覆盖、SQL 等仍弹审批卡片；`risk_gate.enabled=false` 会整体停用闸门（deny 规则、工具硬拒绝与 SRC 红线仍生效）；`plan` / `dontAsk` 直接拒绝被拦截操作。
 
 `settings.json` 顶层键（项目层整体替换用户层）：
 
@@ -39,11 +39,11 @@
 
 | 字段 / 环境变量 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `enabled` / `OXSY_RISK_GATE` | bool | `true` | 是否启用闸门；`false` 时行为与此前完全一致 |
-| `level` / `OXSY_RISK_GATE_LEVEL` | `high` \| `high_and_medium` \| `all_writes` | `high_and_medium` | `high` 只拦高风险；`high_and_medium` 拦高+中（无法静态判断的命令不拦）；`all_writes` 另含无法判断的命令。**删除类命中（`delete`）不受 `level` 影响，任何级别下都弹窗** |
+| `enabled` / `OXSY_RISK_GATE` | bool | `true` | 闸门总开关；`false` 整体停用危险操作拦截（deny 规则、工具硬拒绝与 SRC 红线仍生效）。可在对话页独立的「危险拦截」按钮或设置页切换 |
+| `level` / `OXSY_RISK_GATE_LEVEL` | `high` \| `high_and_medium` \| `all_writes` | `high_and_medium` | `high` 只拦高风险；`high_and_medium` 拦高+中（无法静态判断的命令不拦）；`all_writes` 另含无法判断的命令。**删除类命中（`delete`）不受 `level` 影响，启用闸门时任何级别下都弹窗** |
 | `exempt_paths` / `OXSY_RISK_GATE_EXEMPT_PATHS` | 路径列表 | 空 | 目标位于这些目录（前缀匹配）下的 bash 移动 / 覆盖与 `write` / `edit` 覆盖不弹窗；**删除永不受豁免**，磁盘、远程、SQL、重放与「无法判断」类也不受豁免。环境变量用 `:`、`;` 或 `,` 分隔；条目自动归一为 `/` 分隔并补尾 `/` |
 
-`permission_request` 事件字段**无变化**（`request_id`、`tool_name`、`reason`、`summary`、`expires_at_ms`）。闸门触发的请求 `reason` 形如「危险操作（高风险）：递归强制删除（-r -f），目标：/work/project/build」；其 `allow_session` 记忆的键为 `bash:risk:<level>:<category>:<target>`（例如 `bash:risk:high:delete:/work/project/build`），因此「本会话允许」只放开同级别、同类别、同目标的操作。网络类 bash 命令（`curl`、`wget`、`http`、`nc`、`ssh` 等）的会话键自本批次起形如 `bash:curl GET example.com`（方法 + 主机），对一条 `GET` 选择「本会话允许」后，`-X DELETE` 或更换目标主机仍会再次询问。
+`permission_request` 事件字段**无变化**（`request_id`、`tool_name`、`reason`、`summary`、`expires_at_ms`）。闸门触发的请求 `reason` 形如「危险操作（高风险）：递归强制删除（-r -f），目标：/work/project/build」；其 `allow_session` 记忆的键为 `risk:<tool_name>:<level>:<category>:<target>:<16-hex>`，例如 `risk:bash:high:delete:/work/project/build:1a2b3c4d5e6f7081`（`<target>` 超过 60 字符时截断，目标为空时为 `#<16-hex>`；末尾 16 位十六进制摘要由工具名、级别、类别、项目目录、目标与完整输入共同计算），因此「本会话允许」只放开完全相同的操作，换目录、换目标或改参数都会再次询问。命中的目标或命令含变量/通配符（`$`、反引号、`*`、`?`、`{`、`}`、`[`、`]`、`~`，例如 `rm -rf $DIR`、`rm -rf build/*`）或无法确定目标时，会话键为空串，**不支持本会话允许**（每次都必须重新确认；Web 与 CLI 均忽略空键，不会记入会话放行）。网络类 bash 命令（`curl`、`wget`、`http`、`nc`、`ssh` 等）的会话键自本批次起形如 `bash:curl GET example.com`（方法 + 主机），对一条 `GET` 选择「本会话允许」后，`-X DELETE` 或更换目标主机仍会再次询问。
 
 ## 项目
 

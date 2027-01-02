@@ -394,7 +394,7 @@ impl Tool for CoverageTool {
                 let hint = if cov.items.is_empty() {
                     "站点地图暂无端点：先用 browser 或 web_fetch 浏览目标以生成站点地图，再调用 coverage(action=\"next\")。"
                 } else if pending > 0 || in_progress > 0 {
-                    "下一步：coverage(action=\"next\", limit=10) 领取待测路径并派发 worker 逐条验证；每条结束必须 coverage(action=\"mark\")。"
+                    "下一步：coverage(action=\"next\", limit=10) 领取待测路径；少量/单条路径可直接验证，较大批次再派发 worker；每条结束必须 coverage(action=\"mark\")。"
                 } else {
                     "所有路径已处理完毕；请按真实统计汇总覆盖率与漏洞清单（vulnerable/suspected 条目需已 traffic_annotate 入库）。"
                 };
@@ -454,7 +454,7 @@ impl Tool for CoverageTool {
                 let mut kept = claimed;
                 let mut items = render_items(&kept);
                 let mut overflow_released = 0usize;
-                let probe_hint = "把本批路径分派给 worker（每批约 5~10 条）：每条先看方法/参数/鉴权，做非破坏性 PoC，结束时必须 coverage(action=\"mark\") 回填；发现漏洞同时 traffic_annotate。";
+                let probe_hint = "小批路径（约 1~4 条）可直接验证并 coverage(action=\"mark\") 回填；较大批次（约 5~10 条）再派发 worker：每条先看方法/参数/鉴权，做非破坏性 PoC，结束时必须 coverage(action=\"mark\") 回填；发现漏洞同时 traffic_annotate。";
                 loop {
                     let pending_now = cov
                         .items

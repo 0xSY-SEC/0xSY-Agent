@@ -2,7 +2,7 @@
 
 use super::{
     build_domain_query,     BROWSER_UA, ProviderCaps, ProviderCred, ProviderError, RawHit, SearchProvider, SearchRequest,
-    endpoint_url, field_str, http_error, is_http_url, json_from_text, map_reqwest_err, mcp_call,
+    endpoint_url, field_str, is_http_url, json_from_text, map_reqwest_err, mcp_call,
     read_checked_body, truncate_chars,
 };
 use serde_json::{Value, json};
@@ -108,16 +108,6 @@ impl SearchProvider for ParallelProvider {
                     .send()
                     .await
                     .map_err(map_reqwest_err)?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let retry = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let text = resp.text().await.map_err(map_reqwest_err)?;
-                    return Err(http_error(status.as_u16(), retry.as_deref(), &text, &[key]));
-                }
                 let text = read_checked_body(resp, &[key]).await?;
                 let v = json_from_text(&text)
                     .ok_or_else(|| ProviderError::other("parallel: invalid JSON response"))?;

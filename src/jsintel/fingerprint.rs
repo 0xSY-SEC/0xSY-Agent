@@ -336,6 +336,14 @@ pub fn scan_traffic(details: &[TrafficDetail]) -> TechStackReport {
     report
 }
 
+fn activemq_version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)ActiveMQ[^0-9]{0,24}([0-9]+[.][0-9]+(?:[.][0-9]+)?)"#)
+            .expect("activemq version regex")
+    })
+}
+
 /// Same as [`scan_traffic`], merging hits into an existing report.
 pub fn scan_traffic_into(details: &[TrafficDetail], report: &mut TechStackReport) {
     for d in details {
@@ -411,6 +419,31 @@ pub fn scan_traffic_into(details: &[TrafficDetail], report: &mut TechStackReport
                 evidence_around(&body, pos, pos + "com.alibaba.fastjson".len()),
                 None,
                 "body",
+            );
+        }
+
+        // Apache ActiveMQ web console / broker realm.
+        let www_auth = header(&headers, "www-authenticate").unwrap_or("");
+        let amq_auth = www_auth.to_ascii_lowercase().contains("activemq");
+        let amq_body_pos = body_lower.find("activemq");
+        if amq_auth || amq_body_pos.is_some() {
+            let version = activemq_version_re()
+                .captures(&body)
+                .and_then(|caps| caps.get(1))
+                .map(|m| m.as_str().to_string());
+            let (ev, source) = if amq_auth {
+                (format!("www-authenticate: {www_auth}"), "header")
+            } else {
+                let pos = amq_body_pos.unwrap_or(0);
+                (evidence_around(&body, pos, pos + "activemq".len()), "body")
+            };
+            traffic_hit(
+                &mut report.backend,
+                "Apache ActiveMQ",
+                "high",
+                ev,
+                version,
+                source,
             );
         }
 
@@ -613,6 +646,23 @@ mod tests {
         let boot = detail_with("https://t.com/x", &[("Content-Type", "application/json")], boot_body);
         let rep2 = scan_traffic(&[boot]);
         assert!(rep2.backend.iter().any(|h| h.name == "Spring Boot"), "{:?}", rep2.backend);
+    }
+
+    #[test]
+    fn activemq_backend_fingerprint_from_realm_header() {
+        let d = detail_with(
+            "http://192.168.111.10:8088/",
+            &[("WWW-Authenticate", "basic realm=\"ActiveMQRealm\"")],
+            "<title>Error 401 Unauthorized</title>",
+        );
+        let rep = scan_traffic(&[d]);
+        let hit = rep
+            .backend
+            .iter()
+            .find(|h| h.name == "Apache ActiveMQ")
+            .expect("activemq hit");
+        assert_eq!(hit.confidence, "high");
+        assert!(hit.evidence.contains("ActiveMQRealm"));
     }
 
     #[test]

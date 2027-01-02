@@ -84,12 +84,12 @@ function StatCard({
           </AppLink>
         </CardTitle>
       </CardHeader>
-      <CardFooter className="px-5 text-xs text-muted-foreground">
-        <span className="min-w-0 truncate" title={hint}>
+      <CardFooter className="items-start px-5 text-xs text-muted-foreground">
+        <span className="min-w-0 line-clamp-2 leading-relaxed break-words" title={hint}>
           {loading ? <Skeleton className="h-4 w-32" /> : hint}
         </span>
         <ArrowUpRight
-          className="ml-auto size-icon shrink-0 text-muted-foreground/45 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
+          className="mt-0.5 ml-auto size-icon shrink-0 text-muted-foreground/45 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
           aria-hidden="true"
         />
       </CardFooter>
@@ -150,7 +150,6 @@ export function OverviewPage() {
   const categories = Array.from(new Set(tools.map((t) => toolVisual(t.name).category))).slice(0, 4);
   const metaUnavailable = !loading && !meta;
   const defaultEngagementMode = normalizeEngagementMode(meta?.engagement_mode);
-  const scopeLabel = activeProject?.name ?? (loading ? "加载中…" : "未选择");
   const serviceBadge = loading ? (
     <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
       <span className="size-2 rounded-full bg-muted-foreground/50" />
@@ -173,26 +172,7 @@ export function OverviewPage() {
       <PageHeader
         title="概览"
         description="当前项目范围内的环境状态与最近会话一览"
-        badge={
-          <div className="flex flex-wrap items-center gap-2">
-            <AppLink
-              href="/projects"
-              title="切换或管理项目"
-              className="rounded-full outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/50"
-            >
-              <Badge
-                variant="outline"
-                className="gap-2 font-normal text-muted-foreground"
-                title="侧栏当前选中的项目；切换项目后概览会话会随之更新（点击管理项目）"
-                data-testid="overview-project-scope"
-              >
-                <span className="size-2 rounded-full bg-primary/70" aria-hidden="true" />
-                当前项目：{scopeLabel}
-              </Badge>
-            </AppLink>
-            {serviceBadge}
-          </div>
-        }
+        badge={<div className="flex flex-wrap items-center gap-2">{serviceBadge}</div>}
         actions={
           <Button asChild>
             <AppLink href="/chat">
@@ -207,7 +187,7 @@ export function OverviewPage() {
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
-          label="会话数（当前项目）"
+          label="会话数"
           icon={MessageSquare}
           loading={sessionListLoading}
           value={sessions.length}
@@ -220,7 +200,7 @@ export function OverviewPage() {
               : metaUnavailable
                 ? "后端未连接，暂无数据"
                 : latest
-                  ? `最近更新 ${formatRelativeTime(latest.updated_at)} · 共 ${totalMessages} 条消息`
+                  ? `更新 ${formatRelativeTime(latest.updated_at)} · ${totalMessages} 条消息`
                   : "当前项目暂无会话记录"
           }
         />
@@ -246,10 +226,10 @@ export function OverviewPage() {
             metaUnavailable
               ? "后端未连接，暂无数据"
               : skills.length
-                ? skills
+                ? `${skills
                     .slice(0, 3)
                     .map((s) => s.name)
-                    .join(" · ")
+                    .join(" · ")}${skills.length > 3 ? ` · +${skills.length - 3}` : ""}`
                 : "暂无可用技能"
           }
         />
@@ -265,10 +245,10 @@ export function OverviewPage() {
             metaUnavailable
               ? "后端未连接，暂无数据"
               : agents.length
-                ? agents
+                ? `${agents
                     .slice(0, 3)
                     .map((a) => a.name)
-                    .join(" · ")
+                    .join(" · ")}${agents.length > 3 ? ` · +${agents.length - 3}` : ""}`
                 : "暂无可用 Agents"
           }
         />
@@ -278,9 +258,7 @@ export function OverviewPage() {
         <Card className="gap-0 overflow-hidden py-0 lg:col-span-2">
           <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
             <CardTitle className="text-base">最近会话</CardTitle>
-            <CardDescription>
-              当前项目{activeProject ? `「${activeProject.name}」` : "（未选择）"}· 点击任意会话继续对话
-            </CardDescription>
+            <CardDescription>点击任意会话继续对话</CardDescription>
             <CardAction>
               <Button variant="outline" size="sm" asChild>
                 <AppLink href="/chat">
@@ -477,21 +455,27 @@ export function OverviewPage() {
                     {meta.coordinator_mode ? "已启用" : "未启用"}
                   </Badge>
                 </EnvRow>
-                <EnvRow label="默认模式" icon={Crosshair}>
-                  <div className="flex flex-col gap-1 sm:items-end">
-                    <AppLink
-                      href="/chat"
-                      title="前往新建对话选择运行模式"
-                      className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                    >
-                      <EngagementModeBadge mode={defaultEngagementMode} />
-                    </AppLink>
-                    <span className="max-w-56 text-2xs leading-relaxed text-muted-foreground">
-                      {engagementModeDescription(defaultEngagementMode)}
-                      （后端默认模式；新建会话时可选择，未手动选择时使用）
-                    </span>
+                <div className="flex flex-col gap-2 py-3 last:pb-0">
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                      <Crosshair className="size-icon" />
+                      全局默认模式
+                    </dt>
+                    <dd className="min-w-0 text-sm">
+                      <AppLink
+                        href="/chat"
+                        title="前往新建对话选择运行模式"
+                        className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
+                        <EngagementModeBadge mode={defaultEngagementMode} />
+                      </AppLink>
+                    </dd>
                   </div>
-                </EnvRow>
+                  <p className="text-2xs leading-relaxed text-muted-foreground">
+                    {engagementModeDescription(defaultEngagementMode)}
+                    （全局默认模式，新建会话时可单独覆盖）
+                  </p>
+                </div>
               </dl>
             ) : (
               <div className="py-8 text-center text-sm text-muted-foreground">暂未获取到环境信息</div>

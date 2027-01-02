@@ -27,6 +27,50 @@ const MAX_PARAM_HINTS: usize = 10;
 const MAX_OWNERS: usize = 20;
 const MAX_SNIPPETS: usize = 6;
 
+/// Read-side project/session scope for sitemap JS metadata (endpoint samples, snippets,
+/// param hints, owners, scripts). Mirrors `detail_json_scoped` / traffic visibility rules.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScopeFilter<'a> {
+    project_id: Option<&'a str>,
+    session_id: Option<&'a str>,
+}
+
+impl ScopeFilter<'_> {
+    fn is_scoped(&self) -> bool {
+        self.project_id.is_some() || self.session_id.is_some()
+    }
+}
+
+/// Project/session attribution for one endpoint metadata item or owner. Stored with
+/// `#[serde(default)]` so older snapshots remain loadable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeAttribution {
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub session_ids: BTreeSet<String>,
+}
+
+impl ScopeAttribution {
+    fn is_empty(&self) -> bool {
+        self.project_ids.is_empty() && self.session_ids.is_empty()
+    }
+
+    fn record(&mut self, project_id: Option<&str>, session_id: Option<&str>) {
+        if let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+            self.project_ids.insert(pid.to_string());
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.session_ids.insert(sid.to_string());
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.project_ids.extend(other.project_ids.iter().cloned());
+        self.session_ids.extend(other.session_ids.iter().cloned());
+    }
+}
+
 pub fn browser_node_id(instance_key: &str) -> String {
     format!("b_{}", hash16_hex(instance_key))
 }
@@ -91,6 +135,12 @@ pub struct SnippetRecord {
     pub column: usize,
     pub offset: usize,
     pub inferred_method: Option<String>,
+    /// Owning project ids that observed this snippet (session-level attribution lives below).
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
+    /// Session ids that observed this snippet.
+    #[serde(default)]
+    pub session_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +190,19 @@ pub struct EndpointRecord {
     pub snippets: Vec<SnippetRecord>,
     #[serde(default)]
     pub origin_guessed: bool,
+    /// Owning project ids that observed this endpoint (traffic or JS extraction).
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
+    /// Per-item attribution for JS/traffic endpoint metadata (older snapshots lack these and
+    /// fall back to the record-level `project_ids` / `session_ids` sets).
+    #[serde(default)]
+    pub sample_scopes: BTreeMap<String, ScopeAttribution>,
+    #[serde(default)]
+    pub param_hint_scopes: BTreeMap<String, ScopeAttribution>,
+    #[serde(default)]
+    pub owner_scopes: BTreeMap<String, ScopeAttribution>,
+    #[serde(default)]
+    pub query_key_scopes: BTreeMap<String, ScopeAttribution>,
 }
 
 impl EndpointRecord {
@@ -180,6 +243,17 @@ impl EndpointRecord {
             session_ids: BTreeSet::new(),
             snippets: Vec::new(),
             origin_guessed: false,
+            project_ids: BTreeSet::new(),
+            sample_scopes: BTreeMap::new(),
+            param_hint_scopes: BTreeMap::new(),
+            owner_scopes: BTreeMap::new(),
+            query_key_scopes: BTreeMap::new(),
+        }
+    }
+
+    fn push_project(&mut self, project_id: Option<&str>) {
+        if let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+            self.project_ids.insert(pid.to_string());
         }
     }
 
@@ -188,6 +262,21 @@ impl EndpointRecord {
             && self.owners.len() < MAX_OWNERS
         {
             self.owners.insert(o.to_string());
+        }
+    }
+
+    fn push_owner_scoped(
+        &mut self,
+        owner: &Option<String>,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+    ) {
+        self.push_owner(owner);
+        if let Some(o) = owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+            self.owner_scopes
+                .entry(o.to_string())
+                .or_default()
+                .record(project_id, session_id);
         }
     }
 
@@ -203,6 +292,91 @@ impl EndpointRecord {
                 break;
             }
             self.query_keys.insert(k);
+        }
+    }
+
+    fn note_query_keys(
+        &mut self,
+        keys: &[String],
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+    ) {
+        self.push_query_keys(keys.iter().cloned());
+        for k in keys {
+            if self.query_keys.contains(k) {
+                self.query_key_scopes
+                    .entry(k.clone())
+                    .or_default()
+                    .record(project_id, session_id);
+            }
+        }
+    }
+
+    fn note_raw_sample(&mut self, sample: &str, project_id: Option<&str>, session_id: Option<&str>) {
+        if sample.is_empty() {
+            return;
+        }
+        if self.raw_samples.len() < MAX_RAW_SAMPLES && !self.raw_samples.iter().any(|s| s == sample) {
+            self.raw_samples.push(sample.to_string());
+        }
+        if self.raw_samples.iter().any(|s| s == sample) {
+            self.sample_scopes
+                .entry(sample.to_string())
+                .or_default()
+                .record(project_id, session_id);
+        }
+    }
+
+    fn note_param_hint(&mut self, hint: &str, project_id: Option<&str>, session_id: Option<&str>) {
+        if hint.is_empty() {
+            return;
+        }
+        if self.param_hints.len() < MAX_PARAM_HINTS && !self.param_hints.iter().any(|h| h == hint) {
+            self.param_hints.push(hint.to_string());
+        }
+        if self.param_hints.iter().any(|h| h == hint) {
+            self.param_hint_scopes
+                .entry(hint.to_string())
+                .or_default()
+                .record(project_id, session_id);
+        }
+    }
+
+    /// Attribute all existing extracted metadata of an endpoint to a newly-observing
+    /// project/session (e.g. the same script content reloaded by another project).
+    fn attribute_existing_metadata(
+        &mut self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        script_node_id: &str,
+    ) {
+        for sample in &self.raw_samples {
+            self.sample_scopes
+                .entry(sample.clone())
+                .or_default()
+                .record(project_id, session_id);
+        }
+        for hint in &self.param_hints {
+            self.param_hint_scopes
+                .entry(hint.clone())
+                .or_default()
+                .record(project_id, session_id);
+        }
+        for key in &self.query_keys {
+            self.query_key_scopes
+                .entry(key.clone())
+                .or_default()
+                .record(project_id, session_id);
+        }
+        for sn in &mut self.snippets {
+            if sn.script_node_id == script_node_id {
+                if let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+                    sn.project_ids.insert(pid.to_string());
+                }
+                if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    sn.session_ids.insert(sid.to_string());
+                }
+            }
         }
     }
 }
@@ -263,19 +437,35 @@ fn merge_endpoint_into(dst: &mut EndpointRecord, src: EndpointRecord) {
     }
     dst.owners.extend(src.owners);
     dst.session_ids.extend(src.session_ids);
+    dst.project_ids.extend(src.project_ids);
+    for (k, v) in src.sample_scopes {
+        dst.sample_scopes.entry(k).or_default().merge(&v);
+    }
+    for (k, v) in src.param_hint_scopes {
+        dst.param_hint_scopes.entry(k).or_default().merge(&v);
+    }
+    for (k, v) in src.owner_scopes {
+        dst.owner_scopes.entry(k).or_default().merge(&v);
+    }
+    for (k, v) in src.query_key_scopes {
+        dst.query_key_scopes.entry(k).or_default().merge(&v);
+    }
     for sn in src.snippets {
-        if dst.snippets.len() >= MAX_SNIPPETS {
-            break;
-        }
-        let dup = dst.snippets.iter().any(|x| {
+        let existing = dst.snippets.iter_mut().find(|x| {
             x.script_node_id == sn.script_node_id
                 && x.script_url == sn.script_url
                 && x.line == sn.line
                 && x.column == sn.column
         });
-        if !dup {
-            dst.snippets.push(sn);
+        if let Some(existing) = existing {
+            existing.project_ids.extend(sn.project_ids);
+            existing.session_ids.extend(sn.session_ids);
+            continue;
         }
+        if dst.snippets.len() >= MAX_SNIPPETS {
+            continue;
+        }
+        dst.snippets.push(sn);
     }
 }
 
@@ -304,6 +494,12 @@ pub struct ScriptRecord {
     pub session_ids: BTreeSet<String>,
     #[serde(default)]
     pub owned_ep_keys: BTreeSet<String>,
+    /// Owning project ids that observed/loaded this script.
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
+    /// Per-owner project/session attribution for filtering script owners.
+    #[serde(default)]
+    pub owner_scopes: BTreeMap<String, ScopeAttribution>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -422,6 +618,32 @@ impl SiteData {
             projects.remove(project_id);
         }
         self.session_projects.retain(|_, projects| !projects.is_empty());
+        // Drop this project's attribution from stored JS/traffic metadata so remaining
+        // projects keep the shared site's data without it being hidden by a detached id.
+        for script in self.scripts.values_mut() {
+            script.project_ids.remove(project_id);
+            for scope in script.owner_scopes.values_mut() {
+                scope.project_ids.remove(project_id);
+            }
+        }
+        for ep in self.endpoints.values_mut() {
+            ep.project_ids.remove(project_id);
+            for scope in ep.sample_scopes.values_mut() {
+                scope.project_ids.remove(project_id);
+            }
+            for scope in ep.param_hint_scopes.values_mut() {
+                scope.project_ids.remove(project_id);
+            }
+            for scope in ep.owner_scopes.values_mut() {
+                scope.project_ids.remove(project_id);
+            }
+            for scope in ep.query_key_scopes.values_mut() {
+                scope.project_ids.remove(project_id);
+            }
+            for sn in ep.snippets.iter_mut() {
+                sn.project_ids.remove(project_id);
+            }
+        }
         removed
     }
 
@@ -430,6 +652,32 @@ impl SiteData {
     fn detach_session(&mut self, session_id: &str) -> bool {
         let removed = self.session_ids.remove(session_id);
         self.session_projects.remove(session_id);
+        if removed {
+            for script in self.scripts.values_mut() {
+                script.session_ids.remove(session_id);
+                for scope in script.owner_scopes.values_mut() {
+                    scope.session_ids.remove(session_id);
+                }
+            }
+            for ep in self.endpoints.values_mut() {
+                ep.session_ids.remove(session_id);
+                for scope in ep.sample_scopes.values_mut() {
+                    scope.session_ids.remove(session_id);
+                }
+                for scope in ep.param_hint_scopes.values_mut() {
+                    scope.session_ids.remove(session_id);
+                }
+                for scope in ep.owner_scopes.values_mut() {
+                    scope.session_ids.remove(session_id);
+                }
+                for scope in ep.query_key_scopes.values_mut() {
+                    scope.session_ids.remove(session_id);
+                }
+                for sn in ep.snippets.iter_mut() {
+                    sn.session_ids.remove(session_id);
+                }
+            }
+        }
         removed
     }
 
@@ -1297,12 +1545,329 @@ fn browser_node_value(
     })
 }
 
-fn script_node_value(site: &SiteData, s: &ScriptRecord) -> Value {
-    let (non_asset, asset_cnt) = site.script_counts(s);
+fn scope_filter_from<'a>(
+    site: &SiteData,
+    project_id: Option<&'a str>,
+    browser_instance: Option<&'a str>,
+    session_id: Option<&'a str>,
+) -> ScopeFilter<'a> {
+    let project = project_id.map(str::trim).filter(|p| !p.is_empty());
+    let explicit_session = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let session = explicit_session.or_else(|| {
+        let bi = browser_instance.map(str::trim).filter(|s| !s.is_empty())?;
+        site.session_ids.contains(bi).then_some(bi)
+    });
+    ScopeFilter { project_id: project, session_id: session }
+}
+
+fn attribution_matches(site: &SiteData, attr: &ScopeAttribution, scope: &ScopeFilter) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if let Some(pid) = scope.project_id {
+        let hit = attr.project_ids.contains(pid)
+            || attr
+                .session_ids
+                .iter()
+                .any(|sid| site.session_projects.get(sid).is_some_and(|ps| ps.contains(pid)));
+        if !hit {
+            return false;
+        }
+    }
+    if let Some(sid) = scope.session_id {
+        let hit = attr.session_ids.contains(sid)
+            || (attr.session_ids.is_empty()
+                && site
+                    .session_projects
+                    .get(sid)
+                    .is_some_and(|ps| attr.project_ids.iter().any(|p| ps.contains(p))));
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+/// Legacy records without any project/session attribution stay visible only when the site is
+/// single-project/single-session for the requested scope (or the request is unscoped).
+fn legacy_site_allows(site: &SiteData, scope: &ScopeFilter) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if let Some(pid) = scope.project_id
+        && (site.project_ids.len() > 1 || !site.project_ids.contains(pid))
+    {
+        return false;
+    }
+    if let Some(sid) = scope.session_id
+        && (site.session_ids.len() > 1 || !site.session_ids.contains(sid))
+    {
+        return false;
+    }
+    true
+}
+
+fn endpoint_has_attribution(e: &EndpointRecord) -> bool {
+    !e.project_ids.is_empty() || !e.session_ids.is_empty()
+}
+
+fn endpoint_attr_ok(site: &SiteData, e: &EndpointRecord, scope: &ScopeFilter) -> bool {
+    if let Some(pid) = scope.project_id {
+        let hit = e.project_ids.contains(pid)
+            || e.session_ids
+                .iter()
+                .any(|sid| site.session_projects.get(sid).is_some_and(|ps| ps.contains(pid)));
+        if !hit {
+            return false;
+        }
+    }
+    if let Some(sid) = scope.session_id {
+        let hit = e.session_ids.contains(sid)
+            || (e.session_ids.is_empty()
+                && site
+                    .session_projects
+                    .get(sid)
+                    .is_some_and(|ps| e.project_ids.iter().any(|p| ps.contains(p))));
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+fn endpoint_visible_by_attribution(site: &SiteData, e: &EndpointRecord, scope: &ScopeFilter) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if endpoint_has_attribution(e) {
+        return endpoint_attr_ok(site, e, scope);
+    }
+    legacy_site_allows(site, scope)
+}
+
+fn endpoint_in_scope(
+    site: &SiteData,
+    e: &EndpointRecord,
+    scope: &ScopeFilter,
+    visible_traffic_ids: Option<&HashSet<u64>>,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if endpoint_has_attribution(e) && endpoint_attr_ok(site, e, scope) {
+        return true;
+    }
+    if !e.traffic_ids.is_empty() {
+        return visible_traffic_ids
+            .is_some_and(|ids| e.traffic_ids.iter().any(|id| ids.contains(id)));
+    }
+    if endpoint_has_attribution(e) {
+        return false;
+    }
+    legacy_site_allows(site, scope)
+}
+
+fn script_has_attribution(s: &ScriptRecord) -> bool {
+    !s.project_ids.is_empty() || !s.session_ids.is_empty()
+}
+
+fn script_in_scope(site: &SiteData, s: &ScriptRecord, scope: &ScopeFilter) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if !script_has_attribution(s) {
+        return legacy_site_allows(site, scope);
+    }
+    if let Some(pid) = scope.project_id {
+        let hit = s.project_ids.contains(pid)
+            || s.session_ids
+                .iter()
+                .any(|sid| site.session_projects.get(sid).is_some_and(|ps| ps.contains(pid)));
+        if !hit {
+            return false;
+        }
+    }
+    if let Some(sid) = scope.session_id {
+        let hit = s.session_ids.contains(sid)
+            || (s.session_ids.is_empty()
+                && site
+                    .session_projects
+                    .get(sid)
+                    .is_some_and(|ps| s.project_ids.iter().any(|p| ps.contains(p))));
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+fn endpoint_record_attr(e: &EndpointRecord) -> ScopeAttribution {
+    ScopeAttribution {
+        project_ids: e.project_ids.clone(),
+        session_ids: e.session_ids.clone(),
+    }
+}
+
+fn entry_attr_map_visible(
+    site: &SiteData,
+    map: &BTreeMap<String, ScopeAttribution>,
+    record_attr: &ScopeAttribution,
+    item: &str,
+    scope: &ScopeFilter,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if let Some(attr) = map.get(item)
+        && !attr.is_empty()
+    {
+        return attribution_matches(site, attr, scope);
+    }
+    if !record_attr.is_empty() {
+        return attribution_matches(site, record_attr, scope);
+    }
+    true
+}
+
+fn owner_visible(
+    site: &SiteData,
+    owner_scopes: &BTreeMap<String, ScopeAttribution>,
+    record_attr: &ScopeAttribution,
+    owner: &str,
+    scope: &ScopeFilter,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    if let Some(attr) = owner_scopes.get(owner)
+        && !attr.is_empty()
+    {
+        return attribution_matches(site, attr, scope);
+    }
+    if !record_attr.is_empty() {
+        return attribution_matches(site, record_attr, scope);
+    }
+    true
+}
+
+fn snippet_visible(
+    site: &SiteData,
+    e: &EndpointRecord,
+    sn: &SnippetRecord,
+    scope: &ScopeFilter,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    let attr = ScopeAttribution {
+        project_ids: sn.project_ids.clone(),
+        session_ids: sn.session_ids.clone(),
+    };
+    if !attr.is_empty() {
+        return attribution_matches(site, &attr, scope);
+    }
+    let record_attr = endpoint_record_attr(e);
+    if !record_attr.is_empty() {
+        return attribution_matches(site, &record_attr, scope);
+    }
+    true
+}
+
+#[derive(Default)]
+struct SiteScopedMetrics {
+    scripts: usize,
+    third_party_scripts: usize,
+    endpoints: usize,
+    hidden: usize,
+    unauthorized: usize,
+    category_tags: BTreeMap<String, usize>,
+}
+
+fn site_scoped_metrics(site: &SiteData, scope: &ScopeFilter) -> SiteScopedMetrics {
+    if !scope.is_scoped() {
+        return SiteScopedMetrics {
+            scripts: site.scripts.len(),
+            third_party_scripts: site.scripts.values().filter(|sc| sc.third_party).count(),
+            endpoints: site.visible_endpoint_count(),
+            hidden: site.hidden_count(),
+            unauthorized: site.unauthorized_count(),
+            category_tags: site.endpoint_tag_counts(),
+        };
+    }
+    let scripts: Vec<&ScriptRecord> = site
+        .scripts
+        .values()
+        .filter(|s| script_in_scope(site, s, scope))
+        .collect();
+    let mut metrics = SiteScopedMetrics {
+        scripts: scripts.len(),
+        third_party_scripts: scripts.iter().filter(|s| s.third_party).count(),
+        ..SiteScopedMetrics::default()
+    };
+    for e in site.endpoints.values() {
+        if e.asset || !endpoint_visible_by_attribution(site, e, scope) {
+            continue;
+        }
+        metrics.endpoints += 1;
+        if !e.from_traffic {
+            metrics.hidden += 1;
+        }
+        if endpoint_unauthorized(e) {
+            metrics.unauthorized += 1;
+        }
+        *metrics.category_tags.entry(site.endpoint_tag_of(e)).or_insert(0) += 1;
+    }
+    metrics
+}
+
+fn script_node_value_scoped(site: &SiteData, s: &ScriptRecord, scope: Option<&ScopeFilter>) -> Value {
+    let scoped = scope.filter(|sc| sc.is_scoped());
+    let (non_asset, asset_cnt) = match scoped {
+        None => site.script_counts(s),
+        Some(sc) => {
+            let mut non_asset = 0usize;
+            let mut asset = 0usize;
+            for k in &s.owned_ep_keys {
+                if let Some(ep) = site.endpoints.get(k)
+                    && endpoint_visible_by_attribution(site, ep, &sc)
+                {
+                    if ep.asset {
+                        asset += 1;
+                    } else {
+                        non_asset += 1;
+                    }
+                }
+            }
+            (non_asset, asset)
+        }
+    };
+    let hidden = match scoped {
+        None => site.script_hidden_count(s),
+        Some(sc) => s
+            .owned_ep_keys
+            .iter()
+            .filter_map(|k| site.endpoints.get(k))
+            .filter(|e| {
+                !e.asset && !e.from_traffic && endpoint_visible_by_attribution(site, e, &sc)
+            })
+            .count(),
+    };
+    let record_attr = ScopeAttribution {
+        project_ids: s.project_ids.clone(),
+        session_ids: s.session_ids.clone(),
+    };
+    let owners: Vec<String> = s
+        .owners
+        .iter()
+        .filter(|o| {
+            scoped.is_none_or(|sc| owner_visible(site, &s.owner_scopes, &record_attr, o.as_str(), sc))
+        })
+        .cloned()
+        .collect();
     let mut stats = base_stats();
     stats["scripts"] = json!(1);
     stats["endpoints"] = json!(non_asset);
-    stats["hidden"] = json!(site.script_hidden_count(s));
+    stats["hidden"] = json!(hidden);
     stats["size_bytes"] = json!(s.size_bytes);
     stats["child_count"] = json!(non_asset);
     let script_path = path_from_full_url(&s.script_url);
@@ -1325,25 +1890,25 @@ fn script_node_value(site: &SiteData, s: &ScriptRecord) -> Value {
             "sourcemap": s.sourcemap,
             "endpoint_count": non_asset,
             "asset_count": asset_cnt,
-            "owners": s.owners.iter().cloned().collect::<Vec<_>>(),
+            "owners": owners,
         },
         "endpoint": null,
     })
 }
 
-fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> Value {
-    endpoint_node_value_scoped(site, e, parent_id, None)
-}
-
-/// [`endpoint_node_value`] with an optional set of traffic ids visible under the request scope.
+/// Build an endpoint node with an optional set of traffic ids visible under the request scope.
 /// When present, only ids in the set are emitted (newest first), matching the scope applied by
-/// `detail_json_scoped`; `None` keeps the unscoped behavior.
+/// `detail_json_scoped`; `None` keeps the unscoped behavior. `scope` additionally
+/// filters JS/traffic metadata fields (query keys, param hints, owners) by project/session.
 fn endpoint_node_value_scoped(
     site: &SiteData,
     e: &EndpointRecord,
     parent_id: &str,
     visible_traffic_ids: Option<&HashSet<u64>>,
+    scope: Option<ScopeFilter>,
 ) -> Value {
+    let scoped = scope.filter(|sc| sc.is_scoped());
+    let record_attr = endpoint_record_attr(e);
     let mut methods: BTreeSet<String> = e.methods.clone();
     if methods.is_empty()
         && let Some(m) = &e.inferred_method
@@ -1364,6 +1929,37 @@ fn endpoint_node_value_scoped(
         traffic_ids.retain(|id| visible.contains(id));
     }
     traffic_ids.sort_unstable_by(|a, b| b.cmp(a));
+    let query_keys: Vec<String> = e
+        .query_keys
+        .iter()
+        .filter(|k| {
+            scoped.is_none_or(|sc| {
+                entry_attr_map_visible(site, &e.query_key_scopes, &record_attr, k.as_str(), &sc)
+            })
+        })
+        .take(30)
+        .cloned()
+        .collect();
+    let param_hints: Vec<String> = e
+        .param_hints
+        .iter()
+        .filter(|h| {
+            scoped.is_none_or(|sc| {
+                entry_attr_map_visible(site, &e.param_hint_scopes, &record_attr, h.as_str(), &sc)
+            })
+        })
+        .take(10)
+        .cloned()
+        .collect();
+    let owners: Vec<String> = e
+        .owners
+        .iter()
+        .filter(|o| {
+            scoped.is_none_or(|sc| owner_visible(site, &e.owner_scopes, &record_attr, o.as_str(), &sc))
+        })
+        .take(20)
+        .cloned()
+        .collect();
     let mut stats = base_stats();
     stats["child_count"] = json!(e.js_set.len());
     json!({
@@ -1381,16 +1977,16 @@ fn endpoint_node_value_scoped(
             "methods": methods.into_iter().collect::<Vec<_>>(),
             "sources": sources,
             "hidden": !e.from_traffic,
-            "query_keys": e.query_keys.iter().take(30).cloned().collect::<Vec<_>>(),
+            "query_keys": query_keys,
             "last_status": e.last_status,
             "statuses": e.statuses.iter().copied().collect::<Vec<_>>(),
-            "param_hints": e.param_hints.iter().take(10).cloned().collect::<Vec<_>>(),
+            "param_hints": param_hints,
             "confidence": e.confidence,
             "asset": e.asset,
             "cross_origin": cross_origin,
             "traffic_ids": traffic_ids,
             "js_count": e.js_set.len(),
-            "owners": e.owners.iter().take(20).cloned().collect::<Vec<_>>(),
+            "owners": owners,
             "category_tag": site.endpoint_tag_of(e),
             "base_inferred": site.endpoint_base_inferred(e),
         },
@@ -1689,6 +2285,7 @@ fn tree_entry_value(
     site: &SiteData,
     entry: &TreeEntry<'_>,
     visible_traffic_ids: Option<&HashSet<u64>>,
+    scope: Option<&ScopeFilter>,
 ) -> Value {
     let dominant = primary_risk_of_counts(&entry.risk_counts);
     if let Some(e) = entry.leaf {
@@ -1703,7 +2300,7 @@ fn tree_entry_value(
             "has_children": false,
             "risk_counts": risk_counts_json(&entry.risk_counts),
             "primary": RISK_KEYS[dominant],
-            "node": endpoint_node_value_scoped(site, e, &site.node_id, visible_traffic_ids),
+            "node": endpoint_node_value_scoped(site, e, &site.node_id, visible_traffic_ids, scope.map(|s| *s)),
         })
     } else {
         json!({
@@ -2596,8 +3193,9 @@ impl SiteMapStore {
                 }
                 ep.last_seen = ep.last_seen.max(time);
                 ep.first_seen = ep.first_seen.min(time);
-                ep.push_query_keys(qkeys);
-                ep.push_owner(&owner);
+                ep.push_project(project_id.as_deref());
+                ep.note_query_keys(&qkeys, project_id.as_deref(), session_id.as_deref());
+                ep.push_owner_scoped(&owner, project_id.as_deref(), session_id.as_deref());
                 ep.push_session(&session_id);
                 if !ep.traffic_ids.contains(&s.id) {
                     ep.traffic_ids.push(s.id);
@@ -2710,10 +3308,17 @@ impl SiteMapStore {
                     if let Some(sid) = &meta.session_id {
                         m.session_ids.insert(sid.clone());
                     }
-                    if let Some(o) = &meta.owner
-                        && m.owners.len() < MAX_OWNERS
-                    {
-                        m.owners.insert(o.clone());
+                    if let Some(pid) = meta.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                        m.project_ids.insert(pid.to_string());
+                    }
+                    if let Some(o) = &meta.owner {
+                        if m.owners.len() < MAX_OWNERS {
+                            m.owners.insert(o.clone());
+                        }
+                        m.owner_scopes.entry(o.clone()).or_default().record(
+                            meta.project_id.as_deref(),
+                            meta.session_id.as_deref(),
+                        );
                     }
                 }
                 for ek in &owned_keys {
@@ -2724,6 +3329,20 @@ impl SiteMapStore {
                             s.touch_meta(meta.time, &meta.session_id, &meta.owner);
                             s.push_project(meta.project_id.as_deref());
                             s.push_session_project(&meta.session_id, meta.project_id.as_deref());
+                            if let Some(ep) = s.endpoints.get_mut(ek) {
+                                ep.push_project(meta.project_id.as_deref());
+                                ep.push_session(&meta.session_id);
+                                ep.push_owner_scoped(
+                                    &meta.owner,
+                                    meta.project_id.as_deref(),
+                                    meta.session_id.as_deref(),
+                                );
+                                ep.attribute_existing_metadata(
+                                    meta.project_id.as_deref(),
+                                    meta.session_id.as_deref(),
+                                    &node_id,
+                                );
+                            }
                         }
                     }
                 }
@@ -2812,6 +3431,7 @@ impl SiteMapStore {
                     ep.js_set.insert(node_id.clone());
                     ep.last_seen = ep.last_seen.max(meta.time);
                     ep.first_seen = ep.first_seen.min(meta.time);
+                    ep.push_project(meta.project_id.as_deref());
                     if conf_rank(&ex.confidence) >= conf_rank(&ep.confidence) && !ep.from_traffic {
                         ep.confidence = ex.confidence.clone();
                     }
@@ -2819,27 +3439,47 @@ impl SiteMapStore {
                         ep.inferred_method = Some(m.clone());
                         ep.methods.insert(m.clone());
                     }
-                    if !ex.raw_sample.is_empty()
-                        && ep.raw_samples.len() < MAX_RAW_SAMPLES
-                        && !ep.raw_samples.contains(&ex.raw_sample)
-                    {
-                        ep.raw_samples.push(ex.raw_sample.clone());
-                    }
-                    ep.push_query_keys(ex.query_keys.iter().cloned());
-                    ep.push_owner(&meta.owner);
+                    ep.note_raw_sample(
+                        &ex.raw_sample,
+                        meta.project_id.as_deref(),
+                        meta.session_id.as_deref(),
+                    );
+                    ep.note_query_keys(
+                        &ex.query_keys,
+                        meta.project_id.as_deref(),
+                        meta.session_id.as_deref(),
+                    );
+                    ep.push_owner_scoped(
+                        &meta.owner,
+                        meta.project_id.as_deref(),
+                        meta.session_id.as_deref(),
+                    );
                     ep.push_session(&meta.session_id);
                     for h in &ex.param_hints {
-                        if ep.param_hints.len() >= MAX_PARAM_HINTS {
-                            break;
-                        }
-                        if !ep.param_hints.contains(h) {
-                            ep.param_hints.push(h.clone());
-                        }
+                        ep.note_param_hint(
+                            h,
+                            meta.project_id.as_deref(),
+                            meta.session_id.as_deref(),
+                        );
                     }
-                    let has_script_snippet =
-                        ep.snippets.iter().any(|sn| sn.script_node_id == node_id);
-                    if !has_script_snippet && ep.snippets.len() < MAX_SNIPPETS {
-                        ep.snippets.push(SnippetRecord {
+                    if let Some(existing) = ep
+                        .snippets
+                        .iter_mut()
+                        .find(|sn| sn.script_node_id == node_id)
+                    {
+                        if let Some(pid) = meta
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                        {
+                            existing.project_ids.insert(pid.to_string());
+                        }
+                        if let Some(sid) = meta.session_id.as_deref() {
+                            existing.session_ids.insert(sid.to_string());
+                        }
+                    } else if ep.snippets.len() < MAX_SNIPPETS {
+                        let mut sn = SnippetRecord {
                             script_node_id: node_id.clone(),
                             script_url: script_url.clone(),
                             snippet: ex.snippet.chars().take(240).collect(),
@@ -2847,7 +3487,21 @@ impl SiteMapStore {
                             column: ex.column,
                             offset: ex.offset,
                             inferred_method: ex.inferred_method.clone(),
-                        });
+                            project_ids: BTreeSet::new(),
+                            session_ids: BTreeSet::new(),
+                        };
+                        if let Some(pid) = meta
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                        {
+                            sn.project_ids.insert(pid.to_string());
+                        }
+                        if let Some(sid) = meta.session_id.as_deref() {
+                            sn.session_ids.insert(sid.to_string());
+                        }
+                        ep.snippets.push(sn);
                     }
                 }
                 target.merge_endpoint_meta(&ep_key, &ex.category_tag, ex.base_inferred);
@@ -2878,6 +3532,33 @@ impl SiteMapStore {
             if let Some(sid) = &meta.session_id {
                 session_ids.insert(sid.clone());
             }
+            let mut project_ids = prev_script
+                .as_ref()
+                .map(|p| p.project_ids.clone())
+                .unwrap_or_default();
+            if let Some(pid) = meta
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                project_ids.insert(pid.to_string());
+            }
+            let mut owner_scopes = prev_script
+                .as_ref()
+                .map(|p| p.owner_scopes.clone())
+                .unwrap_or_default();
+            if let Some(o) = meta
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+            {
+                owner_scopes.entry(o.to_string()).or_default().record(
+                    meta.project_id.as_deref(),
+                    meta.session_id.as_deref(),
+                );
+            }
             let first_seen = prev_script
                 .as_ref()
                 .map(|p| p.first_seen.min(meta.time))
@@ -2904,6 +3585,8 @@ impl SiteMapStore {
                 owners: merged_owners,
                 session_ids,
                 owned_ep_keys: owned,
+                project_ids,
+                owner_scopes,
             };
             g.node_locs.insert(
                 rec.node_id.clone(),
@@ -3059,18 +3742,22 @@ impl SiteMapStore {
                     .filter(|x| !x.is_empty())
                     .is_none_or(|sf| site_matches_param(s, sf))
             })
-            .map(|s| SiteSummary {
-                site_key: s.key.clone(),
-                origin: s.origin.clone(),
-                host: s.host.clone(),
-                browser_instance_key: s.browser_instance_key.clone(),
-                pages: s.page_count(),
-                scripts: s.scripts.len(),
-                third_party_scripts: s.scripts.values().filter(|sc| sc.third_party).count(),
-                endpoints: s.visible_endpoint_count(),
-                hidden: s.hidden_count(),
-                unauthorized: s.unauthorized_count(),
-                last_seen: s.last_seen,
+            .map(|s| {
+                let scope = scope_filter_from(s, project_id, browser_instance, session_id);
+                let metrics = site_scoped_metrics(s, &scope);
+                SiteSummary {
+                    site_key: s.key.clone(),
+                    origin: s.origin.clone(),
+                    host: s.host.clone(),
+                    browser_instance_key: s.browser_instance_key.clone(),
+                    pages: s.page_count(),
+                    scripts: metrics.scripts,
+                    third_party_scripts: metrics.third_party_scripts,
+                    endpoints: metrics.endpoints,
+                    hidden: metrics.hidden,
+                    unauthorized: metrics.unauthorized,
+                    last_seen: s.last_seen,
+                }
             })
             .collect();
         out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.origin.cmp(&b.origin)));
@@ -3203,6 +3890,8 @@ impl SiteMapStore {
                 .collect();
             scoped.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.origin.cmp(&b.origin)));
             for s in scoped {
+                let site_scope = scope_filter_from(s, project_id, browser_instance, session_id);
+                let metrics = site_scoped_metrics(s, &site_scope);
                 let entry = by_inst
                     .entry(s.browser_instance_key.clone())
                     .or_insert_with(|| BEntry {
@@ -3217,9 +3906,9 @@ impl SiteMapStore {
                         last_used: 0,
                     });
                 entry.max_last = entry.max_last.max(s.last_seen);
-                entry.sum_scripts += s.scripts.len();
-                entry.sum_endpoints += s.visible_endpoint_count();
-                entry.sum_hidden += s.hidden_count();
+                entry.sum_scripts += metrics.scripts;
+                entry.sum_endpoints += metrics.endpoints;
+                entry.sum_hidden += metrics.hidden;
                 entry.total_sites += 1;
                 entry.sites.push(json!({
                     "id": s.node_id,
@@ -3227,12 +3916,12 @@ impl SiteMapStore {
                     "host": s.host,
                     "project_ids": s.project_ids.iter().cloned().collect::<Vec<_>>(),
                     "page_count": s.page_count(),
-                    "script_count": s.scripts.len(),
-                    "third_party_scripts": s.scripts.values().filter(|sc| sc.third_party).count(),
-                    "endpoint_count": s.visible_endpoint_count(),
-                    "hidden_count": s.hidden_count(),
-                    "unauthorized_count": s.unauthorized_count(),
-                    "category_tags": s.endpoint_tag_counts(),
+                    "script_count": metrics.scripts,
+                    "third_party_scripts": metrics.third_party_scripts,
+                    "endpoint_count": metrics.endpoints,
+                    "hidden_count": metrics.hidden,
+                    "unauthorized_count": metrics.unauthorized,
+                    "category_tags": metrics.category_tags.clone(),
                     "last_seen": s.last_seen,
                 }));
             }
@@ -3385,6 +4074,7 @@ impl SiteMapStore {
             &p.browser_instance,
         );
         let visible_traffic_ids = visible_traffic_ids.as_ref();
+        let scope = scope_filter_from(site, p.project_id.as_deref(), Some(&p.browser_instance), None);
 
         if p.parent_kind == "site" && p.view != "paths" {
             let q = p
@@ -3396,6 +4086,7 @@ impl SiteMapStore {
             let mut scripts: Vec<&ScriptRecord> = site
                 .scripts
                 .values()
+                .filter(|s| script_in_scope(site, s, &scope))
                 .filter(|s| !p.hide_third_party || !s.third_party)
                 .filter(|s| {
                     q.as_ref().is_none_or(|ql| {
@@ -3414,7 +4105,7 @@ impl SiteMapStore {
             let end = start.saturating_add(limit).min(total);
             let nodes: Vec<Value> = scripts[start..end]
                 .iter()
-                .map(|s| script_node_value(site, s))
+                .map(|s| script_node_value_scoped(site, s, Some(&scope)))
                 .collect();
             return Ok(paginated_json(nodes, total, p.offset, limit, true));
         }
@@ -3423,6 +4114,7 @@ impl SiteMapStore {
             let mut eps: Vec<&EndpointRecord> = site
                 .endpoints
                 .values()
+                .filter(|e| endpoint_in_scope(site, e, &scope, visible_traffic_ids))
                 .filter(|e| {
                     pass_ep_filters(
                         site,
@@ -3440,18 +4132,31 @@ impl SiteMapStore {
             let end = start.saturating_add(limit).min(total);
             let nodes: Vec<Value> = eps[start..end]
                 .iter()
-                .map(|e| endpoint_node_value_scoped(site, e, &site.node_id, visible_traffic_ids))
+                .map(|e| {
+                    endpoint_node_value_scoped(
+                        site,
+                        e,
+                        &site.node_id,
+                        visible_traffic_ids,
+                        Some(scope),
+                    )
+                })
                 .collect();
             return Ok(paginated_json(nodes, total, p.offset, limit, true));
         }
 
         let sp = p.script.as_deref().map(str::trim).unwrap_or("");
-        let mut matched: Vec<&ScriptRecord> =
-            site.scripts.values().filter(|s| &s.node_id == sp).collect();
+        let mut matched: Vec<&ScriptRecord> = site
+            .scripts
+            .values()
+            .filter(|s| script_in_scope(site, s, &scope))
+            .filter(|s| &s.node_id == sp)
+            .collect();
         if matched.is_empty() {
             matched = site
                 .scripts
                 .values()
+                .filter(|s| script_in_scope(site, s, &scope))
                 .filter(|s| s.script_url == sp)
                 .collect();
         }
@@ -3459,6 +4164,7 @@ impl SiteMapStore {
             matched = site
                 .scripts
                 .values()
+                .filter(|s| script_in_scope(site, s, &scope))
                 .filter(|s| s.filename.contains(sp))
                 .collect();
         }
@@ -3470,6 +4176,7 @@ impl SiteMapStore {
             .owned_ep_keys
             .iter()
             .filter_map(|k| site.endpoints.get(k))
+            .filter(|e| endpoint_in_scope(site, e, &scope, visible_traffic_ids))
             .filter(|e| {
                 pass_ep_filters(
                     site,
@@ -3487,7 +4194,15 @@ impl SiteMapStore {
         let end = start.saturating_add(limit).min(total);
         let nodes: Vec<Value> = eps[start..end]
             .iter()
-            .map(|e| endpoint_node_value_scoped(site, e, &script.node_id, visible_traffic_ids))
+            .map(|e| {
+                endpoint_node_value_scoped(
+                    site,
+                    e,
+                    &script.node_id,
+                    visible_traffic_ids,
+                    Some(scope),
+                )
+            })
             .collect();
         Ok(paginated_json(nodes, total, p.offset, limit, true))
     }
@@ -3552,18 +4267,33 @@ impl SiteMapStore {
             &p.browser_instance,
         );
         let visible_traffic_ids = visible_traffic_ids.as_ref();
+        let scope = scope_filter_from(site, p.project_id.as_deref(), Some(&p.browser_instance), None);
 
         let script_filter = p.script.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let mut script_missing = false;
         let owned_ep_keys: Option<BTreeSet<String>> = match script_filter {
             Some(sp) => {
-                let mut matched: Vec<&ScriptRecord> =
-                    site.scripts.values().filter(|s| s.node_id == sp).collect();
+                let mut matched: Vec<&ScriptRecord> = site
+                    .scripts
+                    .values()
+                    .filter(|s| script_in_scope(site, s, &scope))
+                    .filter(|s| s.node_id == sp)
+                    .collect();
                 if matched.is_empty() {
-                    matched = site.scripts.values().filter(|s| s.script_url == sp).collect();
+                    matched = site
+                        .scripts
+                        .values()
+                        .filter(|s| script_in_scope(site, s, &scope))
+                        .filter(|s| s.script_url == sp)
+                        .collect();
                 }
                 if matched.is_empty() {
-                    matched = site.scripts.values().filter(|s| s.filename.contains(sp)).collect();
+                    matched = site
+                        .scripts
+                        .values()
+                        .filter(|s| script_in_scope(site, s, &scope))
+                        .filter(|s| s.filename.contains(sp))
+                        .collect();
                 }
                 matched.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
                 match matched.first() {
@@ -3584,6 +4314,7 @@ impl SiteMapStore {
             .endpoints
             .values()
             .filter(|e| owned_ep_keys.as_ref().is_none_or(|keys| keys.contains(&e.key)))
+            .filter(|e| endpoint_in_scope(site, e, &scope, visible_traffic_ids))
             .filter(|e| {
                 pass_ep_filters(
                     site,
@@ -3624,7 +4355,7 @@ impl SiteMapStore {
                 .iter()
                 .map(|e| {
                     let entry = leaf_tree_entry(e);
-                    tree_entry_value(site, &entry, visible_traffic_ids)
+                    tree_entry_value(site, &entry, visible_traffic_ids, Some(&scope))
                 })
                 .collect();
             return Ok(tree_response(
@@ -3732,7 +4463,7 @@ impl SiteMapStore {
         let end = start.saturating_add(limit).min(entry_total);
         let entries: Vec<Value> = tree_entries[start..end]
             .iter()
-            .map(|entry| tree_entry_value(site, entry, visible_traffic_ids))
+            .map(|entry| tree_entry_value(site, entry, visible_traffic_ids, Some(&scope)))
             .collect();
         Ok(tree_response(
             true, "tree", &prefix, total, hidden_count, entry_total, p.offset, limit, entries,
@@ -3756,7 +4487,9 @@ impl SiteMapStore {
     ) -> Option<Value> {
         let project_f = project_id.map(str::trim).filter(|p| !p.is_empty());
         let session_f = session_id.map(str::trim).filter(|s| !s.is_empty());
-        let scoped = project_f.is_some() || session_f.is_some();
+        let scope = ScopeFilter { project_id: project_f, session_id: session_f };
+        let scoped = scope.is_scoped();
+        let active_scope = scoped.then_some(scope);
         let nid = node_id.trim();
         if nid.is_empty() {
             return None;
@@ -3766,22 +4499,6 @@ impl SiteMapStore {
             Some(NodeLocator::Endpoint { site_key, ep_key }) => {
                 let site = g.sites.get(&site_key)?;
                 let e = site.endpoints.get(&ep_key)?;
-                let mut node = endpoint_node_value(site, e, &site.node_id);
-                let sources: Vec<Value> = e
-                    .snippets
-                    .iter()
-                    .take(10)
-                    .map(|s| {
-                        json!({
-                            "script_id": s.script_node_id,
-                            "script_url": s.script_url,
-                            "snippet": s.snippet,
-                            "line": s.line,
-                            "column": s.column,
-                            "inferred_method": s.inferred_method,
-                        })
-                    })
-                    .collect();
                 let mut sums: Vec<crate::traffic::TrafficSummary> = Vec::new();
                 let mut visible_ids: Vec<u64> = Vec::new();
                 for tid in &e.traffic_ids {
@@ -3796,19 +4513,77 @@ impl SiteMapStore {
                     }
                 }
                 if scoped {
+                    // Hide endpoints attributed to other projects/sessions when no in-scope
+                    // traffic backs them either.
+                    if endpoint_has_attribution(e) {
+                        if !endpoint_attr_ok(site, e, &scope) && visible_ids.is_empty() {
+                            return None;
+                        }
+                    } else if visible_ids.is_empty() && !legacy_site_allows(site, &scope) {
+                        return None;
+                    }
+                }
+                visible_ids.sort_unstable_by(|a, b| b.cmp(a));
+                let visible_id_set: HashSet<u64> = visible_ids.iter().copied().collect();
+                let mut node = endpoint_node_value_scoped(
+                    site,
+                    e,
+                    &site.node_id,
+                    scoped.then_some(&visible_id_set),
+                    active_scope,
+                );
+                let record_attr = endpoint_record_attr(e);
+                let raw_samples: Vec<String> = match active_scope {
+                    None => e.raw_samples.clone(),
+                    Some(sc) => e
+                        .raw_samples
+                        .iter()
+                        .filter(|s| {
+                            entry_attr_map_visible(
+                                site,
+                                &e.sample_scopes,
+                                &record_attr,
+                                s.as_str(),
+                                &sc,
+                            )
+                        })
+                        .cloned()
+                        .collect(),
+                };
+                let visible_snippets: Vec<&SnippetRecord> = e
+                    .snippets
+                    .iter()
+                    .filter(|sn| {
+                        active_scope.is_none_or(|sc| snippet_visible(site, e, sn, &sc))
+                    })
+                    .collect();
+                let sources: Vec<Value> = visible_snippets
+                    .iter()
+                    .take(10)
+                    .map(|s| {
+                        json!({
+                            "script_id": s.script_node_id,
+                            "script_url": s.script_url,
+                            "snippet": s.snippet,
+                            "line": s.line,
+                            "column": s.column,
+                            "inferred_method": s.inferred_method,
+                        })
+                    })
+                    .collect();
+                if scoped {
                     // Newest first, matching the unscoped `traffic_ids` ordering.
-                    visible_ids.sort_unstable_by(|a, b| b.cmp(a));
                     node["endpoint"]["traffic_ids"] = json!(visible_ids);
                 }
                 sums.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
                 sums.truncate(20);
                 let traffic_samples: Vec<Value> = sums.iter().map(traffic_sample_value).collect();
-                let total_source_refs = e.js_set.len().max(e.snippets.len());
+                let total_source_refs = e.js_set.len().max(visible_snippets.len());
                 Some(json!({
                     "ok": true,
                     "node": node,
                     "resolved_url": e.resolved_url,
-                    "raw_samples": e.raw_samples,
+                    "raw_samples": raw_samples,
                     "sources": sources,
                     "traffic_samples": traffic_samples,
                     "total_source_refs": total_source_refs,
@@ -3817,7 +4592,10 @@ impl SiteMapStore {
             Some(NodeLocator::Script { site_key, script_key }) => {
                 let site = g.sites.get(&site_key)?;
                 let s = site.scripts.get(&script_key)?;
-                let mut node = script_node_value(site, s);
+                if scoped && !script_in_scope(site, s, &scope) {
+                    return None;
+                }
+                let mut node = script_node_value_scoped(site, s, active_scope.as_ref());
                 let mut traffic_samples = Vec::new();
                 if let Some(d) = traffic.get(s.traffic_id) {
                     if !scoped
@@ -3840,13 +4618,14 @@ impl SiteMapStore {
             }
             Some(NodeLocator::Site { site_key }) => {
                 let site = g.sites.get(&site_key)?;
+                let metrics = site_scoped_metrics(site, &scope);
                 let mut stats = base_stats();
-                stats["scripts"] = json!(site.scripts.len());
-                stats["endpoints"] = json!(site.visible_endpoint_count());
-                stats["hidden"] = json!(site.hidden_count());
+                stats["scripts"] = json!(metrics.scripts);
+                stats["endpoints"] = json!(metrics.endpoints);
+                stats["hidden"] = json!(metrics.hidden);
                 stats["pages"] = json!(site.page_count());
-                stats["unauthorized"] = json!(site.unauthorized_count());
-                stats["child_count"] = json!(site.scripts.len());
+                stats["unauthorized"] = json!(metrics.unauthorized);
+                stats["child_count"] = json!(metrics.scripts);
                 let node = json!({
                     "id": site.node_id,
                     "kind": "site",
@@ -3878,9 +4657,22 @@ impl SiteMapStore {
                             .sites
                             .values()
                             .filter(|s| s.browser_instance_key == site.browser_instance_key)
+                            .filter(|s| Self::site_in_project(s, project_f))
+                            .filter(|s| {
+                                session_f.is_none_or(|sid| {
+                                    s.session_ids.contains(sid)
+                                        || s.browser_instance_key == sid
+                                })
+                            })
                             .collect();
-                        let scripts: usize = inst_sites.iter().map(|s| s.scripts.len()).sum();
-                        let eps: usize = inst_sites.iter().map(|s| s.visible_endpoint_count()).sum();
+                        let mut scripts = 0usize;
+                        let mut eps = 0usize;
+                        for s in &inst_sites {
+                            let site_scope = scope_filter_from(*s, project_f, None, session_f);
+                            let metrics = site_scoped_metrics(*s, &site_scope);
+                            scripts += metrics.scripts;
+                            eps += metrics.endpoints;
+                        }
                         return Some(json!({
                             "ok": true,
                             "node": browser_node_value(None, &site.browser_instance_key, site.session_ids.iter().next().cloned(), inst_sites.len(), scripts, eps),
@@ -4441,5 +5233,200 @@ axios.post("/system/user/export");
             .find(|e| e["kind"] == "endpoint")
             .expect("endpoint leaf");
         assert_eq!(leaf_sess_b["node"]["endpoint"]["traffic_ids"], json!([b_id]));
+    }
+
+    #[test]
+    fn shared_origin_js_metadata_is_isolated_by_project_and_session() {
+        let (traffic, store) = new_store();
+        let pool = pool_for(&traffic);
+        let a_src = r#"
+fetch(`/api/shared/a/${userId}`);
+fetch('/api/only-a/list');
+"#;
+        let b_src = r#"
+fetch(`/api/shared/a/${itemId}`);
+fetch('/api/only-b/detail');
+"#;
+        let ingest = |url: &str, src: &str, sid: &str, pid: &str| {
+            let extra = evaluate_endpoints(src, "https://shared.test", url);
+            store.ingest_script_source(ScriptSourceInput {
+                script_url: url.to_string(),
+                origin: "https://shared.test".to_string(),
+                source: src.to_string(),
+                session_id: Some(sid.to_string()),
+                project_id: Some(pid.to_string()),
+                instance_key: "inst-shared".to_string(),
+                extra_endpoints: extra,
+            })
+        };
+        assert!(ingest("https://shared.test/a.js", a_src, "sa", "proj-a") > 0);
+        assert!(ingest("https://shared.test/b.js", b_src, "sb", "proj-b") > 0);
+
+        let children = |project_id: Option<&str>, inst: &str, view: &str| ChildrenParams {
+            parent_kind: "site".to_string(),
+            browser_instance: inst.to_string(),
+            site: "https://shared.test".to_string(),
+            script: None,
+            view: view.to_string(),
+            offset: 0,
+            limit: 200,
+            q: None,
+            source: "all".to_string(),
+            include_assets: false,
+            hide_third_party: true,
+            project_id: project_id.map(str::to_string),
+        };
+
+        let ch_a = store
+            .children_json(Some(pool.as_ref()), &children(Some("proj-a"), "inst-shared", "paths"))
+            .unwrap();
+        let paths_a: Vec<&str> = ch_a["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["path"].as_str().unwrap())
+            .collect();
+        assert!(paths_a.contains(&"/api/only-a/list"), "{paths_a:?}");
+        assert!(paths_a.contains(&"/api/shared/a/{param}"), "{paths_a:?}");
+        assert!(
+            !paths_a.iter().any(|p| p.contains("only-b")),
+            "proj-a must not see proj-b JS endpoints: {paths_a:?}"
+        );
+
+        let ch_b = store
+            .children_json(Some(pool.as_ref()), &children(Some("proj-b"), "inst-shared", "paths"))
+            .unwrap();
+        let paths_b: Vec<&str> = ch_b["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["path"].as_str().unwrap())
+            .collect();
+        assert!(paths_b.contains(&"/api/only-b/detail"), "{paths_b:?}");
+        assert!(
+            !paths_b.iter().any(|p| p.contains("only-a")),
+            "proj-b must not see proj-a JS endpoints: {paths_b:?}"
+        );
+
+        // Script lists are filtered by project.
+        let js_a = store
+            .children_json(Some(pool.as_ref()), &children(Some("proj-a"), "inst-shared", "js"))
+            .unwrap();
+        let urls_a: Vec<&str> = js_a["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(urls_a, vec!["https://shared.test/a.js"], "{js_a}");
+        let js_b = store
+            .children_json(Some(pool.as_ref()), &children(Some("proj-b"), "inst-shared", "js"))
+            .unwrap();
+        let urls_b: Vec<&str> = js_b["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(urls_b, vec!["https://shared.test/b.js"], "{js_b}");
+
+        // Endpoint detail filters raw_samples / param_hints / snippet sources per project.
+        let shared_node_a = ch_a["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["path"] == "/api/shared/a/{param}")
+            .expect("shared endpoint")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let det_a = store
+            .detail_json_scoped(&traffic, &shared_node_a, Some("proj-a"), None)
+            .expect("proj-a detail");
+        let det_b = store
+            .detail_json_scoped(&traffic, &shared_node_a, Some("proj-b"), None)
+            .expect("proj-b detail");
+        let raw_a = serde_json::to_string(&det_a["raw_samples"]).unwrap();
+        let raw_b = serde_json::to_string(&det_b["raw_samples"]).unwrap();
+        assert!(raw_a.contains("userId"), "{raw_a}");
+        assert!(!raw_a.contains("itemId"), "proj-a leaked proj-b raw sample: {raw_a}");
+        assert!(raw_b.contains("itemId"), "{raw_b}");
+        assert!(!raw_b.contains("userId"), "proj-b leaked proj-a raw sample: {raw_b}");
+        assert_eq!(det_a["node"]["endpoint"]["param_hints"], json!(["userId"]));
+        assert_eq!(det_b["node"]["endpoint"]["param_hints"], json!(["itemId"]));
+        assert_eq!(det_a["sources"][0]["script_url"], "https://shared.test/a.js");
+        assert_eq!(det_b["sources"][0]["script_url"], "https://shared.test/b.js");
+
+        // A project-specific JS-only endpoint is not visible to the other project.
+        let only_a_node = ch_a["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["path"] == "/api/only-a/list")
+            .expect("only-a endpoint")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(store.detail_json_scoped(&traffic, &only_a_node, Some("proj-b"), None).is_none());
+        assert!(store.detail_json_scoped(&traffic, &only_a_node, Some("proj-a"), None).is_some());
+
+        // Session scope (browser_instance naming a session) also isolates metadata.
+        let sess_a = store
+            .children_json(Some(pool.as_ref()), &children(None, "sa", "js"))
+            .unwrap();
+        let sess_urls: Vec<&str> = sess_a["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(sess_urls, vec!["https://shared.test/a.js"], "{sess_a}");
+        let sess_a_paths = store
+            .children_json(Some(pool.as_ref()), &children(None, "sa", "paths"))
+            .unwrap();
+        let sess_paths: Vec<&str> = sess_a_paths["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["path"].as_str().unwrap())
+            .collect();
+        assert!(sess_paths.contains(&"/api/only-a/list"), "{sess_paths:?}");
+        assert!(!sess_paths.iter().any(|p| p.contains("only-b")), "{sess_paths:?}");
+
+        // Tree and overview counts follow the project scope.
+        let tree_params = TreeParams {
+            browser_instance: "inst-shared".to_string(),
+            site: "https://shared.test".to_string(),
+            prefix: String::new(),
+            script: None,
+            q: None,
+            flat: true,
+            source: "all".to_string(),
+            include_assets: false,
+            sort: "path".to_string(),
+            offset: 0,
+            limit: 200,
+            project_id: Some("proj-a".to_string()),
+        };
+        let tree_a = store.tree_json(Some(pool.as_ref()), &tree_params).unwrap();
+        let tree_paths: Vec<&str> = tree_a["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(tree_paths.contains(&"/api/only-a/list"), "{tree_paths:?}");
+        assert!(!tree_paths.iter().any(|p| p.contains("only-b")), "{tree_paths:?}");
+
+        let ov_a = store.overview_json_filtered(pool.as_ref(), None, None, None, Some("proj-a"));
+        let site_a = ov_a["browsers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b["sites"].as_array().unwrap())
+            .find(|s| s["origin"] == "https://shared.test")
+            .expect("shared site in proj-a overview");
+        assert_eq!(site_a["script_count"], 1, "{site_a}");
+        assert_eq!(site_a["endpoint_count"], 2, "{site_a}");
     }
 }

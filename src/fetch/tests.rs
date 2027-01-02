@@ -1033,7 +1033,7 @@ async fn web_fetch_records_success_cache_hit_and_404_as_agent_traffic() {
     assert_eq!(not_found.owner.as_deref(), Some("researcher-7:web-fetch"));
     assert_eq!(not_found.session_id.as_deref(), Some("sess-fetch"));
     assert_eq!(not_found.project_id.as_deref(), Some("proj-fetch"));
-    assert_eq!(not_found.url, missing_url);
+    assert_eq!(not_found.url, format!("{}/missing?token=***", srv.base()));
     assert_eq!(not_found.state, crate::traffic::TrafficState::Complete);
     let nf_detail = store.get(not_found.id).unwrap();
     assert_eq!(nf_detail.response.unwrap().body.as_deref(), Some("not found body"));

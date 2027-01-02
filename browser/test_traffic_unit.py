@@ -723,6 +723,67 @@ class MultipartRepairTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base64.b64decode(req["body"]), MULTIPART_RAW)
 
 
+class WebSocketFrameLimitTests(unittest.TestCase):
+    def make_capture(self):
+        ws_emitted: list[dict] = []
+        cap = TrafficCapture(
+            "ws://unused.invalid",
+            lambda _payload: None,
+            emit_ws=ws_emitted.append,
+        )
+        cap._page_sessions.add("sess-ws")
+        return cap, ws_emitted
+
+    def frame(self, request_id: str, data: str, direction: str = "received") -> dict:
+        return {
+            "requestId": request_id,
+            "response": {"opcode": 1, "payloadData": data},
+            "timestamp": 100.0,
+        }
+
+    def test_utf8_truncation_respects_bytes_and_chars(self) -> None:
+        text = "\u00e9" * 10  # 20 UTF-8 bytes
+        data, truncated = traffic._truncate_ws_data(text, 100, 5)
+        self.assertTrue(truncated)
+        self.assertEqual(data, "\u00e9" * 2)
+        data, truncated = traffic._truncate_ws_data("abcdef", 3, 100)
+        self.assertTrue(truncated)
+        self.assertEqual(data, "abc")
+        data, truncated = traffic._truncate_ws_data("abc", 3, 3)
+        self.assertFalse(truncated)
+        self.assertEqual(data, "abc")
+
+    def test_ws_frame_limits_and_per_connection_quota(self) -> None:
+        cap, emitted = self.make_capture()
+        cap._on_ws_created("sess-ws", {"requestId": "r1", "url": "wss://ws.test/socket"})
+        with mock.patch.object(traffic, "WS_MAX_FRAME_CHARS", 100), mock.patch.object(
+            traffic, "WS_MAX_FRAME_BYTES", 16
+        ), mock.patch.object(traffic, "WS_MAX_CONNECTION_BYTES", 30):
+            cap._on_ws_frame("sess-ws", self.frame("r1", "a" * 50), "received")
+            cap._on_ws_frame("sess-ws", self.frame("r1", "b" * 20), "sent")
+            cap._on_ws_frame("sess-ws", self.frame("r1", "c" * 20), "received")
+            cap._on_ws_frame("sess-ws", self.frame("r1", "d" * 20), "received")
+        self.assertEqual(len(emitted), 2, emitted)
+        self.assertEqual(emitted[0]["data"], "a" * 16)
+        self.assertTrue(emitted[0].get("truncated"))
+        self.assertIsNone(emitted[0].get("bytes_truncated"))
+        self.assertEqual(emitted[0]["url"], "wss://ws.test/socket")
+        self.assertEqual(emitted[1]["data"], "b" * 14)
+        self.assertTrue(emitted[1].get("truncated"))
+        self.assertTrue(emitted[1].get("bytes_truncated"))
+        self.assertEqual(cap._ws_sockets[("sess-ws", "r1")]["total_bytes"], 30)
+
+    def test_ws_small_frames_are_not_marked_truncated(self) -> None:
+        cap, emitted = self.make_capture()
+        cap._on_ws_created("sess-ws", {"requestId": "r1", "url": "wss://ws.test/socket"})
+        cap._on_ws_frame("sess-ws", self.frame("r1", "hello"), "received")
+        cap._on_ws_frame("sess-ws", self.frame("r1", "world"), "sent")
+        self.assertEqual([message["data"] for message in emitted], ["hello", "world"])
+        for message in emitted:
+            self.assertNotIn("truncated", message)
+            self.assertNotIn("bytes_truncated", message)
+
+
 class UploadRegistryTests(unittest.TestCase):
     def test_record_path_and_get_by_basename(self) -> None:
         import tempfile

@@ -15,6 +15,7 @@ import {
   buildReconSyncBody,
   DEFAULT_RECON_BASE_URL,
   formatSkippedInvalid,
+  isReconEmptyScopeConflict,
   normalizeReconProjects,
   normalizeReconSyncResult,
   reconSyncSummary,
@@ -333,10 +334,14 @@ test("recon_base_url normalizes, validates and is whitelisted in config patches"
     title: "配置已保存",
     description: "改动已即时热更新到运行中的会话",
   });
-  assert.equal(
-    configSaveToast({ saved: true, runtime_updated: false }).description,
-    "配置已保存，需重启 oxsy web 后生效",
-  );
+  assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false }), {
+    title: "配置已保存",
+    description: "配置已保存，当前生效值未变化（可能被项目配置或环境变量覆盖）",
+  });
+  assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false, restart_required: ["browser_headless"] }), {
+    title: "配置已保存",
+    description: "配置已保存；以下项需重启 oxsy web 后生效：无头浏览器",
+  });
   assert.match(
     configSaveToast({ saved: true, runtime_updated: true, restart_required: ["browser_headless"] }).description,
     /无头浏览器需重启 oxsy web 后生效/,
@@ -386,6 +391,79 @@ test("recon sync body defaults assets and private IPs to false", () => {
     include_assets: true,
     include_private_ips: false,
   });
+  assert.deepEqual(buildReconSyncBody({ reconProjectId: "r1", mode: "replace", allowEmptyScope: false }), {
+    recon_project_id: "r1",
+    mode: "replace",
+    include_assets: false,
+    include_private_ips: false,
+  });
+  assert.deepEqual(buildReconSyncBody({ reconProjectId: "r1", mode: "replace", allowEmptyScope: true }), {
+    recon_project_id: "r1",
+    mode: "replace",
+    include_assets: false,
+    include_private_ips: false,
+    allow_empty_scope: true,
+  });
+
+  assert.equal(isReconEmptyScopeConflict(new ApiError(409, "empty replace"), "replace"), true);
+  assert.equal(isReconEmptyScopeConflict(new ApiError(409, "empty replace"), "merge"), false);
+  assert.equal(isReconEmptyScopeConflict(new ApiError(400, "bad request"), "replace"), false);
+  assert.equal(isReconEmptyScopeConflict(new Error("conflict"), "replace"), false);
+});
+
+test("recon API resubmits replace with allow_empty_scope: true after confirmation", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: FetchCall[] = [];
+  try {
+    stubFetchQueue(
+      [
+        { status: 409, body: { error: "Recon 项目 scope/资产为空，替换会清空授权范围，已中止" } },
+        {
+          body: {
+            ok: true,
+            recon_project: { id: "r1", name: "Recon A" },
+            mode: "replace",
+            synced: { domains: 0, ips: 0, cidrs: 0 },
+            skipped_invalid: [],
+            skipped_invalid_total: 0,
+            over_limit: [],
+            ip_counts: null,
+            scope: {
+              domains: [],
+              exclude_domains: [],
+              ips: [],
+              cidrs: [],
+              ports: [],
+              allow_ip_direct: false,
+            },
+          },
+        },
+      ],
+      calls,
+    );
+
+    await assert.rejects(
+      () => syncProjectRecon("p1", { reconProjectId: "r1", mode: "replace" }),
+      (error: unknown) => isReconEmptyScopeConflict(error, "replace"),
+    );
+    assert.equal(parseBody(calls[0].init).allow_empty_scope, undefined);
+
+    const result = await syncProjectRecon("p1", {
+      reconProjectId: "r1",
+      mode: "replace",
+      allowEmptyScope: true,
+    });
+    assert.deepEqual(parseBody(calls[1].init), {
+      recon_project_id: "r1",
+      mode: "replace",
+      include_assets: false,
+      include_private_ips: false,
+      allow_empty_scope: true,
+    });
+    assert.deepEqual(result.synced, { domains: 0, ips: 0, cidrs: 0 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("recon_base_url rejects credentials, whitespace/control and query/fragment; trailing slash is not dirty", () => {
@@ -414,14 +492,26 @@ test("recon_base_url rejects credentials, whitespace/control and query/fragment;
   assert.deepEqual(buildConfigPatch(changed, snapshot), { recon_base_url: "http://127.0.0.1:18090/base" });
 });
 
-test("configSaveToast only says restart is required when runtime_updated is false", () => {
+test("configSaveToast only says restart is required when restart_required is non-empty", () => {
   assert.deepEqual(configSaveToast({ saved: true, runtime_updated: true, restart_required: ["recon_base_url"] }), {
     title: "配置已保存",
     description: "改动已即时热更新到运行中的会话",
   });
   assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false }), {
     title: "配置已保存",
-    description: "配置已保存，需重启 oxsy web 后生效",
+    description: "配置已保存，当前生效值未变化（可能被项目配置或环境变量覆盖）",
+  });
+  assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false, restart_required: [] }), {
+    title: "配置已保存",
+    description: "配置已保存，当前生效值未变化（可能被项目配置或环境变量覆盖）",
+  });
+  assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false, restart_required: ["recon_base_url"] }), {
+    title: "配置已保存",
+    description: "配置已保存，当前生效值未变化（可能被项目配置或环境变量覆盖）",
+  });
+  assert.deepEqual(configSaveToast({ saved: true, runtime_updated: false, restart_required: ["browser_headless"] }), {
+    title: "配置已保存",
+    description: "配置已保存；以下项需重启 oxsy web 后生效：无头浏览器",
   });
   assert.match(
     configSaveToast({ saved: true, runtime_updated: true, restart_required: ["browser_headless"] }).description,

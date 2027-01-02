@@ -120,53 +120,138 @@ def is_metadata_ip(value: str) -> bool:
     return False
 
 
-def host_matches(pattern: str, host: str, url: str | None = None) -> bool:
-    """Case-insensitive glob match of a domain rule against a host (or full URL).
+def _url_port(url: str | None) -> int | None:
+    """Return the effective port of an http(s) URL (default 80/443), or None."""
+    if not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        if parsed.port is not None:
+            return parsed.port
+        scheme = (parsed.scheme or "").lower()
+    except ValueError:
+        return None
+    if scheme == "http":
+        return 80
+    if scheme == "https":
+        return 443
+    return None
 
-    * patterns containing ``://`` match the full URL (e.g. ``http://127.0.0.1:*``)
-    * otherwise the pattern matches the hostname via glob (``*.example.com``);
-      a plain hostname such as ``example.com`` also covers its subdomains
+
+def _normalize_pattern_ip(host: str) -> str:
+    host = _normalize_host(host)
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host
+
+
+def _split_pattern_host_port(pattern: str) -> tuple[str, int | None] | None:
+    """Split a domain rule into ``(host_glob, port_or_None)``.
+
+    An explicit ``host:port`` (``127.0.0.1:8080``, ``[::1]:8080``) pins that port; a rule
+    without a port matches any port. Bracketed IPv6 literals are canonicalized so ``[0:0::1]``
+    matches ``::1``. Malformed ports make the rule match nothing (fail closed for allow rules).
     """
-    pat = (pattern or "").strip().lower()
-    if not pat:
-        return False
-    if "://" in pat:
-        return url is not None and fnmatch.fnmatchcase(url.lower(), pat)
-    pat = pat.rstrip(".")
-    normalized = _normalize_host(host)
-    if not normalized:
-        return False
-    if fnmatch.fnmatchcase(normalized, pat):
-        return True
-    if not any(ch in pat for ch in "*?[") and normalized.endswith("." + pat):
-        return True
-    return False
-
-
-def _pattern_host(pattern: str) -> str:
     pat = (pattern or "").strip().lower()
     for prefix in ("http://", "https://"):
         if pat.startswith(prefix):
             pat = pat[len(prefix) :]
             break
     pat = pat.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    if pat.startswith("[") and "]" in pat:
-        return pat[1 : pat.index("]")]
-    if pat.count(":") == 1:
-        pat = pat.split(":", 1)[0]
-    return pat.rstrip(".")
+    if "@" in pat:
+        pat = pat.rsplit("@", 1)[-1]
+    pat = pat.strip()
+    if not pat:
+        return None
+    port: int | None = None
+    if pat.startswith("["):
+        end = pat.find("]")
+        if end == -1:
+            host, after = pat, ""
+        else:
+            host = pat[1:end]
+            after = pat[end + 1 :]
+        if after:
+            if not after.startswith(":"):
+                return None
+            port_text = after[1:].strip()
+            if port_text not in ("", "*"):
+                if not port_text.isdigit():
+                    return None
+                port = int(port_text)
+                if not (0 <= port <= 65535):
+                    return None
+    elif pat.count(":") == 1:
+        host, port_text = pat.split(":", 1)
+        port_text = port_text.strip()
+        if port_text not in ("", "*"):
+            if not port_text.isdigit():
+                return None
+            port = int(port_text)
+            if not (0 <= port <= 65535):
+                return None
+    else:
+        # No port, or a bare IPv6 literal (multiple colons).
+        host = pat
+    host = _normalize_pattern_ip(host)
+    if not host:
+        return None
+    return host, port
 
 
-def is_exact_allow_host(host: str, allow_domains: list[str]) -> bool:
-    """True when ``host`` exactly equals a non-wildcard ``allow_domains`` entry."""
+def host_matches(pattern: str, host: str, url: str | None = None) -> bool:
+    """Case-insensitive glob match of a domain rule against a host (or full URL).
+
+    * patterns containing ``://`` match the full URL (e.g. ``http://127.0.0.1:*``)
+    * otherwise the pattern matches the hostname via glob (``*.example.com``);
+      a plain hostname such as ``example.com`` also covers its subdomains
+    * an explicit port in the pattern (``127.0.0.1:8080``, ``[::1]:8080``) requires the
+      URL's effective port to equal it; port-less patterns match all ports
+    """
+    pat = (pattern or "").strip().lower()
+    if not pat:
+        return False
+    if "://" in pat:
+        return url is not None and fnmatch.fnmatchcase(url.lower(), pat)
+    normalized = _normalize_host(host)
+    if not normalized:
+        return False
+    parsed = _split_pattern_host_port(pat)
+    if parsed is None:
+        return False
+    pat_host, pat_port = parsed
+    if pat_port is not None and _url_port(url) != pat_port:
+        return False
+    if fnmatch.fnmatchcase(normalized, pat_host):
+        return True
+    if not any(ch in pat_host for ch in "*?[") and normalized.endswith("." + pat_host):
+        return True
+    return False
+
+
+def is_exact_allow_host(host: str, allow_domains: list[str], port: int | None = None) -> bool:
+    """True when ``host`` (and optional ``port``) exactly equals a non-wildcard entry.
+
+    A port-qualified entry only exempts that port (so it cannot widen the ``block_private``
+    exemption to other ports); a port-less entry matches every port.
+    """
     normalized = _normalize_host(host)
     if not normalized:
         return False
     for pattern in allow_domains or []:
         pat = (pattern or "").strip()
-        if not pat or "*" in pat or "?" in pat or "[" in pat:
+        if not pat or "*" in pat or "?" in pat:
             continue
-        if _pattern_host(pat) == normalized:
+        parsed = _split_pattern_host_port(pat)
+        if parsed is None:
+            continue
+        pat_host, pat_port = parsed
+        if "[" in pat_host or "]" in pat_host:
+            continue
+        if pat_port is not None and pat_port != port:
+            continue
+        if pat_host == normalized:
             return True
     return False
 
@@ -615,7 +700,7 @@ class DomainPolicy:
         allowed = self._allowed(raw, host)
         if self.allow_domains and not allowed:
             raise UrlBlockedError(f"host '{host}' is not in allow_domains")
-        exact_allowed = is_exact_allow_host(host, self.allow_domains)
+        exact_allowed = is_exact_allow_host(host, self.allow_domains, _url_port(raw))
         # Cloud metadata is always blocked unless allow_metadata is explicitly enabled;
         # an exact allow_domains entry never opens metadata.
         if not self.allow_metadata:
@@ -645,7 +730,7 @@ class DomainPolicy:
             host = _normalize_host(urlparse(raw).hostname or "")
         except ValueError as exc:
             raise UrlBlockedError(f"invalid URL: {exc}") from exc
-        exact_allowed = is_exact_allow_host(host, self.allow_domains)
+        exact_allowed = is_exact_allow_host(host, self.allow_domains, _url_port(raw))
         need_dns = _parse_ip(host) is None and (
             (self.block_private and not exact_allowed) or not self.allow_metadata
         )

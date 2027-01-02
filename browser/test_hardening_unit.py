@@ -730,6 +730,39 @@ class StartThreadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("find_chromium", called)
 
 
+class ExternalCdpPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_rejects_external_cdp_when_policy_needs_dns_pinning(self) -> None:
+        for params in (
+            {"cdp_url": "ws://127.0.0.1:1/devtools/browser/x", "block_private": True},
+            {
+                "cdp_url": "ws://127.0.0.1:1/devtools/browser/x",
+                "scope": {"domains": ["good.test"]},
+            },
+        ):
+            sidecar = Sidecar(lambda _obj: None)
+            with self.assertRaises(RpcError) as ctx:
+                await sidecar._start(params)
+            message = str(ctx.exception)
+            self.assertIn("external cdp_url", message)
+            self.assertIn("block_private/scope", message)
+
+    async def test_set_policy_rejects_enforced_policy_for_external_cdp(self) -> None:
+        sidecar = Sidecar(lambda _obj: None)
+        sidecar._engine = SimpleNamespace(started=True)
+        sidecar._external = True
+        for params in (
+            {"block_private": True},
+            {"scope": {"domains": ["good.test"]}},
+        ):
+            with self.assertRaises(RpcError) as ctx:
+                await sidecar._set_policy(params)
+            self.assertIn("external CDP", str(ctx.exception))
+        self.assertIsNone(sidecar._policy)
+        # A no-pinning policy remains accepted for external CDP.
+        result = await sidecar._set_policy({"block_private": False, "allow_metadata": False})
+        self.assertTrue(result["ok"])
+
+
 class NavigateImmediatePolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_navigate_runs_immediate_policy_check_after_page_navigate(self) -> None:
         with tempfile.TemporaryDirectory() as td:

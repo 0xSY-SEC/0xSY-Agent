@@ -9,6 +9,7 @@ import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { PageContainer, PageHeader } from "@/components/page-chrome";
 import { ConfigForm } from "@/components/settings/config-form";
 import { ProjectEnvSettingsPanel } from "@/components/settings/project-env-panel";
+import { confirmSettingsTabSwitch, type SettingsTab } from "@/components/settings/settings-tabs";
 import { THEME_OPTIONS } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -87,38 +88,57 @@ export function SettingsPage() {
   const [loadingConfig, setLoadingConfig] = React.useState(true);
   const [configError, setConfigError] = React.useState<{ status: number; message: string } | null>(null);
   const [formDirty, setFormDirty] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<"general" | "env">("general");
+  const [activeTab, setActiveTab] = React.useState<SettingsTab>("general");
+  const activeTabRef = React.useRef<SettingsTab>("general");
+  const formDirtyRef = React.useRef(false);
+  activeTabRef.current = activeTab;
+  formDirtyRef.current = formDirty;
 
   React.useEffect(() => {
     setMounted(true);
   }, []);
 
-  // Deep link `#project-env` opens 「项目环境」.
-  React.useEffect(() => {
-    const syncHash = () => {
-      const hash = window.location.hash.trim().toLowerCase();
-      if (hash === "#project-env" || hash === "#env") {
-        setActiveTab("env");
-      }
-    };
-    syncHash();
-    window.addEventListener("hashchange", syncHash);
-    return () => window.removeEventListener("hashchange", syncHash);
-  }, []);
-
-  const selectSettingsTab = React.useCallback((next: "general" | "env") => {
+  const selectSettingsTab = React.useCallback((next: SettingsTab) => {
+    const currentTab = activeTabRef.current;
+    const confirm = (message: string) => (typeof window !== "undefined" ? window.confirm(message) : false);
+    if (!confirmSettingsTabSwitch(currentTab, next, formDirtyRef.current, confirm)) {
+      return;
+    }
+    if (currentTab === "general" && next !== "general") {
+      // The user confirmed discarding the ConfigForm draft before it unmounts.
+      formDirtyRef.current = false;
+      setFormDirty(false);
+    }
+    activeTabRef.current = next;
     setActiveTab(next);
     if (typeof window !== "undefined") {
       const hash = window.location.hash.toLowerCase();
       if (hash === "#project-env" || hash === "#env") {
         try {
-          window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`);
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${window.location.pathname}${window.location.search}`,
+          );
         } catch {
           // History API unavailable — ignore.
         }
       }
     }
   }, []);
+
+  // Deep link `#project-env` opens 「项目环境」 (confirmed first while edits are unsaved).
+  React.useEffect(() => {
+    const syncHash = () => {
+      const hash = window.location.hash.trim().toLowerCase();
+      if (hash === "#project-env" || hash === "#env") {
+        selectSettingsTab("env");
+      }
+    };
+    syncHash();
+    window.addEventListener("hashchange", syncHash);
+    return () => window.removeEventListener("hashchange", syncHash);
+  }, [selectSettingsTab]);
 
   const loadConfig = React.useCallback(async () => {
     setLoadingConfig(true);

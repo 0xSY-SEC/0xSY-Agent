@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 export function RestartBadge() {
   return (
     <span
-      className="inline-flex h-control-xs items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-2xs leading-none font-normal text-amber-700 dark:text-amber-300"
+      className="inline-flex h-control-xs items-center rounded-xs border border-amber-500/40 bg-amber-500/10 px-2 text-2xs leading-none font-normal text-amber-700 dark:text-amber-300"
       title="保存后需重启 oxsy web 才能生效"
     >
       需重启
@@ -50,12 +50,14 @@ export function NumberInputField({
   const describedBy = error ? errorId : hint ? hintId : undefined;
   return (
     <div className="min-w-0 space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div
+        className="flex flex-wrap items-center justify-between gap-2"
+        title={monoFieldName ? `配置项：${monoFieldName}` : undefined}
+      >
         <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor={id}>{label}</Label>
           {restartRequired ? <RestartBadge /> : null}
         </div>
-        {monoFieldName ? <span className="font-mono text-2xs text-muted-foreground/80">{monoFieldName}</span> : null}
       </div>
       <Input
         id={id}

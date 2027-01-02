@@ -1,7 +1,7 @@
 "use client";
 
 import { Loader2, Paperclip } from "lucide-react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
@@ -13,7 +13,7 @@ import { ClearOutputSchemaDialog, EditResendDialog } from "@/components/chat/cha
 import { ChatEmpty } from "@/components/chat/chat-empty";
 import { ChatFilesPanel } from "@/components/chat/chat-files-panel";
 import { ChatHeaderBar } from "@/components/chat/chat-header-bar";
-import { LONG_THINKING_NOTICE_SECONDS } from "@/components/chat/chat-page-helpers";
+import { LONG_THINKING_NOTICE_SECONDS, resolveSessionModeRedirect } from "@/components/chat/chat-page-helpers";
 import {
   ChatLoadError,
   ChatReconnectingBanner,
@@ -70,7 +70,8 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export function ChatPage() {
+export function ChatPage({ commander = false }: { commander?: boolean } = {}) {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const paramSession = searchParams.get("session");
   const {
@@ -102,6 +103,8 @@ export function ChatPage() {
   const [detailTitle, setDetailTitle] = React.useState("");
   /** Session detail's engagement mode (from GET /api/sessions/{id}); null while unknown. */
   const [detailEngagementMode, setDetailEngagementMode] = React.useState<string | null>(null);
+  /** Session detail's commander flag (from GET /api/sessions/{id}); null while unknown/loading. */
+  const [detailCommander, setDetailCommander] = React.useState<boolean | null>(null);
   /** Effective working directory of the active session (from GET /api/sessions/{id}). */
   const [detailCwd, setDetailCwd] = React.useState("");
   const [detailOutputSchema, setDetailOutputSchema] = React.useState<Record<string, unknown> | boolean | null>(null);
@@ -190,12 +193,47 @@ export function ChatPage() {
     [activeId, sessions],
   );
   /**
+   * Backend-reported session mode: the loaded detail first, then the project session list
+   * summary. `undefined` while loading or for drafts; the route prop is only the fallback
+   * until the backend answers, so the badge/panels can never contradict the session meta.
+   */
+  const activeSessionCommander = activeId
+    ? detailCommander !== null
+      ? detailCommander
+      : typeof activeSession?.commander === "boolean"
+        ? activeSession.commander
+        : undefined
+    : undefined;
+  /** Effective UI mode: backend session mode wins over the route prop; drafts use the route. */
+  const effectiveCommander = typeof activeSessionCommander === "boolean" ? activeSessionCommander : commander;
+  /**
    * Session's owning project: summary/detail project first, else the loader's scoped project.
    * An active session whose project is still unknown must not borrow an unrelated active project
    * (that would be rejected with 403); drafts use the active project directly.
    */
   const activeSessionProjectId =
     activeSession?.project_id ?? activeSessionProjectRef.current ?? (activeId ? null : activeProjectId) ?? null;
+
+  /** Last route redirect issued for a session-mode mismatch (guards duplicate/looping replace). */
+  const modeRedirectRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!activeId || loadingSession || loadError) return;
+    const sessionCommander = detailCommander ?? activeSession?.commander;
+    if (typeof sessionCommander !== "boolean") return;
+    if (typeof window === "undefined") return;
+    const target = resolveSessionModeRedirect({
+      routeCommander: commander,
+      sessionCommander,
+      href: window.location.href,
+    });
+    if (!target) {
+      modeRedirectRef.current = null;
+      return;
+    }
+    if (modeRedirectRef.current === target) return;
+    modeRedirectRef.current = target;
+    router.replace(target);
+  }, [activeId, loadingSession, loadError, detailCommander, activeSession?.commander, commander, router]);
 
   const {
     setPendingPermissions,
@@ -230,7 +268,7 @@ export function ChatPage() {
     entries: trafficEntries,
     connState: trafficConnState,
     error: trafficListError,
-  } = useChatTraffic(trafficOpen, chatTrafficStreamScope);
+  } = useChatTraffic(!effectiveCommander && trafficOpen, effectiveCommander ? null : chatTrafficStreamScope);
   const isDesktopSplit = useDesktopSplit();
   const modelContextWindow = useModelContextWindow(selectedModel);
 
@@ -484,6 +522,7 @@ export function ChatPage() {
     setEventsGen,
     setDetailTitle,
     setDetailEngagementMode,
+    setDetailCommander,
     setDetailCwd,
     setPendingClearOutputSchema,
     setClearOutputSchemaDialogOpen,
@@ -623,6 +662,7 @@ export function ChatPage() {
     modelExplicit,
     effortExplicit,
     engagementMode,
+    commander: effectiveCommander,
   });
 
   const { handleContinue, handleCancelAutoContinue } = useChatAutoContinue({
@@ -722,8 +762,12 @@ export function ChatPage() {
   }, [detailOutputSchema]);
 
   React.useEffect(() => {
-    document.title = activeId ? `${title} · 0xSY Agent` : "对话 · 0xSY Agent";
-  }, [activeId, title]);
+    document.title = activeId
+      ? `${title} · 0xSY Agent`
+      : effectiveCommander
+        ? "指挥 · 0xSY Agent"
+        : "对话 · 0xSY Agent";
+  }, [activeId, title, effectiveCommander]);
 
   const usage = run.usage;
   const hasUsage = Boolean(
@@ -798,6 +842,7 @@ export function ChatPage() {
     items: run.items,
     sessionBrowserProjectId: activeSession?.project_id ?? activeProjectId,
     browserViewOpen,
+    enabled: !effectiveCommander,
   });
 
   const {
@@ -813,7 +858,7 @@ export function ChatPage() {
     resetSidePanelWidth,
   } = useChatSidePanel();
 
-  const chatSideTabsBar = (
+  const chatSideTabsBar = effectiveCommander ? null : (
     <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2" data-testid="chat-side-tabs">
       <Button
         type="button"
@@ -920,6 +965,7 @@ export function ChatPage() {
       ) : null}
       {meta ? (
         <ChatHeaderBar
+          commander={effectiveCommander}
           activeProject={activeProject}
           effectiveCwd={effectiveCwd}
           scopeBadge={scopeBadge}
@@ -971,6 +1017,7 @@ export function ChatPage() {
                 />
               ) : !hasItems ? (
                 <ChatEmpty
+                  commander={effectiveCommander}
                   onPick={(prompt) => void send(prompt)}
                   disabled={running || posting || !canChat}
                   project={activeProject}
@@ -1061,7 +1108,7 @@ export function ChatPage() {
           </div>
         </div>
 
-        {trafficOpen && isDesktopSplit ? (
+        {!effectiveCommander && trafficOpen && isDesktopSplit ? (
           <>
             {/* biome-ignore lint/a11y/useSemanticElements: interactive window splitter carries aria-valuemin/max/now, not a thematic <hr> */}
             <div
@@ -1106,7 +1153,7 @@ export function ChatPage() {
         ) : null}
       </div>
 
-      {!isDesktopSplit ? (
+      {!effectiveCommander && !isDesktopSplit ? (
         <Sheet open={trafficOpen} onOpenChange={setTrafficOpen}>
           <SheetContent
             side="right"
@@ -1157,13 +1204,17 @@ export function ChatPage() {
         }}
       />
 
-      <BrowserViewSheet
-        open={browserViewOpen}
-        onOpenChange={setBrowserViewOpen}
-        sessionId={activeId}
-        projectId={activeSessionProjectId}
-      />
-      <SitemapWorkbench sessionId={activeId} />
+      {!effectiveCommander ? (
+        <>
+          <BrowserViewSheet
+            open={browserViewOpen}
+            onOpenChange={setBrowserViewOpen}
+            sessionId={activeId}
+            projectId={activeSessionProjectId}
+          />
+          <SitemapWorkbench sessionId={activeId} />
+        </>
+      ) : null}
     </div>
   );
 }

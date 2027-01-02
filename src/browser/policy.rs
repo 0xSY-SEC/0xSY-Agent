@@ -3,7 +3,9 @@
 //! Rules (`src/config.rs` settings + `OXSY_BROWSER_*` env):
 //! * Only `http://` and `https://` schemes are allowed (`about:blank` is also allowed internally).
 //! * `block_domains` globs win over everything (checked first). When `allow_domains` is non-empty,
-//!   the host must match at least one allow glob.
+//!   the host must match at least one allow glob. Patterns may carry an explicit port
+//!   (`127.0.0.1:8080`, `[::1]:8080`) which then only matches that port; port-less patterns
+//!   match every port.
 //! * Cloud metadata (`169.254.0.0/16` link-local and `metadata.google.internal`) is **always**
 //!   blocked — even when `block_private == false` and even when a host is listed in
 //!   `allow_domains` — unless `allow_metadata` is explicitly enabled.
@@ -147,35 +149,101 @@ fn glob_match(text: &str, pattern: &str) -> bool {
     }
 }
 
-fn normalize_pattern_host(pattern: &str) -> String {
+/// An allow/block pattern split into `(host_glob, port_constraint)`.
+///
+/// An explicit `host:port` entry (`127.0.0.1:8080`, `[::1]:8080`) only matches the URL's
+/// resolved port; a pattern without a port keeps matching every port. IPv6 brackets are
+/// stripped and the host is canonicalized like URL hosts (`[0:0::1]` -> `::1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DomainPattern {
+    host: String,
+    port: Option<u16>,
+}
+
+/// Parse the port suffix of a domain pattern: empty / `*` means "any port", a valid `u16`
+/// pins that port, and anything else makes the whole pattern unusable (never matches).
+fn parse_pattern_port(raw: &str) -> Option<Option<u16>> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "*" {
+        return Some(None);
+    }
+    if !raw.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().map(Some)
+}
+
+fn canonicalize_pattern_host(host: &str) -> String {
+    let host = normalize_host(host);
+    match IpAddr::from_str(&host) {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => v6.to_string(),
+        Err(_) => host,
+    }
+}
+
+fn parse_domain_pattern(pattern: &str) -> Option<DomainPattern> {
     let p = pattern.trim().to_ascii_lowercase();
     let p = p.strip_prefix("http://").or_else(|| p.strip_prefix("https://")).unwrap_or(&p);
     let p = p.split(['/', '?', '#']).next().unwrap_or(p);
-    if let Some(rest) = p.strip_prefix('[') {
+    let p = p.rsplit_once('@').map(|(_, host)| host).unwrap_or(p).trim();
+    if p.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = p.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
-            return rest[..end].to_string();
+            let host = &rest[..end];
+            let after = &rest[end + 1..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                parse_pattern_port(port_str)?
+            } else {
+                return None;
+            };
+            (host.to_string(), port)
+        } else {
+            (p.to_string(), None)
         }
+    } else if p.matches(':').count() == 1 {
+        let (host, port_str) = p.split_once(':')?;
+        (host.to_string(), parse_pattern_port(port_str)?)
+    } else {
+        // No port, or a bare IPv6 literal (multiple colons).
+        (p.to_string(), None)
+    };
+    let host = canonicalize_pattern_host(&host);
+    if host.is_empty() {
+        return None;
     }
-    if p.matches(':').count() == 1 {
-        return p.split(':').next().unwrap_or(p).trim_end_matches('.').to_string();
-    }
-    p.trim_end_matches('.').to_string()
+    Some(DomainPattern { host, port })
 }
 
-/// Whether `host` explicitly appears (no `*` wildcards) in `allow_domains`.
-pub fn is_exact_allow_host(host: &str, allow_domains: &[String]) -> bool {
+/// Whether `host` explicitly appears (no `*` wildcards) in `allow_domains` for `port`.
+///
+/// A port-qualified entry (`10.0.0.5:8080`) is only an exact match for that port; it never
+/// exempts other ports from `block_private`.
+pub fn is_exact_allow_host(host: &str, port: u16, allow_domains: &[String]) -> bool {
     let host = normalize_host(host);
     allow_domains.iter().any(|p| {
         let p = p.trim();
-        !p.contains('*') && normalize_pattern_host(p) == host
+        if p.contains('*') {
+            return false;
+        }
+        let Some(parsed) = parse_domain_pattern(p) else { return false };
+        parsed.host == host && parsed.port.is_none_or(|pattern_port| pattern_port == port)
     })
 }
 
-fn matches_any_glob(host: &str, patterns: &[String]) -> bool {
+fn matches_any_glob(host: &str, port: u16, patterns: &[String]) -> bool {
     let host = normalize_host(host);
     patterns.iter().any(|p| {
         let p = p.trim();
-        glob_match(&host, &normalize_pattern_host(p))
+        let Some(parsed) = parse_domain_pattern(p) else { return false };
+        if parsed.port.is_some_and(|pattern_port| pattern_port != port) {
+            return false;
+        }
+        glob_match(&host, &parsed.host)
     })
 }
 
@@ -288,14 +356,14 @@ pub fn check_url_policy(url: &str, cfg: &BrowserPolicyConfig) -> Result<(), Stri
     }
     let parts = parse_url_parts(trimmed)?;
     let host_lower = normalize_host(&parts.host);
-    let exact_allowed = is_exact_allow_host(&host_lower, &cfg.allow_domains);
+    let exact_allowed = is_exact_allow_host(&host_lower, parts.port, &cfg.allow_domains);
     let metadata_allowed = cfg.allow_metadata;
 
     // Denylist first (wins even if allowlist also matches).
-    if !cfg.block_domains.is_empty() && matches_any_glob(&host_lower, &cfg.block_domains) {
+    if !cfg.block_domains.is_empty() && matches_any_glob(&host_lower, parts.port, &cfg.block_domains) {
         return Err(format!("host `{host_lower}` is blocked by browser_block_domains"));
     }
-    if !cfg.allow_domains.is_empty() && !matches_any_glob(&host_lower, &cfg.allow_domains) {
+    if !cfg.allow_domains.is_empty() && !matches_any_glob(&host_lower, parts.port, &cfg.allow_domains) {
         return Err(format!(
             "host `{host_lower}` is not in browser_allow_domains allowlist"
         ));
@@ -338,7 +406,7 @@ pub async fn resolve_url_policy_async(
     check_url_policy(trimmed, cfg)?;
     let parts = parse_url_parts(trimmed)?;
     let host_lower = normalize_host(&parts.host);
-    let exact_allowed = is_exact_allow_host(&host_lower, &cfg.allow_domains);
+    let exact_allowed = is_exact_allow_host(&host_lower, parts.port, &cfg.allow_domains);
     let metadata_allowed = cfg.allow_metadata;
     if let Ok(ip) = IpAddr::from_str(&host_lower) {
         return Ok(vec![SocketAddr::new(ip, parts.port)]);
@@ -663,6 +731,68 @@ mod tests {
             canonicalize_url("http://127.0.0.1:8080").unwrap(),
             "http://127.0.0.1:8080/"
         );
+    }
+
+    #[test]
+    fn host_port_patterns_restrict_matching_port() {
+        let cfg = BrowserPolicyConfig {
+            allow_domains: vec!["127.0.0.1:8080".into(), "[::1]:8080".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://127.0.0.1:8080/x", &cfg).is_ok());
+        assert!(check_url_policy("https://127.0.0.1:8080/", &cfg).is_ok());
+        assert!(check_url_policy("http://127.0.0.1/", &cfg).is_err(), "default port 80 must not match :8080");
+        assert!(check_url_policy("http://127.0.0.1:6379/", &cfg).is_err(), "other ports stay blocked");
+        assert!(check_url_policy("http://[::1]:8080/", &cfg).is_ok());
+        assert!(check_url_policy("http://[::1]:6379/", &cfg).is_err());
+        assert!(is_exact_allow_host("127.0.0.1", 8080, &cfg.allow_domains));
+        assert!(!is_exact_allow_host("127.0.0.1", 6379, &cfg.allow_domains));
+        assert!(is_exact_allow_host("::1", 8080, &cfg.allow_domains));
+
+        // A port-qualified allowance never widens block_private exemption to other ports.
+        let port_exempt = BrowserPolicyConfig {
+            allow_domains: vec!["10.0.0.5:8080".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://10.0.0.5:8080/", &port_exempt).is_ok());
+        assert!(check_url_policy("http://10.0.0.5:6379/", &port_exempt).is_err());
+
+        // block_domains with an explicit port only blocks that port.
+        let blocked = BrowserPolicyConfig {
+            block_domains: vec!["evil.com:8080".into(), "[::1]:9000".into()],
+            block_private: false,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://evil.com:8080/x", &blocked).is_err());
+        assert!(check_url_policy("http://evil.com:9090/x", &blocked).is_ok());
+        assert!(check_url_policy("http://[::1]:9000/", &blocked).is_err());
+        assert!(check_url_policy("http://[::1]:9001/", &blocked).is_ok());
+
+        // Port-less patterns keep matching every port.
+        let any_port = BrowserPolicyConfig {
+            allow_domains: vec!["127.0.0.1".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://127.0.0.1:6379/", &any_port).is_ok());
+        assert!(check_url_policy("http://127.0.0.1:8080/", &any_port).is_ok());
+    }
+
+    #[tokio::test]
+    async fn host_port_patterns_pin_validated_port() {
+        let cfg = BrowserPolicyConfig {
+            allow_domains: vec!["127.0.0.1:8080".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        let addrs = resolve_url_for_connect_async("https://127.0.0.1:8080/", &cfg)
+            .await
+            .unwrap();
+        assert_eq!(addrs.len(), 1);
+        assert_eq!(addrs[0].port(), 8080);
+        assert!(resolve_url_for_connect_async("http://127.0.0.1:6379/", &cfg).await.is_err());
     }
 
     #[tokio::test]

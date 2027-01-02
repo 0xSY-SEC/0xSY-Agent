@@ -91,6 +91,10 @@ pub struct SessionMeta {
     /// from the configured default so switching back to the default stays dynamic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether this session's main agent runs in 「指挥」(commander) mode: conversational
+    /// master controller that dispatches 0xSY Recon tasks and pentest subagents.
+    #[serde(default)]
+    pub commander: bool,
 }
 
 fn deserialize_engagement_mode_lenient<'de, D>(deserializer: D) -> Result<EngagementMode, D::Error>
@@ -122,6 +126,7 @@ impl Default for SessionMeta {
             engagement_mode: EngagementMode::RedTeam,
             scope: None,
             model: None,
+            commander: false,
         }
     }
 }
@@ -147,6 +152,7 @@ impl SessionMeta {
             engagement_mode: EngagementMode::RedTeam,
             scope: None,
             model: None,
+            commander: false,
         }
     }
 
@@ -163,6 +169,12 @@ impl SessionMeta {
     }
 
     /// Attach the engagement workflow mode (builder style).
+    /// Mark this session as a 「指挥」 commander session (builder style).
+    pub fn with_commander(mut self, commander: bool) -> Self {
+        self.commander = commander;
+        self
+    }
+
     pub fn with_engagement_mode(mut self, engagement_mode: EngagementMode) -> Self {
         self.engagement_mode = engagement_mode;
         self
@@ -279,6 +291,7 @@ pub fn load_or_derive(
         engagement_mode: EngagementMode::RedTeam,
         scope: None,
         model: None,
+        commander: false,
     }
 }
 

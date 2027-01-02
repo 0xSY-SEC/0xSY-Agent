@@ -41,11 +41,12 @@ const EXTRA_MODELS_KEY: &str = "llm_fallback_models";
 
 /// Serializes read-modify-write updates of the user settings file so concurrent `PUT /api/config`
 /// requests cannot lose each other's keys.
-static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Serializes whole `PUT /api/config` transactions (validate → probe provider → hot reload →
-/// write disk) so two concurrent patches cannot interleave validation and persistence.
-static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes read-modify-write transactions on `<OXSY_HOME>/settings.json` across modules
+/// (`PUT /api/config` and MCP server management) so concurrent writers cannot interleave
+/// validation/persistence or lose each other's updates.
+pub(crate) static SETTINGS_JSON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
@@ -516,41 +517,18 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
                 }
             }
             "hooks" => {
+                // Replace the layer's hook set rather than unioning into the previous runtime
+                // snapshot: removing a hook in settings (or PUTting an empty list) must revoke
+                // it on hot reload. Multi-layer accumulation is handled by `Config::resolve`.
                 if let Ok(hooks) = serde_json::from_value::<HookSettings>(value.clone()) {
-                    for hook in hooks.pre_tool_use {
-                        if !base.hooks.pre_tool_use.contains(&hook) {
-                            base.hooks.pre_tool_use.push(hook);
-                        }
-                    }
-                    for hook in hooks.post_tool_use {
-                        if !base.hooks.post_tool_use.contains(&hook) {
-                            base.hooks.post_tool_use.push(hook);
-                        }
-                    }
-                    for hook in hooks.post_tool_use_failure {
-                        if !base.hooks.post_tool_use_failure.contains(&hook) {
-                            base.hooks.post_tool_use_failure.push(hook);
-                        }
-                    }
+                    base.hooks = hooks;
                 }
             }
             "permissions" => {
+                // Replace the layer's permission rules for the same reason (empty lists must
+                // be able to clear previously active rules on hot reload).
                 if let Ok(permissions) = serde_json::from_value::<PermissionSettings>(value.clone()) {
-                    for rule in permissions.allow {
-                        if !base.permissions.allow.contains(&rule) {
-                            base.permissions.allow.push(rule);
-                        }
-                    }
-                    for rule in permissions.ask {
-                        if !base.permissions.ask.contains(&rule) {
-                            base.permissions.ask.push(rule);
-                        }
-                    }
-                    for rule in permissions.deny {
-                        if !base.permissions.deny.contains(&rule) {
-                            base.permissions.deny.push(rule);
-                        }
-                    }
+                    base.permissions = permissions;
                 }
             }
             "risk_gate" => {
@@ -696,7 +674,7 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
 }
 
 /// File name shown in user-facing errors (never the full server path).
-fn settings_file_name(path: &Path) -> String {
+pub(crate) fn settings_file_name(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
@@ -1018,6 +996,10 @@ where
     // Always take the fully resolved gate (layers + environment; removing the block restores
     // defaults immediately instead of leaving the previous runtime snapshot in place).
     cfg.risk_gate = resolved.risk_gate;
+    // Hooks and permission rules also come from the freshly resolved layers (user + project
+    // accumulation), never from the stale previous runtime snapshot.
+    cfg.hooks = resolved.hooks;
+    cfg.permissions = resolved.permissions;
     cfg.cwd = base.cwd.clone();
     cfg.validate_effective()
         .map_err(|err| format!(
@@ -1051,6 +1033,12 @@ fn strip_openai_prefix(value: &str) -> &str {
     trimmed.strip_prefix("openai/").unwrap_or(trimmed)
 }
 
+fn model_matches(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    a == b || strip_openai_prefix(a) == strip_openai_prefix(b)
+}
+
 fn model_allowed(catalog: &[ModelCatalogEntry], cfg: &Config, model: &str) -> bool {
     if catalog.is_empty() {
         return true;
@@ -1060,15 +1048,14 @@ fn model_allowed(catalog: &[ModelCatalogEntry], cfg: &Config, model: &str) -> bo
         return false;
     }
     let key = strip_openai_prefix(model);
-    if model == cfg.model || key == strip_openai_prefix(&cfg.model) {
-        return true;
-    }
+    // `cfg` is the candidate effective configuration: its fallback list reflects this patch
+    // (including fallback entries added or removed in the same PUT). The currently configured
+    // model is checked by the caller against the pre-patch effective config, because the
+    // candidate's `model` already equals the requested model and must not bypass the whitelist.
     if cfg
         .llm_fallback_models
         .iter()
-        .any(|candidate| {
-            candidate.trim() == model || strip_openai_prefix(candidate) == key
-        })
+        .any(|candidate| model_matches(candidate, model))
     {
         return true;
     }
@@ -1218,7 +1205,7 @@ async fn put_config(
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
-    let _put_guard = PUT_CONFIG_LOCK.lock().await;
+    let _put_guard = SETTINGS_JSON_LOCK.lock().await;
     let before = state.config_snapshot();
     // Effective configuration before this patch (project/env layers may override user settings).
     let before_effective = effective_config(&before, &settings_path);
@@ -1256,8 +1243,13 @@ async fn put_config(
     // removes its override). `candidate.model_limits` stays override-only; catalog metadata
     // is layered underneath at runtime by `WebState::effective_model_limits_for`.
     if let Some(model) = clean.get("model").and_then(Value::as_str) {
-        let allowed_cfg = before_effective_cfg.as_ref().unwrap_or(&before);
-        if !model_allowed(&state.models, allowed_cfg, model) {
+        let current_model = before_effective_cfg
+            .as_ref()
+            .map(|cfg| cfg.model.as_str())
+            .unwrap_or(before.model.as_str());
+        if !model_matches(current_model, model)
+            && !model_allowed(&state.models, &candidate, model)
+        {
             return json_error(StatusCode::BAD_REQUEST, format!("unknown model `{model}`"));
         }
     }
@@ -2234,6 +2226,145 @@ mod tests {
         assert_eq!(snapshot.max_result_size_chars, 18_000);
         assert_eq!(snapshot.hooks.pre_tool_use.len(), 1);
         assert_eq!(snapshot.permissions.deny, vec!["write(*)".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn put_config_replaces_hooks_and_permissions_so_removals_hot_reload() {
+        let _reset_gate = RiskGateDefaultGuard::new();
+        let dir = TempDir::new("cfg-hooks-replace");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+
+        let initial = json!({
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "bash", "command": "echo one"},
+                    {"matcher": "read", "command": "echo two"}
+                ]
+            },
+            "permissions": {
+                "allow": ["read"],
+                "ask": ["write(*)"],
+                "deny": ["bash(rm *)", "write(*)"]
+            }
+        });
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&initial).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(v["permissions"]["deny"], json!(["bash(rm *)", "write(*)"]));
+        {
+            let snapshot = state.config_snapshot();
+            assert_eq!(snapshot.hooks.pre_tool_use.len(), 2);
+            assert_eq!(snapshot.permissions.deny.len(), 2);
+        }
+
+        // Replacing with fewer entries must drop the removed hook/rule (not union with old).
+        let reduced = json!({
+            "hooks": {"PreToolUse": [{"matcher": "bash", "command": "echo keep"}]},
+            "permissions": {"allow": [], "ask": [], "deny": ["write(*)"]}
+        });
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&reduced).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(v["permissions"]["deny"], json!(["write(*)"]));
+        {
+            let snapshot = state.config_snapshot();
+            assert_eq!(snapshot.hooks.pre_tool_use.len(), 1);
+            assert_eq!(snapshot.hooks.pre_tool_use[0].command, "echo keep");
+            assert_eq!(snapshot.permissions.deny, vec!["write(*)".to_string()]);
+            assert!(snapshot.permissions.allow.is_empty());
+            assert!(snapshot.permissions.ask.is_empty());
+        }
+
+        // Empty lists clear all hooks/permission rules on hot reload and GET.
+        let cleared = json!({
+            "hooks": {"PreToolUse": [], "PostToolUse": [], "PostToolUseFailure": []},
+            "permissions": {"allow": [], "ask": [], "deny": []}
+        });
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&cleared).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["hooks"]["PreToolUse"], json!([]));
+        assert_eq!(v["permissions"]["deny"], json!([]));
+        let snapshot = state.config_snapshot();
+        assert!(snapshot.hooks.is_empty(), "{:?}", snapshot.hooks);
+        assert!(snapshot.permissions.allow.is_empty());
+        assert!(snapshot.permissions.ask.is_empty());
+        assert!(snapshot.permissions.deny.is_empty());
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{gv}");
+        assert_eq!(gv["hooks"]["PreToolUse"], json!([]));
+        assert_eq!(gv["permissions"]["deny"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn put_config_model_validation_uses_candidate_fallbacks() {
+        let _reset_gate = RiskGateDefaultGuard::new();
+        let dir = TempDir::new("cfg-model-candidate");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let state = Arc::new(
+            WebState::new(
+                base_config(&dir),
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_models(vec![model_entry("catalog/model-a")]),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+
+        // Adding the model to fallbacks in the same patch makes it acceptable.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model":"new-only","llm_fallback_models":["new-only","removed-soon"]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model"], "new-only");
+        assert_eq!(state.config_snapshot().model, "new-only");
+
+        // Removing `removed-soon` from fallbacks while selecting it as the model must be
+        // rejected (it is not in the catalog and no longer in the candidate's fallbacks).
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model":"removed-soon","llm_fallback_models":[]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("unknown model"), "{v}");
+        assert_eq!(state.config_snapshot().model, "new-only");
+
+        // Keeping it in fallbacks in the same patch remains acceptable.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model":"removed-soon","llm_fallback_models":["removed-soon"]}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
     }
 
     #[tokio::test]

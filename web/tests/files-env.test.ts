@@ -1,6 +1,7 @@
 // File panel APIs/helpers + project container environment APIs/normalizers.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mapBackendConfigErrorToFields } from "@/components/settings/draft";
 import {
   createProject,
   getProjectEnv,
@@ -16,6 +17,7 @@ import {
   normalizeProjectEnvBuildTask,
   normalizeProjectEnvRuntimeStatus,
   startProjectEnvBuild,
+  validateProjectEnvImage,
 } from "@/lib/config";
 import { normalizeAppConfig, sanitizeConfigPatch } from "@/lib/config-api";
 import {
@@ -511,4 +513,21 @@ test("project env config fields normalize with defaults and pass through config 
     }),
     { project_env_enabled: false, project_env_image: "img", project_env_idle_minutes: 15 },
   );
+
+  // Frontend mirrors the backend image rule: non-empty after trim, no whitespace/control chars.
+  assert.equal(validateProjectEnvImage("oxsy-agent/project-env"), null);
+  assert.equal(validateProjectEnvImage(" custom/image:v1 "), null);
+  assert.equal(validateProjectEnvImage(""), "镜像名称不能为空");
+  assert.equal(validateProjectEnvImage("   "), "镜像名称不能为空");
+  for (const bad of ["bad image", "bad\timage", "bad\nimage", "bad\u0007image", "bad\u0085image", "bad\u3000image"]) {
+    assert.equal(validateProjectEnvImage(bad), "镜像名称不能包含空白或控制字符", JSON.stringify(bad));
+  }
+  assert.match(
+    mapBackendConfigErrorToFields("project_env_image must be a non-empty image name without whitespace")
+      .project_env_image ?? "",
+    /^镜像名称：/,
+  );
+  assert.deepEqual(mapBackendConfigErrorToFields("project_env_image is invalid"), {
+    project_env_image: "镜像名称：is invalid",
+  });
 });

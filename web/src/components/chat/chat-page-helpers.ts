@@ -1,5 +1,6 @@
 import type * as React from "react";
 import { ApiError } from "@/lib/api";
+import { normalizePathname } from "@/lib/nav";
 import type { AgentTask, PendingApprovalInfo, SseEvent } from "@/lib/types";
 import { errorMessage, isRecord } from "@/lib/utils";
 import type { PendingPermission } from "./permission-approval-card";
@@ -32,6 +33,30 @@ export const RETRY_CLEAR_EVENT_TYPES = new Set<string>([
 
 /** Events that indicate main-run activity (used to detect missed `done` / racy open resyncs). */
 export const MAIN_RUN_EVENT_TYPES = new Set<string>([...RUN_ACTIVITY_EVENT_TYPES, "run_start", "done", "error"]);
+
+/** Run-state snapshot captured when an open/resync `getSession` request is issued. */
+export interface OpenReconcileRunState {
+  eventRevision: number;
+  running: boolean;
+  stopping: boolean;
+  currentRunId: string | null;
+}
+
+/**
+ * True when main-run activity was observed after an open/resync snapshot request began.
+ * Such a snapshot may predate a run that started (or replaced an older run) while the request
+ * was in flight, so its `running:false` must never clear the live run state.
+ */
+export function hasMainRunActivitySinceOpenSnapshot(
+  requested: OpenReconcileRunState,
+  current: OpenReconcileRunState,
+): boolean {
+  return (
+    current.eventRevision !== requested.eventRevision ||
+    current.currentRunId !== requested.currentRunId ||
+    (!requested.running && !requested.stopping && (current.running || current.stopping))
+  );
+}
 
 /** Show a slow-reasoning reminder after this many seconds in the thinking phase. */
 export const LONG_THINKING_NOTICE_SECONDS = 180;
@@ -90,6 +115,38 @@ export function sessionTranscriptWarning(detail: {
   if (typeof detail.warning === "string" && detail.warning.trim()) return detail.warning.trim();
   if (detail.corrupt || detail.transcript_corrupt) return "会话记录部分损坏，已跳过无法解析的行";
   return null;
+}
+
+/** Route matching a session's backend `commander` flag (`null` while the flag is unknown). */
+export function sessionModePath(commander: boolean | null | undefined): "/commander" | "/chat" | null {
+  if (typeof commander !== "boolean") return null;
+  return commander ? "/commander" : "/chat";
+}
+
+/**
+ * Redirect target when the current route's mode contradicts the backend session mode (e.g. a
+ * regular session opened under `/commander` or a commander session opened under `/chat`).
+ * Returns `null` while the backend flag is still unknown (loading), when the route already
+ * matches, or when the live URL is already on the target path (prevents redirect loops).
+ * Preserves the query string (`session`, `project`, …) and hash.
+ */
+export function resolveSessionModeRedirect(input: {
+  routeCommander: boolean;
+  sessionCommander: boolean | null | undefined;
+  href: string;
+}): string | null {
+  const { routeCommander, sessionCommander, href } = input;
+  if (typeof sessionCommander !== "boolean") return null;
+  if (routeCommander === sessionCommander) return null;
+  const targetPath = sessionCommander ? "/commander" : "/chat";
+  try {
+    const url = new URL(href, "http://localhost");
+    if (normalizePathname(url.pathname) === targetPath) return null;
+    url.pathname = targetPath;
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return targetPath;
+  }
 }
 
 /** Read `?session=` from the live browser URL (null during SSR or when absent). */

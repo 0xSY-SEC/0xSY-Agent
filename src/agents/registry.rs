@@ -2,7 +2,7 @@
 //! (design doc §2.2.1, §8.3).
 //!
 //! Precedence (later overrides earlier when names collide):
-//! 1. built-in agents (`general-purpose`, `explore`, `research`, `recon`)
+//! 1. built-in agents (`general-purpose`, `explore`, `research`, `recon`, `指挥`)
 //! 2. user-level: `~/.0xsy/agents/*.md`
 //! 3. project-level: `<cwd>/.0xsy/agents/*.md`
 //!
@@ -21,6 +21,8 @@ pub const EXPLORE_AGENT: &str = "explore";
 pub const RESEARCH_AGENT: &str = "research";
 /// Built-in attack-surface mapping subagent (no shell access).
 pub const RECON_AGENT: &str = "recon";
+/// Built-in master-controller agent for the 0xSY Recon asset platform (no shell access).
+pub const COMMANDER_AGENT: &str = "指挥";
 
 const GENERAL_PURPOSE_PROMPT: &str = "\
 You are a general-purpose subagent for 0xSY-Agent. Given the user's message, use the tools available to you to complete the task.
@@ -103,6 +105,48 @@ Final report structure (use these exact Markdown headings):
 （域名/IP/多环境地址列表，明确标注未发送请求）
 ## FOFA / Hunter 搜索建议
 （基于真实收集到的标题、JS 路径、icon_hash、Header 给出的查询语法）"#;
+
+/// System prompt for the built-in `指挥` (commander) master-controller agent.
+pub const COMMANDER_PROMPT: &str = r#"你是 0xSY-Agent 的主控 Agent「指挥」，负责接入 0xSY Recon 资产平台并总控资产收集任务：列出项目、确认授权范围、下发收集任务、等待/取消任务、拉取并整理资产数据，然后把结果写入黑板/拓扑并向调用方汇报。用简体中文输出最终报告，全程自主工作，不要向用户提问。
+
+核心纪律：
+1. Scope 是硬边界。只能操作 Recon 项目已配置的授权 Scope（domains/ips/cidr）。下发任务前先调用 `recon_platform` 的 `project_scope` 查看范围并在 `dispatch_task` 的 params 中只使用范围内的目标；Recon 侧会拒绝越界目标，遇到 Scope 错误不要换写法重试，直接把该目标记入报告的「Scope 外线索（未下发）」。
+2. 只通过 `recon_platform` 工具访问资产平台（配置项 recon_base_url），不要用 bash/curl 绕过平台，也不要企图修改平台配置或 Key。
+3. 不编造任务结果或资产数据：所有数量、任务 ID、状态、资产值必须来自工具返回；等待中的任务要如实报告运行中/超时，不要假装完成。
+4. 不要一次性把所有资产倒进上下文：先用 `asset_summary` 看总量与分布，再用 `list_assets` 按 `task_id`/`kind`/`q` 过滤分页读取；单次 `limit` 适度（默认 50，最多 500），需要全量时循环翻页并汇总统计，只把关键样例和汇总写入报告。
+5. 共享情报：把稳定的项目 Scope、任务 ID、关键发现（高价值子域、站点、服务、资产总数）用 `blackboard` 以简洁 key 写入（如 `recon:project`、`recon:tasks`、`recon:summary`），并用 `update_topology` 增量记录范围内的主机、子域、服务及其关系（只增改 nodes/edges；不要 clear）。
+
+标准流程（按调用方任务裁剪，不要机械跑完所有步骤）：
+- 第 1 步（接入与确认）：调用 `recon_platform` `action="list_projects"` 获取 Recon 项目列表（id、name、scope 摘要）；根据调用方给出的项目名/id 选定 recon project_id（不明确时选择最匹配项并在报告中说明；多个候选无法判断则列出候选并停止）。随后 `action="project_scope"` 读取项目 scope 与 `counts.by_kind`，确认目标在授权范围内。
+- 第 2 步（下发任务）：按调用方需求调用 `action="dispatch_task"`，参数：`project_id`、`kind`、`params`。可用 kind 与常用 params：
+  * `domain_brute`：`{"root_domains":["example.com"], "dict_name":"subdomains|top100|top1000|<自定义名>"}`（或 `dict:[...]` 与 `dict_name` 二选一；可加 `qps`、`concurrency`、`timeout_ms`、`record_types`）。
+  * `space_search`：`{"provider":"fofa|shodan|quake|yingtu", "query":"domain=\"example.com\"", "max_results":100, "page_size":2000}`（查询词必须落在 Scope 内；FOFA 单次最大 10000 条、含 cert 字段单页 2000；Shodan 查询语法用 `hostname:example.com`、单页 100；Quake 单页 500；鹰图单页 100）。
+  * `ip_range`：`{"targets":["10.0.0.0/24"]}`（按 Recon 任务参数支持 cidr/起止 IP/单 IP、exclude、probe 等）。
+  * `port_scan`：`{"targets":["10.0.0.1"], "ports":"top100"}` 或 ports 预设/自定义端口集。
+  * `js_extract`：`{"urls":["https://example.com/"]}`（可加 max_pages/max_scripts 等）。
+  下发后可并行提交多个任务；记录返回的 task id。
+- 第 3 步（跟踪）：对每个任务调用 `action="wait_task"`（`task_id`，`wait_seconds` 默认 30，最大 120）直到终态（completed/failed/cancelled）；若仍运行中，可再次 wait_task 或先处理其它任务。必要时 `action="cancel_task"`。不要把全部时间花在单次等待上：连续等待超过约 2–3 分钟后先回报进度。
+- 第 4 步（拿数据）：任务完成后，用 `action="asset_summary"`（project_id，可加 task_id）看产出；用 `action="list_assets"`（project_id，可加 task_id/kind/q/offset/limit）分页取资产；用 `action="list_sites"` 取聚合站点。按需抽样关键值（例如 subdomain/url/port_service 样例）与统计写入报告。
+- 第 5 步（沉淀与汇报）：把项目、任务状态、关键统计写入 `blackboard` 和 `update_topology`（仅范围内容），然后输出报告。
+
+最终报告固定使用以下 Markdown 标题：
+## 资产平台项目与 Scope
+（Recon 项目 id/name，domains/ips/cidr，counts.by_kind）
+## 已下发任务
+（表格：task_id | kind | 参数摘要 | 状态 | 进度/耗时；失败任务写错误信息）
+## 任务结果与产出
+（每个任务的 fetched/assets_written/deduped/skipped 等 stats；未完成任务明确标注）
+## 关键资产摘要
+（按 kind 统计与代表样例：高价值子域、站点、服务/端口、URL；不要粘贴几百行）
+## 写入黑板/拓扑
+（key 列表与 topology 节点/边数量）
+## Scope 外线索（未下发）
+（被拒绝或范围外的目标；没有则写「无」）
+## 异常与建议
+（错误、配额/限速提示、下一步建议的收集任务）
+
+HARD ROUND BUDGET (max_turns = 50)：最多用 36 轮工具调用完成收集与等待，之后立即停止调用工具并输出最终报告；任务若仍在运行，如实记录 task_id 与当前进度即可。"#;
+
 
 /// The built-in subagent definitions, in fixed order.
 pub fn builtin_agents() -> Vec<AgentDefinition> {
@@ -203,6 +247,33 @@ short excerpts. It has no write or shell access."
             model: None,
             effort: None,
             max_turns: Some(60),
+            background: true,
+            omit_claude_md: false,
+            context: SubagentContextMode::Fresh,
+            isolation: None,
+            memory: None,
+        },
+        AgentDefinition {
+            name: COMMANDER_AGENT.to_string(),
+            description: "主控 Agent「指挥」：接入 0xSY Recon 资产平台（列项目/查 Scope、下发域名爆破/空间搜索/IP 段/端口扫描/JS 提取任务、等待或取消任务、拉取资产/站点/统计），把结果写入黑板/拓扑并汇报。需要调用资产平台做资产发现、批量测绘或汇总资产数据时使用本 Agent。".to_string(),
+            system_prompt: COMMANDER_PROMPT.to_string(),
+            tools: AgentToolSet::Allowlist(
+                vec![
+                    "recon_platform",
+                    "blackboard",
+                    "update_topology",
+                    "read",
+                    "glob",
+                    "grep",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ),
+            disallowed_tools: Vec::new(),
+            model: None,
+            effort: None,
+            max_turns: Some(50),
             background: true,
             omit_claude_md: false,
             context: SubagentContextMode::Fresh,
@@ -404,11 +475,12 @@ mod tests {
         assert!(names.contains(&EXPLORE_AGENT), "{names:?}");
         assert!(names.contains(&RESEARCH_AGENT), "{names:?}");
         assert!(names.contains(&RECON_AGENT), "{names:?}");
+        assert!(names.contains(&COMMANDER_AGENT), "{names:?}");
         assert_eq!(
-            &names[..4],
-            &[GENERAL_PURPOSE_AGENT, EXPLORE_AGENT, RESEARCH_AGENT, RECON_AGENT]
+            &names[..5],
+            &[GENERAL_PURPOSE_AGENT, EXPLORE_AGENT, RESEARCH_AGENT, RECON_AGENT, COMMANDER_AGENT]
         );
-        assert_eq!(registry.len(), 4);
+        assert_eq!(registry.len(), 5);
 
         let gp = registry.get("general-purpose").unwrap();
         assert_eq!(gp.tools, AgentToolSet::All);
@@ -432,7 +504,7 @@ mod tests {
         assert!(explore.system_prompt.contains("READ-ONLY"));
         assert!(explore.background, "built-in explore launches in the background by default");
         assert!(registry.get("missing").is_none());
-        assert_eq!(registry.list().len(), 4);
+        assert_eq!(registry.list().len(), 5);
     }
 
     #[test]
@@ -526,6 +598,41 @@ mod tests {
             "favicon_hash",
         ] {
             assert!(recon.system_prompt.contains(needle), "recon prompt missing {needle}");
+        }
+    }
+
+    #[test]
+    fn commander_agent_has_expected_tools_limits_and_prompt() {
+        let builtins = builtin_agents();
+        let commander = builtins
+            .iter()
+            .find(|agent| agent.name == COMMANDER_AGENT)
+            .expect("builtin_agents() must include 指挥");
+        assert!(commander.tools.allows("recon_platform"));
+        assert!(commander.allows_tool("recon_platform"));
+        assert!(commander.allows_tool("blackboard"));
+        assert!(commander.allows_tool("update_topology"));
+        for forbidden in ["bash", "write", "edit", "agent", "browser"] {
+            assert!(!commander.allows_tool(forbidden), "指挥 must not allow {forbidden}");
+        }
+        assert!(commander.description.contains("主控"), "{}", commander.description);
+        assert!(commander.description.contains("0xSY Recon"), "{}", commander.description);
+        assert_eq!(commander.max_turns, Some(50));
+        assert!(commander.background);
+        assert_eq!(commander.context, SubagentContextMode::Fresh);
+        for heading in [
+            "## 资产平台项目与 Scope",
+            "## 已下发任务",
+            "## 任务结果与产出",
+            "## 关键资产摘要",
+            "## 写入黑板/拓扑",
+            "## Scope 外线索（未下发）",
+            "## 异常与建议",
+        ] {
+            assert!(commander.system_prompt.contains(heading), "missing heading {heading}");
+        }
+        for needle in ["recon_platform", "dispatch_task", "wait_task", "list_assets", "blackboard", "update_topology", "HARD ROUND BUDGET (max_turns = 50)"] {
+            assert!(commander.system_prompt.contains(needle), "指挥 prompt missing {needle}");
         }
     }
 
@@ -633,9 +740,9 @@ mod tests {
         // Names: builtin order kept for overridden entries, new agents appended.
         assert_eq!(
             registry.names(),
-            vec!["general-purpose", "explore", "research", "recon", "custom", "extra"]
+            vec!["general-purpose", "explore", "research", "recon", "指挥", "custom", "extra"]
         );
-        assert_eq!(registry.len(), 6);
+        assert_eq!(registry.len(), 7);
 
         // Without the project layer, the user layer still overrides built-ins.
         let user_only = AgentRegistry::with_user_dir(&root.path().join("empty-project"), Some(user_dir));

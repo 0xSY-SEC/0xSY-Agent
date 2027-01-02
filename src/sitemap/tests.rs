@@ -1957,7 +1957,7 @@ fn site_map_tool_schema_and_strict_input_validation() {
 
     // Registered in builtin_tools as 19th; research allowlist includes it.
     let builtins = crate::tools::builtin_tools();
-    assert_eq!(builtins.len(), 25);
+    assert_eq!(builtins.len(), 26);
     assert_eq!(builtins[18].name(), "site_map");
     assert_eq!(builtins[19].name(), "traffic_annotate");
     assert_eq!(builtins[20].name(), "update_plan");
@@ -1965,6 +1965,7 @@ fn site_map_tool_schema_and_strict_input_validation() {
     assert_eq!(builtins[22].name(), "blackboard");
     assert_eq!(builtins[23].name(), "coverage");
     assert_eq!(builtins[24].name(), "js_analyze");
+    assert_eq!(builtins[25].name(), "recon_platform");
     let agents = crate::agents::registry::AgentRegistry::with_user_dir(Path::new("/tmp/sitemap-no-agents-dir"), None);
     let research = agents.get("research").expect("research builtin agent");
     assert!(research.tools.allows("site_map"));
@@ -3018,14 +3019,14 @@ fn cross_project_session_scope_does_not_leak_shared_site() {
     assert_eq!(store.tree_json(Some(&pool), &cross_tree).unwrap()["total"], 0);
     let mut ok_tree = tree_params("sess-A", "shared.test");
     ok_tree.project_id = Some("proj-a".to_string());
-    assert_eq!(store.tree_json(Some(&pool), &ok_tree).unwrap()["total"], 2);
+    assert_eq!(store.tree_json(Some(&pool), &ok_tree).unwrap()["total"], 1);
 
     let mut cross_ch = children_params("site", "sess-A", "shared.test");
     cross_ch.project_id = Some("proj-b".to_string());
     assert_eq!(store.children_json(Some(&pool), &cross_ch).unwrap()["total"], 0);
     let mut ok_ch = children_params("site", "sess-A", "shared.test");
     ok_ch.project_id = Some("proj-a".to_string());
-    assert_eq!(store.children_json(Some(&pool), &ok_ch).unwrap()["total"], 2);
+    assert_eq!(store.children_json(Some(&pool), &ok_ch).unwrap()["total"], 1);
 }
 
 #[test]

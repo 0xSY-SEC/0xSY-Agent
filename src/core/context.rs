@@ -137,6 +137,13 @@ pub struct AgentContext {
     /// `agent` tool always launches asynchronously). Subagent contexts inherit this flag;
     /// it has no effect for them because nested `agent` calls are rejected at depth >= 1.
     pub coordinator_mode: bool,
+    /// Commander mode (「指挥」 conversational master controller): set by the Web layer from
+    /// [`crate::session_meta::SessionMeta::commander`]. Only the root agent
+    /// (`agent_depth == 0`) is restricted to the commander tool whitelist (request visibility
+    /// and execution rejection in `core::agent_loop`); derived subagent contexts inherit the
+    /// flag for session identity, but the gate ignores depth > 0 so workers keep the full
+    /// inherited tool registry.
+    pub commander_mode: bool,
     /// Engagement workflow mode (`red_team` default; SRC adds the path-by-path coverage
     /// workflow and forbids post-exploitation). Chosen per session and inherited by subagents.
     pub engagement_mode: EngagementMode,
@@ -330,6 +337,7 @@ impl AgentContext {
             caller_id: "main".to_string(),
             session_dir: session_dir.clone(),
             coordinator_mode: cfg.coordinator_mode,
+            commander_mode: false,
             engagement_mode: cfg.engagement_mode,
             output_schema: None,
             structured_output: None,
@@ -529,9 +537,31 @@ impl AgentContext {
     }
 
     /// [`AgentContext::begin_user_turn`] with explicit message content.
+    ///
+    /// This is the real user-input entry point: it ends the previous turn, so it also clears
+    /// the run-scoped inline skill `allowed-tools` (a new user turn starts with a clean
+    /// allow-rule set).
     pub fn begin_user_turn_content(&mut self, content: MessageContentParam) {
         // A new user turn never inherits an earlier turn's inline skill `allowed-tools`.
         self.skill_allow_rules.clear();
+        self.append_user_content(content);
+    }
+
+    /// Append internal (non-turn-ending) user content to the history without clearing the
+    /// run-scoped inline skill `allowed-tools` (A-17).
+    ///
+    /// Used for loop-internal injections (task notifications, inbox delivery, attachments,
+    /// retry/continuation reminders): they keep the current run and turn alive, so the inline
+    /// skill's `allowed-tools` must stay in effect. Still repairs dangling `tool_use` blocks
+    /// and merges into a trailing user message so two consecutive user messages can never be
+    /// produced (A-13).
+    pub fn inject_user_content(&mut self, content: MessageContentParam) {
+        self.append_user_content(content);
+    }
+
+    /// Shared append/merge path for user content. Repairs dangling `tool_use` blocks and
+    /// merges into a trailing user message; never clears run-scoped skill allow rules.
+    fn append_user_content(&mut self, content: MessageContentParam) {
         // Complete any dangling `tool_use` blocks first: a failed round can leave the history
         // ending in an assistant message whose tool calls never got results. Without this the
         // next request is rejected by the API.
@@ -1097,6 +1127,45 @@ mod tests {
     }
 
     #[test]
+    fn commander_mode_defaults_false_and_derived_children_keep_full_tools() {
+        let dir = TempDir::new("commander-child");
+        let mut registry = ToolRegistry::new();
+        for tool in crate::tools::builtin_tools() {
+            registry.register(tool);
+        }
+        let mut ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(registry),
+        );
+        assert!(!ctx.commander_mode, "from_config leaves commander mode off");
+        ctx.commander_mode = true;
+        let parent = ParentAgentState::from_context(&ctx);
+        assert!(parent.commander_mode, "parent snapshot carries the flag");
+
+        let def = ctx.agents.get("general-purpose").expect("builtin general-purpose");
+        let child = crate::agents::runtime::derive_child_context(
+            &parent,
+            def,
+            "run recon and pentest work",
+            "agent-commander-child",
+        );
+        assert_eq!(child.agent_depth, 1, "derived children are never depth 0");
+        assert!(child.commander_mode, "child inherits the session flag for identity");
+        for tool in ["bash", "read", "browser", "traffic_replay", "js_analyze", "recon_platform"] {
+            assert!(
+                child.tools.get(tool).is_some(),
+                "commander child keeps full tool registry entry `{tool}`"
+            );
+        }
+        let env = child.execution_env();
+        assert!(
+            env.tool_ctx.tools.as_ref().is_some_and(|tools| tools.get("bash").is_some()),
+            "derived child execution env exposes the full tool registry"
+        );
+    }
+
+    #[test]
     fn skills_section_is_absent_without_any_skills() {
         let empty = Arc::new(SkillRegistry::from_skills(Vec::new()));
         assert!(prompts::available_skills(&empty, 8_000).is_none());
@@ -1517,5 +1586,40 @@ mod tests {
         let last = ctx.messages.last().unwrap();
         assert!(text_of(last).contains("previous prompt"), "{:?}", ctx.messages);
         assert!(text_of(last).contains("look at this"), "{:?}", ctx.messages);
+    }
+
+    #[test]
+    fn internal_injections_preserve_run_scoped_skill_allow_rules() {
+        let dir = TempDir::new("turn-inject-rules");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("use the skill");
+        ctx.messages.push(assistant_tool_use("toolu_skill"));
+        let result_block = ContentBlockParam::ToolResult(
+            anthropic::types::messages::ToolResultBlockParam::new("toolu_skill").content("ok"),
+        );
+        ctx.messages.push(MessageParam::user(MessageContentParam::Blocks(vec![result_block])));
+        ctx.skill_allow_rules = crate::permissions::parse_allow_rules(&["Read".to_string()]);
+        assert!(!ctx.skill_allow_rules.is_empty());
+
+        // Internal injection merges into the trailing tool_result message and keeps the
+        // run-scoped inline skill rules in effect (A-17).
+        ctx.inject_user_content(MessageContentParam::Text("task notification".into()));
+        assert_eq!(ctx.skill_allow_rules.len(), 1, "internal injection must not clear skill rules");
+        assert_history_legal(&ctx.messages);
+        assert_eq!(tool_result_ids(ctx.messages.last().unwrap()), vec!["toolu_skill".to_string()]);
+        assert!(text_of(ctx.messages.last().unwrap()).contains("task notification"));
+
+        // Internal injection still repairs a dangling tool_use without clearing the rules.
+        ctx.messages.push(assistant_tool_use("toolu_after"));
+        ctx.inject_user_content(MessageContentParam::Text("date rollover".into()));
+        assert_eq!(ctx.skill_allow_rules.len(), 1);
+        assert_history_legal(&ctx.messages);
+        assert_eq!(tool_result_ids(ctx.messages.last().unwrap()), vec!["toolu_after".to_string()]);
+        assert!(text_of(ctx.messages.last().unwrap()).contains("date rollover"));
+
+        // A real new user turn clears them (original behavior preserved).
+        ctx.begin_user_turn_content(MessageContentParam::Text("next real turn".into()));
+        assert!(ctx.skill_allow_rules.is_empty(), "a new user turn must clear skill rules");
+        assert!(text_of(ctx.messages.last().unwrap()).contains("next real turn"));
     }
 }

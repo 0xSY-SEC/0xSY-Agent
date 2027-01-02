@@ -93,6 +93,7 @@ pub fn router() -> Router<Arc<WebState>> {
         .route("/api/sessions/{id}/permission", post(resolve_permission))
         .route("/api/sessions/{id}/approvals", get(get_pending_approvals))
         .route("/api/sessions/{id}/topology", get(get_session_topology))
+        .route("/api/sessions/{id}/auto-record", post(auto_record_session))
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/tasks", get(session_tasks))
         .route("/api/sessions/{id}/tasks/{task_id}/stop", post(stop_task))
@@ -100,6 +101,7 @@ pub fn router() -> Router<Arc<WebState>> {
         .merge(super::browser_api::router())
         .merge(super::traffic_api::router())
         .merge(super::vuln_api::router())
+        .merge(super::js_rules_api::router())
         .route("/api/{*rest}", any(api_not_found))
 }
 
@@ -304,6 +306,7 @@ async fn meta(State(state): State<Arc<WebState>>) -> Response {
         "reasoning_effort": reasoning_effort,
         "models": models,
         "permission_mode": cfg.permission_mode.as_str(),
+        "risk_gate": cfg.risk_gate,
         "coordinator_mode": cfg.coordinator_mode,
         "engagement_mode": cfg.engagement_mode.as_str(),
         "engagement_modes": crate::engagement::ENGAGEMENT_MODES,
@@ -593,6 +596,7 @@ fn file_mtime_secs(path: &FsPath) -> u64 {
 }
 
 /// Summary row returned by `GET /api/sessions` (and `POST /api/projects/{id}/sessions`).
+#[allow(clippy::too_many_arguments)]
 fn session_summary(
     id: &str,
     title: String,
@@ -603,7 +607,17 @@ fn session_summary(
     project_name: Option<&str>,
     corrupt: bool,
     engagement_mode: &str,
+    commander: bool,
+    running: bool,
+    interrupted: bool,
 ) -> Value {
+    let status = if running {
+        "running"
+    } else if interrupted {
+        "interrupted"
+    } else {
+        "idle"
+    };
     json!({
         "id": id,
         "title": title,
@@ -613,7 +627,11 @@ fn session_summary(
         "project_id": project_id,
         "project_name": project_name,
         "engagement_mode": engagement_mode,
+        "commander": commander,
         "corrupt": corrupt,
+        "running": running,
+        "interrupted": interrupted,
+        "status": status,
     })
 }
 
@@ -719,8 +737,27 @@ fn list_sessions_blocking(
         }
     }
 
-    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>, bool, String)> =
-        Vec::new();
+    let running_ids: std::collections::HashSet<String> = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(_, slot)| slot.running.load(std::sync::atomic::Ordering::SeqCst))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut sessions: Vec<(
+        String,
+        String,
+        u64,
+        usize,
+        bool,
+        Option<String>,
+        bool,
+        String,
+        bool,
+        bool,
+        bool,
+    )> = Vec::new();
     for id in &ids {
         if let Some(filter) = session_filter.as_deref()
             && id != filter
@@ -796,6 +833,9 @@ fn list_sessions_blocking(
             .map(|m| m.engagement_mode.as_str())
             .unwrap_or("red_team")
             .to_string();
+        let commander = meta.as_ref().is_some_and(|m| m.commander);
+        let running = running_ids.contains(id);
+        let interrupted = !running && session_meta::is_interrupted_values(&messages);
         sessions.push((
             id.clone(),
             title,
@@ -805,6 +845,9 @@ fn list_sessions_blocking(
             effective_project_id,
             corrupt,
             engagement_mode,
+            commander,
+            running,
+            interrupted,
         ));
     }
 
@@ -812,7 +855,19 @@ fn list_sessions_blocking(
     let rows: Vec<Value> = sessions
         .iter()
         .map(
-            |(id, title, updated_at, count, custom_title, project_id, corrupt, engagement_mode)| {
+            |(
+                id,
+                title,
+                updated_at,
+                count,
+                custom_title,
+                project_id,
+                corrupt,
+                engagement_mode,
+                commander,
+                running,
+                interrupted,
+            )| {
                 let project_name = state.project_name(project_id.as_deref());
                 session_summary(
                     id,
@@ -824,6 +879,9 @@ fn list_sessions_blocking(
                     project_name.as_deref(),
                     *corrupt,
                     engagement_mode,
+                    *commander,
+                    *running,
+                    *interrupted,
                 )
             },
         )
@@ -838,6 +896,9 @@ struct CreateSessionRequest {
     /// Optional engagement mode override (`red_team` | `src`); defaults to the configured mode.
     #[serde(default)]
     mode: Option<String>,
+    /// When true, create a 「指挥」 commander session (conversational master controller).
+    #[serde(default)]
+    commander: Option<bool>,
 }
 
 /// `POST /api/sessions` — compatibility alias for `POST /api/projects/{project_id}/sessions`.
@@ -897,7 +958,8 @@ async fn create_session(
         },
         None => state.config_snapshot().engagement_mode,
     };
-    match super::project_api::create_session_for_project(&state, &project, mode) {
+    let commander = parsed.commander.unwrap_or(false);
+    match super::project_api::create_session_for_project(&state, &project, mode, commander) {
         Ok(meta) => Json(json!({
             "ok": true,
             "id": meta.id,
@@ -905,6 +967,7 @@ async fn create_session(
             "project_id": meta.project_id,
             "cwd": meta.cwd,
             "engagement_mode": meta.engagement_mode.as_str(),
+            "commander": meta.commander,
         }))
         .into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -941,6 +1004,7 @@ async fn get_session(
         .as_ref()
         .map(|m| m.engagement_mode.as_str())
         .unwrap_or("red_team");
+    let commander = meta.as_ref().is_some_and(|m| m.commander);
     // Main agent's numbered task plan (persisted separately from the transcript; `null` when
     // the session has no plan).
     let plan = crate::plan::load_plan(&state.session_dir, &id);
@@ -1045,6 +1109,7 @@ async fn get_session(
                 "project_id": project_id.clone(),
                 "project_name": project_name.clone(),
                 "engagement_mode": engagement_mode,
+                "commander": commander,
                 "cwd": cwd.clone(),
                 "plan": plan.clone(),
                 "topology": topology.clone(),
@@ -1057,6 +1122,7 @@ async fn get_session(
                 "running": running,
                 "has_pending": has_pending,
                 "pending_approvals": pending_approvals_json(&state, &id),
+                "reviewer_reports": super::reviewer::load_reports(&state.session_dir, &id),
                 "corrupt": corrupt,
                 "transcript_corrupt": corrupt,
             });
@@ -1100,6 +1166,7 @@ async fn get_session(
                 "project_id": project_id,
                 "project_name": project_name,
                 "engagement_mode": engagement_mode,
+                "commander": commander,
                 "cwd": cwd,
                 "plan": plan,
                 "topology": topology,
@@ -1112,6 +1179,7 @@ async fn get_session(
                 "running": running,
                 "has_pending": has_pending,
                 "pending_approvals": pending_approvals_json(&state, &id),
+                "reviewer_reports": super::reviewer::load_reports(&state.session_dir, &id),
                 "corrupt": false,
                 "transcript_corrupt": false,
             }))
@@ -1142,6 +1210,39 @@ async fn get_session_topology(
     }
     let topology = crate::topology::load_topology(&state.session_dir, &id);
     Json(json!({ "topology": topology })).into_response()
+}
+
+/// Backfill automatic topology + JS intelligence for an idle session from already-captured
+/// traffic and vulnerability annotations (used by the end-of-run recorder and manual refresh).
+async fn auto_record_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if let Err(response) =
+        validate_session_project_scope(&state, &id, query_project_id(&query).as_deref())
+    {
+        return response;
+    }
+    if !session_exists(&state, &id) || session_slot_deleted(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let slot = state.slot(&id);
+    if slot.is_busy() {
+        return json_error(StatusCode::CONFLICT, "session is running");
+    }
+    let ctx = match super::runner::build_context(&state, &id, &slot) {
+        Ok(ctx) => ctx,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let force_js = query
+        .get("force_js")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let outcome = super::auto_record::auto_record_session(&state, &slot, &ctx, None, true, force_js).await;
+    Json(json!({ "ok": true, "outcome": outcome })).into_response()
 }
 
 async fn delete_session(
@@ -1302,6 +1403,7 @@ pub(crate) async fn delete_session_core(
     let plan_file = crate::plan::plan_path(&state.session_dir, id);
     let blackboard_file = crate::blackboard::blackboard_path(&state.session_dir, id);
     let coverage_file = crate::coverage::coverage_path(&state.session_dir, id);
+    let reviewer_file = super::reviewer::reports_path(&state.session_dir, id);
     // Tombstone the session topology under the same per-session lock the topology writers use,
     // then remove the file. In-flight js_analyze / update_topology calls either finish before
     // this point (and are removed now) or observe the tombstone and abort instead of recreating
@@ -1327,6 +1429,7 @@ pub(crate) async fn delete_session_core(
             Some(session_meta::meta_path(&state.session_dir, id)),
             plan_file,
             coverage_file,
+            Some(reviewer_file),
         ]
         .into_iter()
         .flatten()
@@ -5545,6 +5648,7 @@ mod tests {
                 engagement_mode: crate::engagement::EngagementMode::RedTeam,
                 scope: None,
                 model: None,
+                commander: false,
             };
             session_meta::save(&state.session_dir, &meta).unwrap();
         };
@@ -5955,6 +6059,79 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{body}");
     }
 
+    #[tokio::test]
+    async fn session_list_and_detail_expose_commander_flag() {
+        let dir = TempDir::new("api-session-commander-flag");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])));
+        let app = crate::web::router(Arc::clone(&state));
+        use anthropic::types::messages::MessageParam;
+
+        // Commander session with a transcript (`GET /api/sessions/{id}` transcript branch).
+        let cmd_transcript = "commander-transcript";
+        session::save_session(
+            &state.session_dir,
+            cmd_transcript,
+            &[MessageParam::user("inspect recon scope")],
+        )
+        .unwrap();
+        let mut meta = session_meta::SessionMeta::fresh(
+            cmd_transcript,
+            "指挥会话",
+            dir.path().to_string_lossy().into_owned(),
+        )
+        .with_commander(true);
+        meta.project_id = state.projects.default_project_id();
+        session_meta::save(&state.session_dir, &meta).unwrap();
+
+        // Commander session with only a meta file (`GET /api/sessions/{id}` meta-only branch).
+        let cmd_meta = "commander-meta-only";
+        let mut meta = session_meta::SessionMeta::fresh(
+            cmd_meta,
+            "指挥空会话",
+            dir.path().to_string_lossy().into_owned(),
+        )
+        .with_commander(true);
+        meta.project_id = state.projects.default_project_id();
+        session_meta::save(&state.session_dir, &meta).unwrap();
+
+        // Normal session: default `commander: false`.
+        let normal_meta = "normal-meta-only";
+        let mut meta = session_meta::SessionMeta::fresh(
+            normal_meta,
+            "普通会话",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        meta.project_id = state.projects.default_project_id();
+        session_meta::save(&state.session_dir, &meta).unwrap();
+
+        let (status, body) = send_json(&app, get_request("/api/sessions")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = body["sessions"].as_array().unwrap();
+        let flag = |id: &str| -> Option<bool> {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .and_then(|row| row["commander"].as_bool())
+        };
+        assert_eq!(flag(cmd_transcript), Some(true), "{body}");
+        assert_eq!(flag(cmd_meta), Some(true), "{body}");
+        assert_eq!(flag(normal_meta), Some(false), "{body}");
+
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{cmd_transcript}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["commander"], true);
+
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{cmd_meta}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["commander"], true);
+
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{normal_meta}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["commander"], false);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn slash_command_embedded_shell_enforces_project_scope() {
@@ -6032,7 +6209,15 @@ mod tests {
         )
         .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
-        let state = state_with(&dir, provider.clone());
+        let mut cfg = test_config(&dir);
+        cfg.permission_mode = crate::permissions::PermissionMode::Default;
+        let state = Arc::new(WebState::new(
+            cfg,
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
         let app = crate::web::router(Arc::clone(&state));
         let id = fixed_title_session(&state, "slash-delete-sess");
 

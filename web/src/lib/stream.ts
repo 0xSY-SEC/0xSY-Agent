@@ -59,6 +59,8 @@ export interface RunState {
   usage: Usage | null;
   /** Cumulative token usage summed across all turns of the current run (`turn_done.usage`). */
   runUsage: Usage | null;
+  /** Cumulative model turns reported by the latest `turn_done` of the current run. */
+  runTurns: number;
   /** Turn numbers for which at least one text_delta was received (avoids duplicating full text). */
   deltaTurns: number[];
   /** Turn numbers for which at least one thinking_delta was received (avoids duplicating full thinking). */
@@ -74,6 +76,7 @@ export const initialRunState: RunState = {
   phase: "idle",
   usage: null,
   runUsage: null,
+  runTurns: 0,
   deltaTurns: [],
   thinkingTurns: [],
   cancelledNoted: false,
@@ -803,6 +806,7 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
         runId: state.runId + 1,
         items: settleItems(delivered),
         phase: "thinking",
+        runTurns: 0,
         deltaTurns: [],
         thinkingTurns: [],
         cancelledNoted: false,
@@ -1074,7 +1078,9 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // cumulative total separately in `runUsage`.
       const runUsage = normalizeUsage(event.usage) ?? state.runUsage;
       const usage = state.usage ?? runUsage;
-      return { ...state, items: finalizeStreaming(state.items), usage, runUsage, phase: "thinking" };
+      const runTurns =
+        typeof event.turns === "number" && Number.isFinite(event.turns) ? Math.max(0, event.turns) : state.runTurns;
+      return { ...state, items: finalizeStreaming(state.items), usage, runUsage, runTurns, phase: "thinking" };
     }
 
     case "error": {
@@ -1114,7 +1120,85 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
         items = [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成", createdAt: Date.now() }];
         cancelledNoted = true;
       }
-      return { ...state, items, cancelledNoted, phase: "idle" };
+      const eventUsage = normalizeUsage(event.usage);
+      const runUsage = eventUsage ?? state.runUsage;
+      const turns =
+        typeof event.turns === "number" && Number.isFinite(event.turns) ? Math.max(0, event.turns) : state.runTurns;
+      const durationMs =
+        typeof event.duration_ms === "number" && Number.isFinite(event.duration_ms) && event.duration_ms > 0
+          ? event.duration_ms
+          : undefined;
+      if (
+        !event.cancelled &&
+        event.ok !== false &&
+        eventUsage &&
+        durationMs !== undefined &&
+        (turns > 0 || (eventUsage.output_tokens ?? 0) > 0)
+      ) {
+        const id = `run-stats-${event.run_id ?? state.runId}`;
+        if (!items.some((item) => item.kind === "run_stats" && item.id === id)) {
+          const outputTokens = Math.max(0, eventUsage.output_tokens ?? 0);
+          const inputTokens = Math.max(0, eventUsage.input_tokens ?? 0);
+          items = [
+            ...items,
+            {
+              kind: "run_stats",
+              id,
+              durationMs,
+              turns,
+              inputTokens,
+              outputTokens,
+              tokensPerSec: outputTokens / (durationMs / 1000),
+              runId: state.runId,
+              createdAt: Date.now(),
+            },
+          ];
+        }
+      }
+      return { ...state, items, cancelledNoted, phase: "idle", runUsage, runTurns: turns };
+    }
+
+    case "reviewer_report": {
+      // Automated SRC reviewer（审查者）interruption report; live-only + persisted separately,
+      // so it is preserved across reconcile just like run_stats / errors / notices.
+      const id =
+        typeof event.report_id === "string" && event.report_id
+          ? event.report_id
+          : `reviewer-${typeof event.run_id === "string" && event.run_id ? event.run_id : state.runId}`;
+      const items = finalizeStreaming(state.items);
+      if (items.some((item) => item.kind === "reviewer_report" && item.id === id)) return state;
+      const report = {
+        kind: "reviewer_report" as const,
+        id,
+        reviewer: typeof event.reviewer === "string" && event.reviewer ? event.reviewer : "审查者",
+        category: typeof event.category === "string" ? event.category : "",
+        rule: typeof event.rule === "string" ? event.rule : "",
+        toolName: typeof event.tool_name === "string" ? event.tool_name : "",
+        detail: typeof event.detail === "string" ? event.detail : "",
+        action: typeof event.action === "string" && event.action ? event.action : "interrupted",
+        createdAt:
+          typeof event.created_at_ms === "number" && Number.isFinite(event.created_at_ms)
+            ? event.created_at_ms
+            : Date.now(),
+      };
+      return { ...state, items: [...items, report], phase: "idle" };
+    }
+
+    case "reviewer_verdict": {
+      // Hard block reviewed and dismissed as a false positive (non-blocking): show a neutral
+      // timeline notice and keep the session running.
+      const detail =
+        typeof event.detail === "string" && event.detail.trim()
+          ? event.detail.trim()
+          : "审查者复核：判定非真实违规，会话继续";
+      const item: TimelineItem = {
+        kind: "notice",
+        id: nextId("notice"),
+        text: detail,
+        severity: "info",
+        createdAt: Date.now(),
+      };
+      return { ...state, items: [...state.items, item] };
     }
 
     case "model_anomaly_warning": {
@@ -1468,8 +1552,13 @@ function mergeReconciledItems(
   // Errors ("模型报错…") and stop notices ("已停止生成") are not written to the persisted
   // transcript. Preserve the ones that happened after the last persisted history write so an
   // SSE reconnect (which replaces the timeline with `history`) does not erase them.
+  // Per-run performance summaries are also live-only and always stay attached to the timeline.
   const preserved: TimelineItem[] = [];
   for (const item of local) {
+    if (item.kind === "run_stats" || item.kind === "reviewer_report") {
+      preserved.push(item);
+      continue;
+    }
     if (item.kind !== "error" && item.kind !== "notice") continue;
     if (typeof historyUpdatedAt !== "number" || !Number.isFinite(historyUpdatedAt) || historyUpdatedAt <= 0) continue;
     const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0;

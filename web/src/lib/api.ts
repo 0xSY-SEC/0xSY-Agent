@@ -34,6 +34,8 @@ import type {
   AgentTranscript,
   CreatedProjectSession,
   EngagementMode,
+  JsSecretRule,
+  JsSecretRulesResult,
   Meta,
   ModelInfo,
   ModelLimitsInfo,
@@ -99,6 +101,36 @@ async function readJson<T>(res: Response): Promise<T> {
   }
 }
 
+function normalizeJsSecretRule(raw: unknown): JsSecretRule | null {
+  if (!isRecord(raw)) return null;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  const regex = typeof raw.regex === "string" ? raw.regex : "";
+  if (!kind || !regex) return null;
+  return {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : kind,
+    kind,
+    label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : kind,
+    description: typeof raw.description === "string" ? raw.description.trim() : "",
+    custom: raw.custom === true,
+    enabled: raw.enabled !== false,
+    regex,
+  };
+}
+
+/** GET /api/js-secret-rules — shared sensitive-information rules (same file as 0xSY-Recon). */
+export async function fetchJsSecretRules(signal?: AbortSignal): Promise<JsSecretRulesResult> {
+  const res = await request("/js-secret-rules", { cache: "no-store", signal });
+  const raw = await readJson<unknown>(res);
+  const data = isRecord(raw) ? raw : {};
+  const rules = Array.isArray(data.rules)
+    ? data.rules.map(normalizeJsSecretRule).filter((entry): entry is JsSecretRule => entry !== null)
+    : [];
+  return {
+    rules,
+    rules_file: typeof data.rules_file === "string" && data.rules_file.trim() ? data.rules_file.trim() : null,
+  };
+}
+
 function normalizeSession(raw: unknown): SessionSummary {
   const data = isRecord(raw) ? raw : {};
   const title = typeof data.title === "string" ? data.title.trim() : "";
@@ -115,6 +147,12 @@ function normalizeSession(raw: unknown): SessionSummary {
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(typeof data.commander === "boolean" ? { commander: data.commander } : {}),
+    ...(typeof data.running === "boolean" ? { running: data.running } : {}),
+    ...(typeof data.interrupted === "boolean" ? { interrupted: data.interrupted } : {}),
+    ...(data.status === "running" || data.status === "interrupted" || data.status === "idle"
+      ? { status: data.status }
+      : {}),
     ...(scope ? { scope } : {}),
   };
 }
@@ -221,6 +259,16 @@ export async function getMeta(): Promise<Meta> {
     });
   }
   const reasoning_effort = isValidReasoningLevel(data.reasoning_effort) ? data.reasoning_effort : "none";
+  const rawRiskGate = isRecord(data.risk_gate) ? data.risk_gate : null;
+  const risk_gate = rawRiskGate
+    ? {
+        enabled: rawRiskGate.enabled !== false,
+        ...(typeof rawRiskGate.level === "string" ? { level: rawRiskGate.level } : {}),
+        ...(Array.isArray(rawRiskGate.exempt_paths)
+          ? { exempt_paths: rawRiskGate.exempt_paths.filter((v): v is string => typeof v === "string") }
+          : {}),
+      }
+    : undefined;
   const engagement_mode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
   const engagement_modes = Array.isArray(data.engagement_modes)
     ? data.engagement_modes.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
@@ -231,6 +279,7 @@ export async function getMeta(): Promise<Meta> {
     cwd: typeof data.cwd === "string" ? data.cwd : "",
     model,
     permission_mode: typeof data.permission_mode === "string" ? data.permission_mode : "",
+    ...(risk_gate ? { risk_gate } : {}),
     coordinator_mode: data.coordinator_mode,
     ...(engagement_mode ? { engagement_mode } : {}),
     ...(engagement_modes ? { engagement_modes } : {}),
@@ -389,6 +438,8 @@ export interface SyncProjectReconInput {
   mode?: ReconSyncMode;
   includeAssets?: boolean;
   includePrivateIps?: boolean;
+  /** Confirm an intentionally empty `replace` result (`allow_empty_scope: true`). */
+  allowEmptyScope?: boolean;
 }
 
 /** Sync one 0xSY Recon project into a project's scope (`POST /api/projects/{id}/recon-sync`). */
@@ -418,9 +469,14 @@ export async function syncProjectRecon(
  * The session appears in `GET /api/sessions?project_id=` only after the first message.
  * Pass `mode` to pick the session's engagement mode; omit it to use the global default.
  */
-export async function createProjectSession(projectId: string, mode?: EngagementMode): Promise<CreatedProjectSession> {
+export async function createProjectSession(
+  projectId: string,
+  mode?: EngagementMode,
+  options?: { commander?: boolean },
+): Promise<CreatedProjectSession> {
   const body: Record<string, unknown> = {};
   if (mode) body.mode = mode;
+  if (options?.commander) body.commander = true;
   const res = await request(`/projects/${encodeURIComponent(projectId)}/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -433,6 +489,7 @@ export async function createProjectSession(projectId: string, mode?: EngagementM
     project_id?: unknown;
     cwd?: unknown;
     engagement_mode?: unknown;
+    commander?: unknown;
     scope?: unknown;
   }>(res);
   const id = typeof data.id === "string" ? data.id.trim() : "";
@@ -446,6 +503,7 @@ export async function createProjectSession(projectId: string, mode?: EngagementM
     project_id: typeof data.project_id === "string" && data.project_id ? data.project_id : projectId,
     cwd: typeof data.cwd === "string" ? data.cwd : "",
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(typeof data.commander === "boolean" ? { commander: data.commander } : {}),
     ...(scope ? { scope } : {}),
   };
 }
@@ -498,6 +556,7 @@ export async function getSession(id: string, scopeProjectId?: string | null): Pr
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(typeof data.commander === "boolean" ? { commander: data.commander } : {}),
     ...(scope ? { scope } : {}),
     ...(cwd ? { cwd } : {}),
     ...(typeof data.running === "boolean" ? { running: data.running } : {}),
@@ -505,6 +564,27 @@ export async function getSession(id: string, scopeProjectId?: string | null): Pr
     output_schema: isRecord(data.output_schema) || typeof data.output_schema === "boolean" ? data.output_schema : null,
     ...(Array.isArray(data.pending_approvals)
       ? { pending_approvals: normalizePendingApprovals(data.pending_approvals) }
+      : {}),
+    ...(Array.isArray(data.reviewer_reports)
+      ? {
+          reviewer_reports: data.reviewer_reports
+            .filter((r) => r && typeof r.id === "string" && r.id !== "")
+            .map((r) => ({
+              id: String(r.id),
+              session_id: typeof r.session_id === "string" ? r.session_id : "",
+              run_id: typeof r.run_id === "string" ? r.run_id : undefined,
+              reviewer: typeof r.reviewer === "string" ? r.reviewer : undefined,
+              category: typeof r.category === "string" ? r.category : undefined,
+              rule: typeof r.rule === "string" ? r.rule : undefined,
+              tool_name: typeof r.tool_name === "string" ? r.tool_name : undefined,
+              detail: typeof r.detail === "string" ? r.detail : undefined,
+              action: typeof r.action === "string" ? r.action : undefined,
+              created_at_ms:
+                typeof r.created_at_ms === "number" && Number.isFinite(r.created_at_ms)
+                  ? r.created_at_ms
+                  : undefined,
+            })),
+        }
       : {}),
     topology: normalizeTopology(data.topology),
     corrupt: data.corrupt === true,
@@ -807,6 +887,8 @@ export interface SessionSearchResult {
   match_count: number;
   project_id?: string | null;
   project_name?: string | null;
+  /** True when this session's main agent runs in 「指挥」 commander mode. */
+  commander?: boolean;
 }
 
 /** Full-text session search; omit `projectId` to search across all projects. */
@@ -841,6 +923,7 @@ export async function searchSessions(
       match_count: Math.max(1, Math.round(Number(entry.match_count) || 1)),
       ...(projectIdValue ? { project_id: projectIdValue } : {}),
       ...(projectName ? { project_name: projectName } : {}),
+      ...(typeof entry.commander === "boolean" ? { commander: entry.commander } : {}),
     });
   }
   return out;

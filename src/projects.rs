@@ -1163,6 +1163,7 @@ mod tests {
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
             scope: None,
             model: None,
+            commander: false,
         };
         session_meta::save(&session_dir, &meta).unwrap();
 

@@ -43,6 +43,13 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_LIST_PAGES: usize = 50;
 /// How many stderr lines are kept for diagnostics.
 const STDERR_TAIL_LINES: usize = 20;
+/// Maximum bytes read for one stderr line from an MCP stdio server (64 KiB). Longer lines are
+/// truncated and the remainder is discarded so a runaway server cannot exhaust client memory.
+const MAX_MCP_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Maximum bytes of the joined stderr tail included in diagnostics/error messages.
+const MAX_MCP_STDERR_DETAIL_BYTES: usize = 2 * 1024;
+/// Maximum characters of a stderr line emitted to `tracing::debug!`.
+const MAX_MCP_STDERR_LOG_CHARS: usize = 512;
 /// Maximum size of one JSON-RPC line/message read from an MCP stdio server (8 MiB). A
 /// runaway or malicious server cannot exhaust client memory with an unbounded line.
 pub const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -347,9 +354,12 @@ impl StdioTransport {
             let tail = Arc::clone(&stderr_tail);
             let server = name.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(server = %server, "mcp stderr: {line}");
+                let mut reader = BufReader::new(stderr);
+                while let Some((line, truncated)) =
+                    read_stderr_line_bounded(&mut reader, MAX_MCP_STDERR_LINE_BYTES).await
+                {
+                    let preview = truncate_chars(&line, MAX_MCP_STDERR_LOG_CHARS);
+                    tracing::debug!(server = %server, truncated, "mcp stderr: {preview}");
                     let mut guard = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     if guard.len() >= STDERR_TAIL_LINES {
                         guard.pop_front();
@@ -478,7 +488,15 @@ impl StdioConnection {
         }
         let tail = {
             let guard = self.stderr_tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ")
+            let joined = guard
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            truncate_utf8_tail(&joined, MAX_MCP_STDERR_DETAIL_BYTES)
         };
         let mut parts = Vec::new();
         if let Some(status) = status {
@@ -504,6 +522,76 @@ impl StdioConnection {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Read one newline-terminated stderr line with a hard byte cap. Bytes beyond `max_bytes`
+/// are discarded until the line ends; the returned flag says whether the line was truncated.
+/// Returns `None` at EOF/read error before any byte was read.
+async fn read_stderr_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Option<(String, bool)> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut saw_bytes = false;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(chunk) => chunk,
+            Err(_) => break,
+        };
+        if available.is_empty() {
+            break;
+        }
+        saw_bytes = true;
+        let (consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        let room = max_bytes.saturating_sub(buf.len());
+        if room > 0 {
+            buf.extend_from_slice(&available[..consume.min(room)]);
+        }
+        if consume > room {
+            truncated = true;
+        }
+        reader.consume(consume);
+        if done {
+            break;
+        }
+    }
+    if !saw_bytes {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&buf)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if truncated {
+        text.push_str("…[truncated]");
+    }
+    Some((text, truncated))
+}
+
+/// Truncate `text` to at most `max_chars` characters, appending an ellipsis when cut.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Keep the newest tail of `text` within `max_bytes` bytes (UTF-8 safe), prefixing an ellipsis
+/// when truncated.
+fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
 }
 
 /// Read one newline-terminated UTF-8 line with a hard byte cap. Returns `Ok(None)` on EOF
@@ -1201,6 +1289,39 @@ mod tests {
         let mut invalid = BufReader::new(&[0xffu8, b'\n'][..]);
         let err = read_line_bounded(&mut invalid, 64, "srv").await.unwrap_err();
         assert!(matches!(err, McpError::Protocol(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stderr_line_reader_caps_length_and_skips_oversized_remainder() {
+        let input = format!("{}\nsecond line\n", "x".repeat(200_000));
+        let mut reader = BufReader::new(input.as_bytes());
+        let (line, truncated) = read_stderr_line_bounded(&mut reader, 64).await.expect("first line");
+        assert!(truncated);
+        assert!(line.ends_with("…[truncated]"), "{line:?}");
+        assert!(line.len() <= 64 + "…[truncated]".len());
+        let (next, next_truncated) =
+            read_stderr_line_bounded(&mut reader, 64).await.expect("second line");
+        assert!(!next_truncated);
+        assert_eq!(next, "second line");
+        assert!(read_stderr_line_bounded(&mut reader, 64).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stderr_reader_bounds_huge_line_without_newline_and_preview_is_capped() {
+        let huge = vec![b'a'; 1_000_000];
+        let mut reader = BufReader::new(&huge[..]);
+        let (line, truncated) = read_stderr_line_bounded(&mut reader, MAX_MCP_STDERR_LINE_BYTES)
+            .await
+            .expect("bounded line");
+        assert!(truncated);
+        assert!(line.len() <= MAX_MCP_STDERR_LINE_BYTES + "…[truncated]".len());
+        assert!(read_stderr_line_bounded(&mut reader, MAX_MCP_STDERR_LINE_BYTES).await.is_none());
+
+        let preview = truncate_chars(&line, MAX_MCP_STDERR_LOG_CHARS);
+        assert_eq!(preview.chars().count(), MAX_MCP_STDERR_LOG_CHARS + 1);
+        let detail = truncate_utf8_tail(&format!("{line} | {line} | {line}"), MAX_MCP_STDERR_DETAIL_BYTES);
+        assert!(detail.starts_with('…'));
+        assert!(detail.len() <= MAX_MCP_STDERR_DETAIL_BYTES + '…'.len_utf8());
     }
 
     #[test]

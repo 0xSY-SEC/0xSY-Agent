@@ -1,20 +1,24 @@
 //! 0xSY Recon sync proxy API.
 //!
 //! * `GET /api/recon/projects` — proxy Recon `GET /api/projects` and normalize to
-//!   `{projects: [{id, name}]}`. Unreachable/timeout/non-2xx/malformed Recon responses return
-//!   `502 {"error": "recon unreachable: ..."}`.
+//!   `{projects: [{id, name}]}`. Upstream 404/400 map to their own readable errors, timeouts map
+//!   to 504, and connection/DNS/protocol failures map to `502 {"error": "recon unreachable: ..."}`.
 //! * `POST /api/projects/{id}/recon-sync` — pull a Recon project's scope (and optionally all
-//!   assets, paginated at 2000/page with a 50-page cap), merge/replace the project's
-//!   `domains` / `ips` / `cidrs`, persist the updated scope and return the sync summary.
-//!   Unknown 0xSY-Agent project → 404; invalid body/params → 400; Recon failures → 502.
+//!   assets, paginated at 2000/page with a 50-page cap and adaptive page-size reduction when a
+//!   page exceeds the 8 MiB response limit), merge/replace the project's `domains` / `ips` /
+//!   `cidrs`, persist the updated scope and return the sync summary. Unknown 0xSY-Agent project
+//!   → 404; invalid body/params or upstream 400 → 400; upstream 404 project → 404; empty replace
+//!   guard → 409 with the skipped/over-limit summary; timeout → 504; other Recon failures → 502.
+//!   The sync is transactional: any Recon fetch/parse failure leaves the project unchanged.
 
 use super::api::json_error;
 use super::project_api::{project_error_response, validate_project_id};
 use super::WebState;
-use crate::projects::{Project, ProjectError};
+use crate::projects::ProjectError;
 use crate::recon::{
-    RECON_SYNC_DEADLINE, ReconSyncMode, ScopeSyncResult, apply_recon_sync_with_options,
-    fetch_all_assets_for_kinds, fetch_scope_with_deadline, sync_asset_kinds,
+    RECON_SYNC_DEADLINE, ReconClientError, ReconSyncMode, ScopeSyncResult,
+    apply_prepared_recon_sync, fetch_all_assets_for_kinds, fetch_scope_with_deadline,
+    prepare_recon_sync, sync_asset_kinds,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -27,6 +31,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 const MAX_RECON_PROJECT_ID_CHARS: usize = 200;
+const EMPTY_REPLACE_CONFLICT: &str = "Recon 项目 scope/资产为空，替换会清空授权范围，已中止";
 
 /// Routes owned by the Recon sync API (merged before `api`'s catch-all).
 pub fn router() -> Router<Arc<WebState>> {
@@ -49,11 +54,75 @@ struct ReconSyncRequest {
     allow_empty_scope: Option<bool>,
 }
 
-fn recon_unavailable(err: impl Into<String>) -> Response {
-    json_error(
-        StatusCode::BAD_GATEWAY,
-        format!("recon unreachable: {}", err.into()),
-    )
+fn recon_error_response(err: ReconClientError) -> Response {
+    match err {
+        ReconClientError::HttpStatus(404) => json_error(
+            StatusCode::NOT_FOUND,
+            "recon endpoint not found (HTTP 404)".to_string(),
+        ),
+        ReconClientError::HttpStatus(400) => json_error(
+            StatusCode::BAD_REQUEST,
+            "recon rejected request (HTTP 400): invalid parameters".to_string(),
+        ),
+        ReconClientError::HttpStatus(code) => {
+            json_error(StatusCode::BAD_GATEWAY, format!("recon returned HTTP {code}"))
+        }
+        ReconClientError::DeadlineExceeded => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "recon timed out: recon sync deadline exceeded".to_string(),
+        ),
+        ReconClientError::RequestTimeout => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "recon timed out: request timed out".to_string(),
+        ),
+        ReconClientError::ResponseTooLarge => json_error(
+            StatusCode::BAD_GATEWAY,
+            "recon response exceeded 8 MiB size limit".to_string(),
+        ),
+        ReconClientError::PaginationLimit => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("recon asset sync failed: {}", ReconClientError::PaginationLimit),
+        ),
+        ReconClientError::InvalidJson => json_error(
+            StatusCode::BAD_GATEWAY,
+            "recon protocol error: invalid JSON response from recon".to_string(),
+        ),
+        ReconClientError::Transport(message) | ReconClientError::Other(message) => {
+            json_error(StatusCode::BAD_GATEWAY, format!("recon unreachable: {message}"))
+        }
+    }
+}
+
+fn recon_sync_error_response(err: ReconClientError, recon_project_id: &str) -> Response {
+    match err {
+        ReconClientError::HttpStatus(404) => json_error(
+            StatusCode::NOT_FOUND,
+            format!("recon project not found: {recon_project_id}"),
+        ),
+        ReconClientError::HttpStatus(400) => json_error(
+            StatusCode::BAD_REQUEST,
+            "recon rejected sync request (HTTP 400): invalid parameters".to_string(),
+        ),
+        other => recon_error_response(other),
+    }
+}
+
+fn recon_conflict_response(message: String, preview: Option<&ScopeSyncResult>) -> Response {
+    match preview {
+        Some(preview) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": message,
+                "synced": &preview.synced,
+                "ip_counts": &preview.ip_counts,
+                "over_limit": &preview.over_limit,
+                "skipped_invalid": &preview.skipped_invalid,
+                "skipped_invalid_total": preview.skipped_invalid_total,
+            })),
+        )
+            .into_response(),
+        None => json_error(StatusCode::CONFLICT, message),
+    }
 }
 
 fn normalize_recon_project_id(raw: Option<&str>) -> Result<String, String> {
@@ -93,7 +162,7 @@ async fn list_recon_projects(State(state): State<Arc<WebState>>) -> Response {
     };
     match state.recon.list_projects(&base_url).await {
         Ok(projects) => Json(json!({ "projects": projects })).into_response(),
-        Err(err) => recon_unavailable(err),
+        Err(err) => recon_error_response(err),
     }
 }
 
@@ -140,7 +209,7 @@ async fn sync_project_recon(
     .await
     {
         Ok(response) => response,
-        Err(err) => return recon_unavailable(err),
+        Err(err) => return recon_sync_error_response(err, &recon_project_id),
     };
     let assets = if include_assets {
         let kinds = sync_asset_kinds(scope_response.counts.as_ref());
@@ -154,7 +223,7 @@ async fn sync_project_recon(
         .await
         {
             Ok(assets) => assets,
-            Err(err) => return recon_unavailable(err),
+            Err(err) => return recon_sync_error_response(err, &recon_project_id),
         }
     } else {
         Vec::new()
@@ -162,32 +231,36 @@ async fn sync_project_recon(
 
     let projects = Arc::clone(&state.projects);
     let project_id = id.clone();
-    let updated = tokio::task::spawn_blocking(move || -> Result<(Project, ScopeSyncResult), ProjectError> {
-        projects.modify_project(&project_id, |current| {
-            let result = apply_recon_sync_with_options(
-                current.scope.as_ref(),
-                &scope_response.scope,
-                &assets,
-                mode,
-                include_private_ips,
-            );
+    let updated = tokio::task::spawn_blocking(move || {
+        // Validation, IP classification, domain mapping and dedup happen before taking the
+        // project write lock inside `modify_project`.
+        let prepared = prepare_recon_sync(&scope_response.scope, &assets, include_private_ips);
+        let replace_preview = if matches!(mode, ReconSyncMode::Replace)
+            && !allow_empty_scope
+            && !prepared.has_scope_entries()
+        {
+            Some(apply_prepared_recon_sync(None, &prepared, ReconSyncMode::Replace))
+        } else {
+            None
+        };
+        let outcome = projects.modify_project(&project_id, |current| {
+            let result = apply_prepared_recon_sync(current.scope.as_ref(), &prepared, mode);
             if matches!(mode, ReconSyncMode::Replace)
                 && !allow_empty_scope
                 && !result.scope.is_enforced()
             {
-                return Err(ProjectError::Conflict(
-                    "Recon 项目 scope/资产为空，替换会清空授权范围，已中止".to_string(),
-                ));
+                return Err(ProjectError::Conflict(EMPTY_REPLACE_CONFLICT.to_string()));
             }
             let mut updated = current.clone();
             updated.scope = Some(result.scope.clone());
             Ok((updated, result))
-        })
+        });
+        (outcome, replace_preview)
     })
     .await;
 
     match updated {
-        Ok(Ok((project, result))) => {
+        Ok((Ok((project, result)), _)) => {
             // Persisted empty scopes normalize to `None`; the sync response still returns the
             // resulting scope object with all fields (matching the documented response shape).
             let scope = project.scope.unwrap_or_else(|| result.scope.clone());
@@ -207,7 +280,12 @@ async fn sync_project_recon(
             }))
             .into_response()
         }
-        Ok(Err(err)) => project_error_response(err),
+        Ok((Err(ProjectError::Conflict(message)), preview))
+            if message == EMPTY_REPLACE_CONFLICT && preview.is_some() =>
+        {
+            recon_conflict_response(message, preview.as_ref())
+        }
+        Ok((Err(err), _)) => project_error_response(err),
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("recon sync task failed: {err}"),
@@ -222,8 +300,8 @@ mod tests {
     use crate::config::Config;
     use crate::mcp::McpManager;
     use crate::recon::{
-        ReconAsset, ReconAssetsPage, ReconClient, ReconCounts, ReconProject, ReconScope,
-        ReconScopeResponse,
+        ReconAsset, ReconAssetsPage, ReconClient, ReconClientError, ReconCounts, ReconProject,
+        ReconScope, ReconScopeResponse,
     };
     use crate::tools::ToolRegistry;
     use async_trait::async_trait;
@@ -238,8 +316,8 @@ mod tests {
 
     #[derive(Clone)]
     enum AssetMode {
-        Pages(Vec<Result<ReconAssetsPage, String>>),
-        Repeat(Result<ReconAssetsPage, String>),
+        Pages(Vec<Result<ReconAssetsPage, ReconClientError>>),
+        Repeat(Result<ReconAssetsPage, ReconClientError>),
         ByKind(HashMap<String, Vec<ReconAsset>>),
     }
 
@@ -249,8 +327,8 @@ mod tests {
     }
 
     struct FakeReconInner {
-        projects: Result<Vec<ReconProject>, String>,
-        scope: Result<ReconScopeResponse, String>,
+        projects: Result<Vec<ReconProject>, ReconClientError>,
+        scope: Result<ReconScopeResponse, ReconClientError>,
         asset_mode: AssetMode,
         project_calls: Mutex<Vec<String>>,
         scope_calls: Mutex<Vec<(String, String)>>,
@@ -274,7 +352,7 @@ mod tests {
             }
         }
 
-        fn with_projects(mut self, projects: Result<Vec<ReconProject>, String>) -> Self {
+        fn with_projects(mut self, projects: Result<Vec<ReconProject>, ReconClientError>) -> Self {
             Arc::get_mut(&mut self.inner)
                 .expect("fake recon builder called after clone")
                 .projects = projects;
@@ -284,18 +362,25 @@ mod tests {
         fn with_scope_error(mut self, err: &str) -> Self {
             Arc::get_mut(&mut self.inner)
                 .expect("fake recon builder called after clone")
-                .scope = Err(err.to_string());
+                .scope = Err(ReconClientError::Other(err.to_string()));
             self
         }
 
-        fn with_assets(mut self, pages: Vec<Result<ReconAssetsPage, String>>) -> Self {
+        fn with_scope_client_error(mut self, err: ReconClientError) -> Self {
+            Arc::get_mut(&mut self.inner)
+                .expect("fake recon builder called after clone")
+                .scope = Err(err);
+            self
+        }
+
+        fn with_assets(mut self, pages: Vec<Result<ReconAssetsPage, ReconClientError>>) -> Self {
             Arc::get_mut(&mut self.inner)
                 .expect("fake recon builder called after clone")
                 .asset_mode = AssetMode::Pages(pages);
             self
         }
 
-        fn with_repeated_assets(mut self, page: Result<ReconAssetsPage, String>) -> Self {
+        fn with_repeated_assets(mut self, page: Result<ReconAssetsPage, ReconClientError>) -> Self {
             Arc::get_mut(&mut self.inner)
                 .expect("fake recon builder called after clone")
                 .asset_mode = AssetMode::Repeat(page);
@@ -325,7 +410,10 @@ mod tests {
         }
     }
 
-    fn ok_page(total: usize, assets: Vec<(&str, &str)>) -> Result<ReconAssetsPage, String> {
+    fn ok_page(
+        total: usize,
+        assets: Vec<(&str, &str)>,
+    ) -> Result<ReconAssetsPage, ReconClientError> {
         Ok(ReconAssetsPage {
             total,
             assets: assets
@@ -355,7 +443,7 @@ mod tests {
 
     #[async_trait]
     impl ReconClient for FakeRecon {
-        async fn list_projects(&self, base_url: &str) -> Result<Vec<ReconProject>, String> {
+        async fn list_projects(&self, base_url: &str) -> Result<Vec<ReconProject>, ReconClientError> {
             self.inner.project_calls.lock().unwrap().push(base_url.to_string());
             self.inner.projects.clone()
         }
@@ -365,7 +453,7 @@ mod tests {
             base_url: &str,
             project_id: &str,
             _timeout: Duration,
-        ) -> Result<ReconScopeResponse, String> {
+        ) -> Result<ReconScopeResponse, ReconClientError> {
             self.inner
                 .scope_calls
                 .lock()
@@ -382,7 +470,7 @@ mod tests {
             offset: usize,
             limit: usize,
             _timeout: Duration,
-        ) -> Result<ReconAssetsPage, String> {
+        ) -> Result<ReconAssetsPage, ReconClientError> {
             let index = {
                 let mut calls = self.inner.asset_calls.lock().unwrap();
                 calls.push((
@@ -570,14 +658,20 @@ mod tests {
         assert_eq!(body["synced"], json!({"domains": 3, "ips": 2, "cidrs": 1}));
         assert_eq!(
             body["ip_counts"],
-            json!({"public": 1, "private_excluded": 0, "unsafe_excluded": 0})
+            json!({"public": 2, "private_excluded": 0, "unsafe_excluded": 0})
         );
         assert_eq!(body["over_limit"], json!([]));
         assert_eq!(body["skipped_invalid"], json!([]));
         assert_eq!(body["skipped_invalid_total"], 0);
         assert_eq!(
             body["scope"]["domains"],
-            json!(["old.example.com", "example.com", "api.example.com", "dev.example.com"])
+            json!([
+                "old.example.com",
+                "example.com",
+                "*.example.com",
+                "*.api.example.com",
+                "*.dev.example.com"
+            ])
         );
         assert_eq!(
             body["scope"]["ips"],
@@ -589,7 +683,19 @@ mod tests {
         assert_eq!(body["scope"]["allow_ip_direct"], true);
 
         let stored = state.projects.get(&project_id).unwrap().scope.unwrap();
-        assert_eq!(stored.domains, vec!["old.example.com", "example.com", "api.example.com", "dev.example.com"]);
+        assert_eq!(
+            stored.domains,
+            vec![
+                "old.example.com",
+                "example.com",
+                "*.example.com",
+                "*.api.example.com",
+                "*.dev.example.com"
+            ]
+        );
+        assert!(stored.check_url("https://api.example.com/").is_ok());
+        assert!(stored.check_url("https://example.com/").is_ok());
+        assert!(stored.check_url("https://deep.api.example.com/").is_ok());
         assert_eq!(stored.ips, vec!["203.0.113.1", "192.0.2.10", "198.51.100.7"]);
         assert_eq!(stored.cidrs, vec!["10.0.0.0/24", "192.0.2.0/24"]);
         assert_eq!(stored.exclude_domains, vec!["cdn.example.com"]);
@@ -655,7 +761,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["mode"], "replace");
-        assert_eq!(body["scope"]["domains"], json!(["example.org"]));
+        assert_eq!(body["scope"]["domains"], json!(["*.example.org"]));
         assert_eq!(body["scope"]["ips"], json!(["203.0.113.5"]));
         assert_eq!(body["scope"]["cidrs"], json!(["203.0.113.0/24"]));
         assert_eq!(body["scope"]["exclude_domains"], json!(["skip.example.com"]));
@@ -663,13 +769,13 @@ mod tests {
         assert_eq!(body["scope"]["allow_ip_direct"], true);
         assert_eq!(
             body["ip_counts"],
-            json!({"public": 0, "private_excluded": 0, "unsafe_excluded": 0})
+            json!({"public": 1, "private_excluded": 0, "unsafe_excluded": 0})
         );
         assert_eq!(body["over_limit"], json!([]));
         assert_eq!(body["skipped_invalid_total"], 0);
 
         let stored = state.projects.get(&project_id).unwrap().scope.unwrap();
-        assert_eq!(stored.domains, vec!["example.org"]);
+        assert_eq!(stored.domains, vec!["*.example.org"]);
         assert_eq!(stored.ips, vec!["203.0.113.5"]);
         assert_eq!(stored.cidrs, vec!["203.0.113.0/24"]);
         assert_eq!(stored.exclude_domains, vec!["skip.example.com"]);
@@ -696,13 +802,13 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["scope"]["domains"], json!(["example.com"]));
+        assert_eq!(body["scope"]["domains"], json!(["*.example.com"]));
         assert_eq!(body["scope"]["ips"], json!(["192.0.2.10"]));
         assert_eq!(body["scope"]["cidrs"], json!(["192.0.2.0/24"]));
         assert_eq!(body["synced"], json!({"domains": 1, "ips": 1, "cidrs": 1}));
         assert_eq!(
             body["ip_counts"],
-            json!({"public": 0, "private_excluded": 0, "unsafe_excluded": 0})
+            json!({"public": 1, "private_excluded": 0, "unsafe_excluded": 0})
         );
         let calls = handle.asset_calls();
         assert!(calls.is_empty(), "asset endpoint must not be called: {calls:?}");
@@ -754,7 +860,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body["scope"]["domains"],
-            json!(["declared.example.com"])
+            json!(["*.declared.example.com"])
         );
         assert_eq!(body["scope"]["ips"], json!(["203.0.113.9"]));
         assert_eq!(
@@ -840,7 +946,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body["scope"]["domains"],
-            json!(["good.example.com", "api.good.example.com"])
+            json!(["*.good.example.com", "*.api.good.example.com"])
         );
         assert_eq!(body["scope"]["ips"], json!(["192.0.2.1"]));
         assert_eq!(body["scope"]["cidrs"], json!(["192.0.2.0/24"]));
@@ -888,12 +994,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let error = body["error"].as_str().unwrap();
         assert!(
-            body["error"]
-                .as_str()
-                .is_some_and(|e| e.starts_with("recon unreachable:") && e.contains("exceeded 50 pages")),
+            error.contains("recon asset sync failed") && error.contains("exceeded 50 pages"),
             "{body}"
         );
+        assert!(!error.contains("recon unreachable"), "{body}");
         assert_eq!(endless_handle.asset_calls().len(), 50);
         assert!(state.projects.get(&project_id).unwrap().scope.is_none(), "failed sync must not persist scope");
 
@@ -967,6 +1073,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(body["error"].as_str().unwrap().contains("Recon 项目 scope/资产为空，替换会清空授权范围，已中止"));
+        assert_eq!(body["synced"], json!({"domains": 0, "ips": 0, "cidrs": 0}));
+        assert_eq!(
+            body["ip_counts"],
+            json!({"public": 0, "private_excluded": 0, "unsafe_excluded": 0})
+        );
+        assert_eq!(body["over_limit"], json!([]));
+        assert_eq!(body["skipped_invalid"], json!([]));
+        assert_eq!(body["skipped_invalid_total"], 0);
         let stored = state.projects.get(&project_id).unwrap().scope.unwrap();
         assert_eq!(stored.domains, vec!["keep.example.com"]);
         assert_eq!(stored.ips, vec!["203.0.113.4"]);
@@ -1103,7 +1217,7 @@ mod tests {
         }
         #[async_trait]
         impl ReconClient for BarrierRecon {
-            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, String> {
+            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, ReconClientError> {
                 Ok(Vec::new())
             }
             async fn fetch_scope(
@@ -1111,7 +1225,7 @@ mod tests {
                 _base_url: &str,
                 _project_id: &str,
                 _timeout: Duration,
-            ) -> Result<ReconScopeResponse, String> {
+            ) -> Result<ReconScopeResponse, ReconClientError> {
                 self.barrier.wait().await;
                 Ok(self.scopes.lock().unwrap().pop_front().expect("scope response"))
             }
@@ -1123,7 +1237,7 @@ mod tests {
                 _offset: usize,
                 _limit: usize,
                 _timeout: Duration,
-            ) -> Result<ReconAssetsPage, String> {
+            ) -> Result<ReconAssetsPage, ReconClientError> {
                 Ok(ReconAssetsPage { total: 0, assets: Vec::new() })
             }
         }
@@ -1158,8 +1272,8 @@ mod tests {
         assert_eq!(s1, StatusCode::OK, "{b1}");
         assert_eq!(s2, StatusCode::OK, "{b2}");
         let stored = state.projects.get(&project_id).unwrap().scope.unwrap();
-        assert!(stored.domains.contains(&"a.example.com".to_string()), "{stored:?}");
-        assert!(stored.domains.contains(&"b.example.com".to_string()), "{stored:?}");
+        assert!(stored.domains.contains(&"*.a.example.com".to_string()), "{stored:?}");
+        assert!(stored.domains.contains(&"*.b.example.com".to_string()), "{stored:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1171,7 +1285,7 @@ mod tests {
         }
         #[async_trait]
         impl ReconClient for GatedRecon {
-            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, String> {
+            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, ReconClientError> {
                 Ok(Vec::new())
             }
             async fn fetch_scope(
@@ -1179,7 +1293,7 @@ mod tests {
                 _base_url: &str,
                 _project_id: &str,
                 _timeout: Duration,
-            ) -> Result<ReconScopeResponse, String> {
+            ) -> Result<ReconScopeResponse, ReconClientError> {
                 Ok(self.scope.clone())
             }
             async fn fetch_assets(
@@ -1190,7 +1304,7 @@ mod tests {
                 _offset: usize,
                 _limit: usize,
                 _timeout: Duration,
-            ) -> Result<ReconAssetsPage, String> {
+            ) -> Result<ReconAssetsPage, ReconClientError> {
                 self.entered_assets.add_permits(1);
                 let _permit = self
                     .release_assets
@@ -1250,7 +1364,7 @@ mod tests {
         assert_eq!(stored.description, "patched while syncing");
         let scope = stored.scope.unwrap();
         assert!(scope.domains.contains(&"manual.example.com".to_string()), "{scope:?}");
-        assert!(scope.domains.contains(&"example.com".to_string()), "{scope:?}");
+        assert!(scope.domains.contains(&"*.example.com".to_string()), "{scope:?}");
     }
 
     #[tokio::test]
@@ -1261,7 +1375,7 @@ mod tests {
         }
         #[async_trait]
         impl ReconClient for KindAwareRecon {
-            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, String> {
+            async fn list_projects(&self, _base_url: &str) -> Result<Vec<ReconProject>, ReconClientError> {
                 Ok(Vec::new())
             }
             async fn fetch_scope(
@@ -1269,7 +1383,7 @@ mod tests {
                 _base_url: &str,
                 _project_id: &str,
                 _timeout: Duration,
-            ) -> Result<ReconScopeResponse, String> {
+            ) -> Result<ReconScopeResponse, ReconClientError> {
                 Ok(self.scope.clone())
             }
             async fn fetch_assets(
@@ -1280,7 +1394,7 @@ mod tests {
                 offset: usize,
                 _limit: usize,
                 _timeout: Duration,
-            ) -> Result<ReconAssetsPage, String> {
+            ) -> Result<ReconAssetsPage, ReconClientError> {
                 let kind_name = kind.unwrap_or_default();
                 self.calls.lock().unwrap().push(kind.map(str::to_string));
                 if matches!(kind_name, "url" | "endpoint") {
@@ -1338,7 +1452,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body["scope"]["domains"],
-            json!(["d.example.com", "s.example.com"])
+            json!(["*.d.example.com", "*.s.example.com"])
         );
         assert_eq!(body["scope"]["ips"], json!(["203.0.113.5"]));
         assert_eq!(*client.calls.lock().unwrap(), vec![
@@ -1346,5 +1460,274 @@ mod tests {
             Some("subdomain".to_string()),
             Some("ip".to_string())
         ]);
+    }
+
+    #[tokio::test]
+    async fn recon_sync_filters_declared_scope_ips_and_unsafe_cidrs() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("recon-scope-filter").await;
+        let dir = TempDir::new("recon-scope-filter");
+        let mut scope = scope_response();
+        scope.scope = ReconScope {
+            domains: vec!["example.com".into()],
+            ips: vec![
+                "203.0.113.5".into(),
+                "10.0.0.2".into(),
+                "127.0.0.1".into(),
+            ],
+            cidr: vec!["127.0.0.0/8".into(), "10.0.0.0/24".into()],
+        };
+        let fake = FakeRecon::new(scope);
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["scope"]["domains"], json!(["*.example.com"]));
+        assert_eq!(body["scope"]["ips"], json!(["203.0.113.5"]));
+        assert_eq!(body["scope"]["cidrs"], json!(["10.0.0.0/24"]));
+        assert_eq!(
+            body["ip_counts"],
+            json!({"public": 1, "private_excluded": 1, "unsafe_excluded": 1})
+        );
+        assert_eq!(body["skipped_invalid_total"], 3);
+        assert_eq!(body["synced"], json!({"domains": 1, "ips": 1, "cidrs": 1}));
+        let skipped = body["skipped_invalid"].as_array().unwrap();
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.ips"
+            && entry["value"] == "10.0.0.2"
+            && entry["reason"].as_str().unwrap().contains("private")));
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.ips"
+            && entry["value"] == "127.0.0.1"
+            && entry["reason"].as_str().unwrap().contains("unsafe")));
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.cidrs"
+            && entry["value"] == "127.0.0.0/8"
+            && entry["reason"].as_str().unwrap().contains("unsafe")));
+    }
+
+    #[tokio::test]
+    async fn recon_sync_empty_replace_409_includes_skipped_summary() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("recon-409-summary").await;
+        let dir = TempDir::new("recon-409-summary");
+        let mut scope = scope_response();
+        scope.scope = ReconScope {
+            domains: vec!["bad domain".into()],
+            ips: vec!["127.0.0.1".into(), "10.0.0.2".into()],
+            cidr: vec!["127.0.0.0/8".into()],
+        };
+        let fake = FakeRecon::new(scope);
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({"domains": ["keep.example.com"]})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1", "mode": "replace"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("Recon 项目 scope/资产为空"));
+        assert_eq!(body["synced"], json!({"domains": 0, "ips": 0, "cidrs": 0}));
+        assert_eq!(
+            body["ip_counts"],
+            json!({"public": 0, "private_excluded": 1, "unsafe_excluded": 1})
+        );
+        assert_eq!(body["over_limit"], json!([]));
+        assert_eq!(body["skipped_invalid_total"], 4);
+        let skipped = body["skipped_invalid"].as_array().unwrap();
+        assert_eq!(skipped.len(), 4, "{skipped:?}");
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.domains"
+            && entry["value"] == "bad domain"));
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.ips"
+            && entry["value"] == "10.0.0.2"));
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.ips"
+            && entry["value"] == "127.0.0.1"));
+        assert!(skipped.iter().any(|entry| entry["field"] == "scope.cidrs"
+            && entry["value"] == "127.0.0.0/8"));
+        assert_eq!(
+            state.projects.get(&project_id).unwrap().scope.unwrap().domains,
+            vec!["keep.example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn recon_sync_maps_upstream_status_timeout_and_size_errors() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("recon-error-map").await;
+        let dir = TempDir::new("recon-error-map");
+
+        // Upstream 404 (Recon project missing) → 404 with a project-specific hint.
+        let fake = FakeRecon::new(scope_response())
+            .with_scope_client_error(ReconClientError::HttpStatus(404));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("recon project not found") && error.contains("recon-1"), "{body}");
+        assert!(state.projects.get(&project_id).unwrap().scope.is_none());
+
+        // Upstream 400 → 400 with parameter-error hint.
+        let fake = FakeRecon::new(scope_response())
+            .with_scope_client_error(ReconClientError::HttpStatus(400));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("HTTP 400") && error.contains("invalid parameters"), "{body}");
+
+        // Upstream 5xx stays 502 but keeps the HTTP status and does not say "unreachable".
+        let fake = FakeRecon::new(scope_response())
+            .with_scope_client_error(ReconClientError::HttpStatus(500));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "recon returned HTTP 500");
+
+        // Deadline/timeout → 504 with readable timeout message.
+        let fake = FakeRecon::new(scope_response())
+            .with_scope_client_error(ReconClientError::DeadlineExceeded);
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("recon timed out") && error.contains("deadline"), "{body}");
+
+        // Response over 8 MiB after all page-size retries → readable 502, no scope persisted.
+        let fake = FakeRecon::new(scope_response())
+            .with_repeated_assets(Err(ReconClientError::ResponseTooLarge));
+        let handle = fake.clone();
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({"domains": ["keep.example.com"]})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1", "include_assets": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("8 MiB") && !error.contains("recon unreachable"), "{body}");
+        let calls = handle.asset_calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls.iter().all(|call| call.2.as_deref() == Some("domain")));
+        assert_eq!(
+            calls.iter().map(|call| call.4).collect::<Vec<_>>(),
+            vec![2000, 1000, 500, 200]
+        );
+        assert_eq!(
+            state.projects.get(&project_id).unwrap().scope.unwrap().domains,
+            vec!["keep.example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_recon_projects_maps_upstream_status_and_timeout_errors() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("recon-list-errors").await;
+        let dir = TempDir::new("recon-list-errors");
+
+        let fake = FakeRecon::new(scope_response())
+            .with_projects(Err(ReconClientError::HttpStatus(404)));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let (status, body) = send(&app, "GET", "/api/recon/projects", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("recon endpoint not found"));
+
+        let fake = FakeRecon::new(scope_response())
+            .with_projects(Err(ReconClientError::HttpStatus(400)));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let (status, body) = send(&app, "GET", "/api/recon/projects", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("HTTP 400"));
+
+        let fake = FakeRecon::new(scope_response())
+            .with_projects(Err(ReconClientError::RequestTimeout));
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let (status, body) = send(&app, "GET", "/api/recon/projects", None).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn recon_sync_fetches_all_kinds_when_counts_by_kind_is_empty() {
+        let _home = crate::config::test_support::IsolatedOxsyHome::new("recon-empty-counts").await;
+        let dir = TempDir::new("recon-empty-counts");
+        let mut scope = scope_response();
+        scope.scope = ReconScope::default();
+        scope.counts = Some(ReconCounts { by_kind: HashMap::new() });
+        let fake = FakeRecon::new(scope).with_assets_by_kind(kind_map(vec![
+            ("domain", vec![("domain", "example.com")]),
+            ("subdomain", vec![("subdomain", "api.example.com")]),
+            ("ip", vec![("ip", "203.0.113.9")]),
+        ]));
+        let handle = fake.clone();
+        let state = make_state(&dir, fake);
+        let app = app_for(&state);
+        let project_id = create_project(&app, &state, json!({})).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/projects/{project_id}/recon-sync"),
+            Some(json!({"recon_project_id": "recon-1", "include_assets": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["scope"]["domains"],
+            json!(["*.example.com", "*.api.example.com"])
+        );
+        assert_eq!(body["scope"]["ips"], json!(["203.0.113.9"]));
+        assert_eq!(
+            handle
+                .asset_calls()
+                .iter()
+                .map(|call| call.2.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("domain".to_string()),
+                Some("subdomain".to_string()),
+                Some("ip".to_string())
+            ]
+        );
     }
 }

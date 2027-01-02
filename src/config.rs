@@ -477,8 +477,9 @@ pub struct Config {
     /// Permission rules merged (unioned) from all settings layers.
     pub permissions: PermissionSettings,
     /// Dangerous-operation gate: prompts before delete / move / overwrite / disk / remote
-    /// destruction even in `bypassPermissions` (default enabled, `high_and_medium`).
-    /// Deletes always prompt regardless of `level` and are never exempted by `exempt_paths`.
+    /// destruction / non-safe HTTP method replay in every mode including `bypassPermissions`
+    /// (default enabled, `high_and_medium`). Deletes ignore `level`/`exempt_paths`;
+    /// `enabled=false` turns the whole gate off.
     /// Env: `OXSY_RISK_GATE`, `OXSY_RISK_GATE_LEVEL`, `OXSY_RISK_GATE_EXEMPT_PATHS`.
     pub risk_gate: crate::tools::risk::RiskGateSettings,
     /// Tool hooks merged from all settings layers.
@@ -1862,11 +1863,12 @@ impl Config {
     }
 }
 
-/// Whether a Recon base URL IP literal is in a blocked link-local / metadata / unspecified /
-/// multicast range. Loopback and RFC1918 / ULA intranet addresses stay allowed because Recon is
-/// commonly deployed on the same host or LAN.
-fn recon_url_ip_blocked(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+/// Whether a Recon base URL IP literal (or a hostname's resolved address) is in a blocked
+/// reserved / link-local / metadata / documentation / unspecified / multicast / broadcast range.
+/// Loopback and RFC1918 / ULA intranet addresses stay allowed because Recon is commonly
+/// deployed on the same host or LAN.
+pub(crate) fn recon_url_ip_blocked(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv6Addr};
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         IpAddr::V4(_) => ip,
@@ -1874,10 +1876,15 @@ fn recon_url_ip_blocked(ip: std::net::IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
-            (octets[0] == 169 && octets[1] == 254)
-                || v4 == Ipv4Addr::new(100, 100, 100, 200)
-                || octets[0] == 0
-                || (224..=239).contains(&octets[0])
+            (octets[0] == 0)
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 169 && octets[1] == 254)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                || octets[0] >= 224
         }
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
@@ -1890,10 +1897,12 @@ fn recon_url_ip_blocked(ip: std::net::IpAddr) -> bool {
 }
 
 /// Validate and normalize a 0xSY Recon base URL: must be a non-empty `http://` or `https://`
-/// URL without credentials, query or fragment, and must not target link-local / cloud
-/// metadata / unspecified / multicast addresses or metadata hostnames. Loopback and RFC1918 /
-/// ULA intranet addresses are allowed. Trailing slashes are stripped so endpoint construction
-/// can safely join `/api/...` paths.
+/// URL without credentials, query or fragment, and must not target reserved / link-local /
+/// documentation / cloud metadata / unspecified / multicast / broadcast addresses or metadata
+/// hostnames. Loopback and RFC1918 / ULA intranet addresses are allowed. This is the synchronous
+/// literal validation used for config load/PUT; [`crate::recon::HttpReconClient`] additionally
+/// resolves hostnames at connection time with the same blocked-range policy. Trailing slashes
+/// are stripped so endpoint construction can safely join `/api/...` paths.
 pub fn normalize_recon_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1929,10 +1938,10 @@ pub fn normalize_recon_base_url(raw: &str) -> Result<String, String> {
     }
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) if recon_url_ip_blocked(std::net::IpAddr::V4(ip)) => {
-            return Err("must not target link-local, metadata, unspecified or multicast addresses".to_string());
+            return Err("must not target reserved, link-local, metadata, unspecified or multicast addresses".to_string());
         }
         Some(url::Host::Ipv6(ip)) if recon_url_ip_blocked(std::net::IpAddr::V6(ip)) => {
-            return Err("must not target link-local, metadata, unspecified or multicast addresses".to_string());
+            return Err("must not target reserved, link-local, metadata, unspecified or multicast addresses".to_string());
         }
         _ => {}
     }
@@ -3374,5 +3383,116 @@ mod tests {
         let mut invalid = Config::default();
         invalid.log_retention_days = 0;
         assert!(invalid.validate_effective().is_err());
+    }
+}
+
+#[cfg(test)]
+mod recon_base_url_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_recon_base_url_blocks_reserved_and_special_ranges() {
+        for blocked in [
+            "http://0.0.0.0:18090",
+            "http://0.1.2.3:18090",
+            "http://100.64.0.1:18090",
+            "http://100.100.100.200:18090",
+            "http://169.254.169.254:18090",
+            "http://192.0.0.1:18090",
+            "http://192.0.2.10:18090",
+            "http://198.18.0.1:18090",
+            "http://198.19.255.254:18090",
+            "http://198.51.100.7:18090",
+            "http://203.0.113.5:18090",
+            "http://224.0.0.1:18090",
+            "http://240.0.0.1:18090",
+            "http://255.255.255.255:18090",
+            "http://[::]:18090",
+            "http://[fe80::1]:18090",
+            "http://[ff02::1]:18090",
+            "http://[fd00:ec2::254]:18090",
+            "http://[::ffff:169.254.169.254]:18090",
+            "http://[::ffff:100.100.100.200]:18090",
+            // Decimal IPv4 literal form of 169.254.169.254.
+            "http://2852039166:18090",
+        ] {
+            let err = normalize_recon_base_url(blocked).unwrap_err();
+            assert!(
+                err.contains("must not target"),
+                "{blocked}: expected blocked-range error, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_recon_base_url_allows_loopback_and_private_intranet_targets() {
+        for allowed in [
+            "http://127.0.0.1:18090",
+            "http://[::1]:18090",
+            "http://[::ffff:127.0.0.1]:18090",
+            "http://10.0.0.5:18090",
+            "http://172.16.0.5:18090",
+            "http://192.168.1.20:18090",
+            "http://[fc00::1]:18090",
+            "http://[fd12:3456::1]:18090",
+            "http://localhost:18090",
+            "http://recon.test:18090",
+            "http://127.0.0.1.nip.io:18090",
+        ] {
+            assert!(
+                normalize_recon_base_url(allowed).is_ok(),
+                "{allowed} should pass literal validation"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_recon_base_url_rejects_metadata_hostnames_with_trailing_dot_and_mixed_case() {
+        for blocked in [
+            "http://metadata:18090",
+            "http://metadata.:18090",
+            "http://METADATA:18090",
+            "http://metadata.google.internal:18090",
+            "http://metadata.google.internal.:18090",
+            "http://Metadata.Google.Internal:18090",
+        ] {
+            let err = normalize_recon_base_url(blocked).unwrap_err();
+            assert!(err.contains("metadata"), "{blocked}: {err}");
+        }
+    }
+
+    #[test]
+    fn recon_url_ip_blocked_handles_ipv4_mapped_and_ipv6_classes() {
+        use std::net::IpAddr;
+        for blocked in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "100.127.255.255",
+            "192.0.0.9",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "ff02::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            // IPv4-mapped loopback normalizes to allowed loopback.
+            let expected = blocked != "::ffff:127.0.0.1";
+            assert_eq!(recon_url_ip_blocked(ip), expected, "{blocked}");
+        }
+        for allowed in ["127.0.0.1", "10.0.0.1", "172.31.255.254", "192.168.1.1", "::1", "fc00::1"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!recon_url_ip_blocked(ip), "{allowed}");
+        }
     }
 }

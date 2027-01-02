@@ -1570,7 +1570,9 @@ def main():
             )
             r.check(
                 "prompt_main_dispatcher_split_no_executor_sections",
-                "# Main agent role: dispatch and advise only" in sys_text
+                "# Main agent role: lead directly, delegate when it pays off" in sys_text
+                and "Handle small tasks directly" in sys_text
+                and "Never perform task execution directly" not in sys_text
                 and "# Doing tasks" not in sys_text
                 and "# Using your tools" not in sys_text,
                 "system excerpt=%s" % sys_text[:300],

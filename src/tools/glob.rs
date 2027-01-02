@@ -10,6 +10,7 @@
 //! - Read-only and safe to run concurrently.
 
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::file_read::resolve_confined_path;
 use crate::tools::util::{display_path, input_schema_for, project_walker, resolve_path, to_slash_path};
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -126,11 +127,36 @@ impl Tool for GlobTool {
             return Err(ToolError::new("glob: `pattern` must not be empty"));
         }
 
-        let base = match parsed.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => resolve_path(&ctx.cwd, p),
-            None => ctx.cwd.clone(),
+        // The search path is confined to the project working directory (same rules as
+        // `read`/`write`/`edit`: lexical `..`, absolute paths and symlink escapes are
+        // canonicalized and must stay inside `ctx.cwd`). `base` keeps the model-facing path
+        // for display/pattern normalization, while `real_base` is used for filesystem access.
+        let (base, real_base) = match parsed.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                let candidate = resolve_path(&ctx.cwd, p);
+                match resolve_confined_path(&ctx.cwd, &candidate) {
+                    Ok(real) => (candidate, real),
+                    Err(msg) => {
+                        return Ok(glob_error(
+                            raw_pattern,
+                            "outside project directory",
+                            format!("glob: access denied for search path `{p}`: {msg}"),
+                        ));
+                    }
+                }
+            }
+            None => match resolve_confined_path(&ctx.cwd, &ctx.cwd) {
+                Ok(real) => (ctx.cwd.clone(), real),
+                Err(msg) => {
+                    return Ok(glob_error(
+                        raw_pattern,
+                        "cannot access path",
+                        format!("glob: cannot resolve project directory: {msg}"),
+                    ));
+                }
+            },
         };
-        match std::fs::metadata(&base) {
+        match std::fs::metadata(&real_base) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
                 return Ok(glob_error(
@@ -171,25 +197,27 @@ impl Tool for GlobTool {
         };
 
         let mut matched: Vec<String> = Vec::new();
-        for entry in project_walker(&base).build().filter_map(Result::ok) {
+        for entry in project_walker(&real_base).build().filter_map(Result::ok) {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
             let path = entry.path();
-            let rel = path.strip_prefix(&base).unwrap_or(path);
+            let rel = path.strip_prefix(&real_base).unwrap_or(path);
             if matcher.is_match(to_slash_path(rel)) {
-                matched.push(display_path(path, &ctx.cwd));
+                let display = display_path(&base.join(rel), &ctx.cwd);
+                matched.push(display);
             }
         }
         matched.sort();
         let total = matched.len();
 
         if total == 0 {
-            return Ok(ToolResult::ok(format!(
+            let content = crate::logs::redact_text(&format!(
                 "No files found matching `{raw_pattern}` in {}.",
                 base.display()
-            ))
-            .with_summary(format!("glob {raw_pattern} → 0 matches")));
+            ));
+            let summary = crate::logs::redact_text(&format!("glob {raw_pattern} → 0 matches"));
+            return Ok(ToolResult::ok(content).with_summary(summary));
         }
 
         let truncated = total > MAX_GLOB_RESULTS;
@@ -201,11 +229,12 @@ impl Tool for GlobTool {
                 "… [truncated: showing {shown} of {total} matches; use a more specific pattern or path.]\n"
             ));
         }
-        let summary = format!(
+        let content = crate::logs::redact_text(&content);
+        let summary = crate::logs::redact_text(&format!(
             "glob {raw_pattern} → {total} match{}{}",
             if total == 1 { "" } else { "es" },
             if truncated { " (truncated)" } else { "" }
-        );
+        ));
         Ok(ToolResult::ok(content).with_summary(summary))
     }
 }
@@ -300,6 +329,54 @@ mod tests {
         assert_eq!(lines[MAX_GLOB_RESULTS - 1], "f199.txt");
         assert!(lines[MAX_GLOB_RESULTS].contains("showing 200 of 205 matches"), "{}", lines[MAX_GLOB_RESULTS]);
         assert!(result.summary.unwrap().contains("205 matches (truncated)"));
+    }
+
+    #[tokio::test]
+    async fn confines_search_path_and_redacts_matches() {
+        let dir = TempDir::new("glob-confine");
+        let outside = TempDir::new("glob-confine-outside");
+        let ctx = dir.ctx();
+        write_file(dir.path(), "inside.txt", "x");
+        write_file(outside.path(), "outside.txt", "x");
+
+        // Absolute paths outside the project and `..` traversal are rejected.
+        let abs_outside = outside.path().to_string_lossy().into_owned();
+        for (path, label) in [(abs_outside.as_str(), "absolute"), ("..", "parent")] {
+            let result = GlobTool::new()
+                .call(json!({"pattern": "**/*", "path": path}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "{label}: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{label}: {}", result.content);
+        }
+
+        // Absolute paths inside the project still work.
+        let abs_inside = dir.path().to_string_lossy().into_owned();
+        let result = GlobTool::new()
+            .call(json!({"pattern": "**/*.txt", "path": abs_inside}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content, "inside.txt\n", "{}", result.content);
+
+        // Symlinks pointing outside the project are rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape-dir")).unwrap();
+            let result = GlobTool::new()
+                .call(json!({"pattern": "**/*", "path": "escape-dir"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "{}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{}", result.content);
+        }
+
+        // Matched paths are redacted before they reach the model.
+        write_file(dir.path(), "API_KEY=GLOB_INSIDE_SECRET_987654.txt", "x");
+        let result = GlobTool::new().call(json!({"pattern": "API_KEY*"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains("GLOB_INSIDE_SECRET_987654"), "{}", result.content);
+        assert!(result.content.contains("API_KEY="), "{}", result.content);
     }
 
     #[test]

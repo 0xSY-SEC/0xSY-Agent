@@ -168,10 +168,12 @@ export function configSaveToast(
     .map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
   let description: string;
   if (response.runtime_updated === false) {
+    // `runtime_updated=false` can also mean the effective value was unchanged (env or project
+    // layer overrides the user setting); only an explicit `restart_required` list means restart.
     description =
       restartLabels.length > 0
         ? `配置已保存；以下项需重启 oxsy web 后生效：${restartLabels.join("、")}`
-        : "配置已保存，需重启 oxsy web 后生效";
+        : "配置已保存，当前生效值未变化（可能被项目配置或环境变量覆盖）";
   } else if (restartLabels.length > 0) {
     description = `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`;
   } else {

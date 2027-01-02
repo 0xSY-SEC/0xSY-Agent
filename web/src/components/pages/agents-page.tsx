@@ -79,6 +79,15 @@ const BUILTIN_AGENT_META: Record<string, BuiltinAgentMeta> = {
     summary: "多来源在线调研：深度检索、对比产品/框架、收集社区观点并输出带引用的调研报告；默认后台运行。",
     backgroundDefault: true,
   },
+  "指挥": {
+    label: "主控 Agent（指挥）",
+    toolMode: "资产平台与协作工具白名单（无 shell）",
+    tools: ["recon_platform", "blackboard", "update_topology", "read", "glob", "grep"],
+    maxTurns: "50 轮",
+    summary:
+      "主控 Agent「指挥」：接入 0xSY Recon 资产平台，列项目/查 Scope、下发域名爆破/空间搜索/IP 段/端口扫描/JS 提取任务、等待或取消任务并拉取资产/站点/统计，把结果写入黑板/拓扑并汇报；默认后台运行，无 bash 权限。",
+    backgroundDefault: true,
+  },
   recon: {
     label: "攻击面测绘 Agent",
     toolMode: "测绘工具白名单（无 shell）",
@@ -104,7 +113,7 @@ const BUILTIN_AGENT_META: Record<string, BuiltinAgentMeta> = {
 };
 
 /** Fallback for older backends that do not return the `builtin` flag. */
-const FALLBACK_BUILTIN_AGENTS = new Set(["general-purpose", "explore", "research", "recon"]);
+const FALLBACK_BUILTIN_AGENTS = new Set(["general-purpose", "explore", "research", "recon", "指挥"]);
 
 type SourceFilter = "all" | "builtin" | "custom";
 

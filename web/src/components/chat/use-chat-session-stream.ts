@@ -8,7 +8,11 @@ import type { RetryNotice, RunAction } from "@/lib/stream";
 import { extractTaskNotifications } from "@/lib/subagent";
 import { setTopologyStreamProvider, setTopologyStreamProviderConnected } from "@/lib/topology-store";
 import type { SessionPlan, SseEvent, TaskNotification, TimelineItem } from "@/lib/types";
-import { mergePendingApprovalSnapshot, sessionTranscriptWarning } from "./chat-page-helpers";
+import {
+  hasMainRunActivitySinceOpenSnapshot,
+  mergePendingApprovalSnapshot,
+  sessionTranscriptWarning,
+} from "./chat-page-helpers";
 import type { PendingPermission } from "./permission-approval-card";
 
 export interface UseChatSessionStreamParams {
@@ -131,7 +135,12 @@ export function useChatSessionStream({
       if (loadingIdRef.current === sessionId || bufferingRef.current?.sessionId === sessionId) return;
       const seq = loadSeqRef.current;
       const revision = eventRevisionRef.current;
-      const runningAtRequest = runningRef.current || stoppingRef.current;
+      const runStateAtRequest = {
+        eventRevision: revision,
+        running: runningRef.current,
+        stopping: stoppingRef.current,
+        currentRunId: currentRunIdRef.current,
+      };
       const check = ++openCheckSeqRef.current;
       const pendingRequestedAt = Date.now();
       try {
@@ -142,10 +151,15 @@ export function useChatSessionStream({
         if (loadingIdRef.current === sessionId || bufferingRef.current?.sessionId === sessionId) return;
         const serverRunning = detail.running === true;
         const localSendInFlight = postingRef.current || branchBusyRef.current;
-        // A run that *started* while this snapshot was in flight (live `run_start` arrived after
-        // the request) is newer than the snapshot and must win over its `running: false`.
-        const runStartedSinceRequest = !runningAtRequest && (runningRef.current || stoppingRef.current);
-        if (!serverRunning && !localSendInFlight && !runStartedSinceRequest) {
+        // A run that started (or replaced an older run) while this snapshot was in flight is
+        // newer than the snapshot and must win over its `running: false`.
+        const runActivitySinceRequest = hasMainRunActivitySinceOpenSnapshot(runStateAtRequest, {
+          eventRevision: eventRevisionRef.current,
+          running: runningRef.current,
+          stopping: stoppingRef.current,
+          currentRunId: currentRunIdRef.current,
+        });
+        if (!serverRunning && !localSendInFlight && !runActivitySinceRequest) {
           // Server is idle now: this outranks any locally remembered run state. Correct it
           // before the guards below, which only protect newer live data for the *timeline*.
           const wasLocallyRunning = runningRef.current || stoppingRef.current;

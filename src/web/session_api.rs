@@ -240,12 +240,12 @@ async fn search_sessions(
         .get("session_id")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let project_filter = match validate_scope_filter(
+    let (project_filter, session_filter) = match validate_scope_filter(
         &state,
         raw_project_id.as_deref(),
         raw_session_id.as_deref(),
     ) {
-        Ok((project, _)) => project,
+        Ok((project, session)) => (project, session),
         Err(response) => return response,
     };
     let q = query.get("q").map(|s| s.trim()).unwrap_or("");
@@ -265,6 +265,7 @@ async fn search_sessions(
             needle_chars,
             limit,
             project_filter.as_deref(),
+            session_filter.as_deref(),
         )
     })
     .await;
@@ -284,6 +285,7 @@ fn search_sessions_blocking(
     needle_chars: usize,
     limit: usize,
     project_filter: Option<&str>,
+    session_filter: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     let read_dir = match std::fs::read_dir(&state.session_dir) {
         Ok(read_dir) => read_dir,
@@ -317,6 +319,11 @@ fn search_sessions_blocking(
     // like `GET /api/sessions` (`updated_at` = max(meta.updated_at, file mtime), tie id asc).
     let mut candidates: Vec<SearchCandidate> = Vec::new();
     for id in ids {
+        if let Some(session_id) = session_filter
+            && id.as_str() != session_id
+        {
+            continue;
+        }
         let meta = session_meta::load(&state.session_dir, &id);
         let effective_project_id = state.session_project_id(meta.as_ref());
         if let Some(filter) = project_filter {
@@ -412,6 +419,7 @@ fn search_sessions_blocking(
             make_snippet(&title, char_pos, needle_chars)
         });
         let project_name = state.project_name(candidate.effective_project_id.as_deref());
+        let commander = candidate.meta.as_ref().is_some_and(|meta| meta.commander);
         results.push(json!({
             "id": candidate.id,
             "title": title,
@@ -420,6 +428,7 @@ fn search_sessions_blocking(
             "match_count": match_count,
             "project_id": candidate.effective_project_id,
             "project_name": project_name,
+            "commander": commander,
         }));
     }
     Ok(results)
@@ -560,6 +569,7 @@ async fn fork_session(
         engagement_mode: orig_meta.engagement_mode,
         scope: orig_meta.scope.clone(),
         model: orig_meta.model.clone(),
+        commander: orig_meta.commander,
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -1145,6 +1155,7 @@ mod tests {
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
             scope: None,
             model: None,
+            commander: false,
         };
         session_meta::save(&state.session_dir, &meta).unwrap();
 
@@ -1332,6 +1343,57 @@ mod tests {
         let (st, body) = send(&app, get_req("/api/sessions/search?q=专项排查&limit=")).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn search_results_expose_commander_flag() {
+        let dir = TempDir::new("search-commander");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+
+        let save = |id: &str, title: &str, commander: bool, with_meta: bool| {
+            session::save_session(
+                &state.session_dir,
+                id,
+                &[MessageParam::user("shared needle COMMANDER_SEARCH_NEEDLE")],
+            )
+            .unwrap();
+            if with_meta {
+                let meta = SessionMeta::fresh(
+                    id,
+                    title,
+                    dir.path().to_string_lossy().into_owned(),
+                )
+                .with_commander(commander);
+                session_meta::save(&state.session_dir, &meta).unwrap();
+            }
+        };
+
+        save("search-cmd", "指挥搜索", true, true);
+        save("search-normal", "普通搜索", false, true);
+        save("search-legacy", "legacy title", false, false);
+
+        let (st, body) = send(
+            &app,
+            get_req("/api/sessions/search?q=COMMANDER_SEARCH_NEEDLE"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3, "{body}");
+        let flag = |id: &str| -> Option<bool> {
+            results
+                .iter()
+                .find(|row| row["id"] == id)
+                .and_then(|row| row["commander"].as_bool())
+        };
+        assert_eq!(flag("search-cmd"), Some(true), "{body}");
+        assert_eq!(flag("search-normal"), Some(false), "{body}");
+        assert_eq!(flag("search-legacy"), Some(false), "{body}");
     }
 
     #[tokio::test]
@@ -2105,6 +2167,64 @@ mod tests {
         let meta = session_meta::load(&state.session_dir, new_id).unwrap();
         assert!(meta.custom_title);
         assert_eq!(meta.title, "指定标题");
+    }
+
+    #[tokio::test]
+    async fn search_respects_session_id_filter() {
+        let dir = TempDir::new("search-session-filter");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+        let default_id = state.projects.default_project_id().unwrap();
+        for (id, time) in [("search-sess-a", 2_000u64), ("search-sess-b", 1_000u64)] {
+            session::save_session(
+                &state.session_dir,
+                id,
+                &[MessageParam::user(format!("needle_session_filter in {id}"))],
+            )
+            .unwrap();
+            let mut meta = session_meta::SessionMeta::fresh(
+                id,
+                format!("title {id}"),
+                dir.path().to_string_lossy().into_owned(),
+            )
+            .with_project_id(Some(default_id.clone()));
+            meta.updated_at_ms = time;
+            session_meta::save(&state.session_dir, &meta).unwrap();
+        }
+
+        let (st, body) = send(
+            &app,
+            get_req("/api/sessions/search?q=needle_session_filter"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["results"].as_array().unwrap().len(), 2, "{body}");
+
+        for sid in ["search-sess-a", "search-sess-b"] {
+            let (st, body) = send(
+                &app,
+                get_req(&format!(
+                    "/api/sessions/search?q=needle_session_filter&session_id={sid}"
+                )),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let results = body["results"].as_array().unwrap();
+            assert_eq!(results.len(), 1, "session_id filter must narrow results: {body}");
+            assert_eq!(results[0]["id"], sid);
+        }
+
+        let (st, body) = send(
+            &app,
+            get_req("/api/sessions/search?q=needle_session_filter&session_id=missing-session"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["results"], json!([]));
     }
 
     #[tokio::test]

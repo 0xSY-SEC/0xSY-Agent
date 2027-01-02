@@ -231,6 +231,40 @@ fn short_path_for_error(raw: &str) -> String {
     }
 }
 
+/// Reject path segments that Windows Win32 would silently reinterpret (trailing spaces/dots
+/// are stripped, reserved device names are mapped to devices), which could otherwise turn
+/// `".. "` into `".."` and escape the project root.
+fn validate_path_segment(segment: &str) -> Result<(), String> {
+    if segment.ends_with(' ') || segment.ends_with('.') {
+        return Err("path segments must not end with a space or `.`".to_string());
+    }
+    if is_windows_reserved_device_name(segment) {
+        return Err(format!(
+            "path segment `{segment}` is a reserved Windows device name"
+        ));
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(|ch| ch == ' ' || ch == '.');
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let is_com_or_lpt = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
+        })
+    };
+    is_com_or_lpt("COM") || is_com_or_lpt("LPT")
+}
+
 /// Normalize a user-supplied relative path to `/`-separated segments without `.`/empty parts.
 fn normalize_rel_path(raw: &str) -> Result<String, String> {
     let shown = short_path_for_error(raw);
@@ -252,7 +286,11 @@ fn normalize_rel_path(raw: &str) -> Result<String, String> {
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".." {
+        if segment == ".."
+            || segment
+                .trim_end_matches(|ch| ch == ' ' || ch == '.')
+                .eq("..")
+        {
             return Err(format!(
                 "invalid path \"{shown}\": parent directory segments are not allowed"
             ));
@@ -262,6 +300,8 @@ fn normalize_rel_path(raw: &str) -> Result<String, String> {
                 "invalid path \"{shown}\": absolute paths are not allowed"
             ));
         }
+        validate_path_segment(segment)
+            .map_err(|reason| format!("invalid path \"{shown}\": {reason}"))?;
         segments.push(segment);
     }
     Ok(segments.join("/"))
@@ -574,6 +614,10 @@ fn read_file_blocking(state: &WebState, query: &HashMap<String, String>) -> Resp
 
 /// Maximum size of a single uploaded file (100 MB).
 const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum total upload request body size (all parts + multipart framing).
+const MAX_UPLOAD_TOTAL_BYTES: u64 = 500 * 1024 * 1024;
+/// Maximum number of multipart parts accepted in one upload request.
+const MAX_UPLOAD_PARTS: usize = 100;
 /// Maximum length of an uploaded filename in bytes.
 const MAX_UPLOAD_NAME_BYTES: usize = 255;
 /// Maximum multipart part header block size.
@@ -747,6 +791,14 @@ fn validate_upload_filename(name: &str) -> Result<(), String> {
     if name.contains(':') {
         return Err("filename must not contain `:`".to_string());
     }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err("filename must not end with a space or `.`".to_string());
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(format!(
+            "filename must not use reserved Windows device name `{name}`"
+        ));
+    }
     if name.starts_with(UPLOAD_TEMP_PREFIX) {
         return Err("filename uses a reserved prefix".to_string());
     }
@@ -884,9 +936,16 @@ fn parse_content_disposition(value: &str) -> (String, HashMap<String, String>) {
     (kind, params)
 }
 
+struct FinalizedUpload {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct TempCleanup {
     paths: Vec<PathBuf>,
+    finalized: Vec<FinalizedUpload>,
+    committed: bool,
 }
 
 impl TempCleanup {
@@ -897,10 +956,34 @@ impl TempCleanup {
     fn release(&mut self, path: &Path) {
         self.paths.retain(|tracked| tracked != path);
     }
+
+    fn record_finalized(&mut self, target: PathBuf, backup: Option<PathBuf>) {
+        self.finalized.push(FinalizedUpload { target, backup });
+    }
+
+    /// Parsing completed: drop overwritten-file backups and keep the new targets.
+    fn commit(&mut self) {
+        for item in self.finalized.drain(..) {
+            if let Some(backup) = item.backup {
+                let _ = std::fs::remove_file(backup);
+            }
+        }
+        self.committed = true;
+    }
 }
 
 impl Drop for TempCleanup {
     fn drop(&mut self) {
+        if !self.committed {
+            // Roll back files finalized earlier in this request (malformed/oversized/too many
+            // parts) and restore any overwritten originals from their backups.
+            for item in self.finalized.drain(..).rev() {
+                let _ = std::fs::remove_file(&item.target);
+                if let Some(backup) = item.backup {
+                    let _ = std::fs::rename(&backup, &item.target);
+                }
+            }
+        }
         for path in self.paths.drain(..) {
             let _ = std::fs::remove_file(path);
         }
@@ -1114,30 +1197,41 @@ async fn finalize_upload_part(
             );
         }
     }
-    match tokio::fs::rename(&part.temp_path, &target_path).await {
-        Ok(()) => {}
-        Err(first_err) => {
-            let mut renamed = false;
-            if overwritten
-                && matches!(
-                    first_err.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                )
-                && std::fs::remove_file(&target_path).is_ok()
-            {
-                renamed = tokio::fs::rename(&part.temp_path, &target_path).await.is_ok();
-            }
-            if !renamed {
+    let backup_path = if overwritten {
+        let backup = folder.join(format!(
+            "{UPLOAD_TEMP_PREFIX}{}.bak",
+            uuid::Uuid::new_v4()
+        ));
+        match std::fs::rename(&target_path, &backup) {
+            Ok(()) => Some(backup),
+            Err(err) => {
                 let _ = tokio::fs::remove_file(&part.temp_path).await;
                 cleanup.release(&part.temp_path);
                 return UploadFileResult::failure(
                     part.name,
-                    format!("failed to save {}: {first_err}", part.target_rel),
+                    format!("failed to save {}: {err}", part.target_rel),
                 );
             }
         }
+    } else {
+        None
+    };
+    match tokio::fs::rename(&part.temp_path, &target_path).await {
+        Ok(()) => {}
+        Err(first_err) => {
+            if let Some(backup) = backup_path {
+                let _ = std::fs::rename(&backup, &target_path);
+            }
+            let _ = tokio::fs::remove_file(&part.temp_path).await;
+            cleanup.release(&part.temp_path);
+            return UploadFileResult::failure(
+                part.name,
+                format!("failed to save {}: {first_err}", part.target_rel),
+            );
+        }
     }
     cleanup.release(&part.temp_path);
+    cleanup.record_finalized(target_path, backup_path);
     UploadFileResult::success(part.name, part.target_rel, part.size, overwritten)
 }
 
@@ -1148,6 +1242,8 @@ async fn parse_multipart_files(
     folder: &Path,
     folder_rel: &str,
     max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_parts: usize,
 ) -> Result<Vec<UploadFileResult>, Response> {
     let first_delim = format!("--{boundary}").into_bytes();
     let inner_delim = format!("\r\n--{boundary}").into_bytes();
@@ -1158,6 +1254,8 @@ async fn parse_multipart_files(
     let mut results: Vec<UploadFileResult> = Vec::new();
     let mut active: Option<ActivePart> = None;
     let mut done = false;
+    let mut total_bytes: u64 = 0;
+    let mut part_count: usize = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
@@ -1170,6 +1268,13 @@ async fn parse_multipart_files(
         };
         if done {
             break;
+        }
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > max_total_bytes {
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds the {max_total_bytes} byte limit"),
+            ));
         }
         buf.extend_from_slice(&chunk);
         loop {
@@ -1216,6 +1321,13 @@ async fn parse_multipart_files(
                         }
                         break;
                     };
+                    part_count += 1;
+                    if part_count > max_parts {
+                        return Err(json_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("multipart body exceeds the {max_parts} part limit"),
+                        ));
+                    }
                     let header_block: Vec<u8> = buf[..pos].to_vec();
                     buf.drain(..pos + 4);
                     active = Some(match open_upload_part(&header_block, folder, folder_rel, &mut cleanup) {
@@ -1270,6 +1382,7 @@ async fn parse_multipart_files(
             "multipart upload contains no file part",
         ));
     }
+    cleanup.commit();
     Ok(results)
 }
 
@@ -1282,6 +1395,34 @@ async fn upload_files_with_limit(
     request: Request,
     max_file_bytes: u64,
 ) -> Response {
+    upload_files_with_limits(
+        state,
+        request,
+        max_file_bytes,
+        MAX_UPLOAD_TOTAL_BYTES,
+        MAX_UPLOAD_PARTS,
+    )
+    .await
+}
+
+async fn upload_files_with_limits(
+    state: Arc<WebState>,
+    request: Request,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_parts: usize,
+) -> Response {
+    let declared_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if declared_length.is_some_and(|len| len > max_total_bytes) {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds the {max_total_bytes} byte limit"),
+        );
+    }
     let query = query_map(request.uri());
     let content_type = request
         .headers()
@@ -1316,6 +1457,8 @@ async fn upload_files_with_limit(
         &folder,
         &folder_rel,
         max_file_bytes,
+        max_total_bytes,
+        max_parts,
     )
     .await
     {
@@ -1514,6 +1657,14 @@ fn create_directory(root: &Path, rel: &str) -> Result<(), Response> {
             format!("refusing to access sensitive path component `{segment}` in path `{rel}`"),
         ));
     }
+    for segment in &segments {
+        if let Err(reason) = validate_path_segment(segment) {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid path: {reason}"),
+            ));
+        }
+    }
     let mut current = root.to_path_buf();
     for (index, segment) in segments.iter().enumerate() {
         current.push(segment);
@@ -1561,11 +1712,45 @@ fn create_directory(root: &Path, rel: &str) -> Result<(), Response> {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let target = join_rel_path(root, &segments.join("/"));
-                if let Err(err) = std::fs::create_dir_all(&target) {
-                    return Err(fs_error_for(rel, &err, "cannot create directory"));
+                // Verify the already-existing parent resolves inside the project root before
+                // creating this level (never call create_dir_all on an unverified path).
+                let parent = current.parent().ok_or_else(|| {
+                    json_error(StatusCode::BAD_REQUEST, "path must not be the project root")
+                })?;
+                let canonical_parent = std::fs::canonicalize(parent)
+                    .map_err(|err| fs_error_for(rel, &err, "cannot access path"))?;
+                if !canonical_parent.starts_with(root) {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("path escapes the project root: {rel}"),
+                    ));
                 }
-                let canonical = std::fs::canonicalize(&target)
+                check_not_sensitive(root, &canonical_parent, rel)?;
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let metadata = std::fs::symlink_metadata(&current)
+                            .map_err(|err| fs_error_for(rel, &err, "cannot access path"))?;
+                        if is_last {
+                            return Err(json_error(
+                                StatusCode::CONFLICT,
+                                format!("path already exists: {rel}"),
+                            ));
+                        }
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(json_error(
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "path is not a directory: {}",
+                                    segments[..=index].join("/")
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(fs_error_for(rel, &err, "cannot create directory")),
+                }
+                let canonical = std::fs::canonicalize(&current)
                     .map_err(|err| fs_error_for(rel, &err, "cannot create directory"))?;
                 if !canonical.starts_with(root) {
                     return Err(json_error(
@@ -1574,7 +1759,9 @@ fn create_directory(root: &Path, rel: &str) -> Result<(), Response> {
                     ));
                 }
                 check_not_sensitive(root, &canonical, rel)?;
-                return Ok(());
+                if is_last {
+                    return Ok(());
+                }
             }
             Err(err) => return Err(fs_error_for(rel, &err, "cannot access path")),
         }
@@ -1679,6 +1866,18 @@ fn validate_rename_name(name: &str) -> Result<(), Response> {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             format!("invalid new_name \"{shown}\": must not contain `:`"),
+        ));
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid new_name \"{shown}\": must not end with a space or `.`"),
+        ));
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid new_name \"{shown}\": must not use a reserved Windows device name"),
         ));
     }
     if name.starts_with(UPLOAD_TEMP_PREFIX) {
@@ -3550,6 +3749,197 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn path_and_name_validation_rejects_windows_unsafe_segments() {
+        let dir = TempDir::new("files-api-win-segments");
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "Work", &root).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        for raw in ["foo ", "foo.", "CON", "dir/nul.txt"] {
+            assert!(normalize_rel_path(raw).is_err(), "{raw:?} must be rejected");
+        }
+        assert!(normalize_rel_path(".. /evil").is_err());
+
+        for (raw, needle) in [
+            (".. /evil", "space"),
+            ("foo ", "space"),
+            ("foo.", "space"),
+            ("CON", "reserved"),
+            ("dir/COM1", "reserved"),
+        ] {
+            let (status, body) = mkdir_raw(
+                &app,
+                json!({"project_id": project_id, "path": raw}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{raw:?}: {body}");
+            assert!(
+                body["error"].as_str().unwrap().contains(needle),
+                "{raw:?}: {body}"
+            );
+        }
+        assert!(!dir.path().join("evil").exists());
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "rejected paths must not create any directory"
+        );
+
+        let uri = format!("/api/files/upload?project_id={project_id}");
+        let (status, body) = upload_raw(
+            &app,
+            &uri,
+            "XBOUND",
+            &[
+                ("file", Some("foo "), b"1".as_slice()),
+                ("file", Some("foo."), b"2".as_slice()),
+                ("file", Some("CON"), b"3".as_slice()),
+                ("file", Some("ok.txt"), b"ok".as_slice()),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["uploaded"], 1, "{body}");
+        assert_eq!(body["failed"], 3, "{body}");
+        for item in &body["files"].as_array().unwrap()[..3] {
+            assert_eq!(item["ok"], false, "{item}");
+            let err = item["error"].as_str().unwrap();
+            assert!(
+                err.contains("space") || err.contains("reserved Windows device name"),
+                "{item}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read(root.join("ok.txt")).unwrap(), b"ok");
+
+        for bad in ["foo ", "foo.", "CON", "LPT1.txt"] {
+            let (status, body) = rename_raw(
+                &app,
+                json!({"project_id": project_id, "path": "ok.txt", "new_name": bad}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+            assert!(root.join("ok.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_oversized_body_and_too_many_parts_and_rolls_back() {
+        let dir = TempDir::new("files-api-upload-limits");
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/existing.txt"), "original").unwrap();
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "Work", &root).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+        let uri = format!("/api/files/upload?project_id={project_id}&path=docs");
+
+        // Content-Length pre-rejection (413) before consuming the body.
+        let request = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("content-type", "multipart/form-data; boundary=XBOUND")
+            .header("content-length", "4096")
+            .body(Body::from(multipart_body(
+                "XBOUND",
+                &[("file", Some("pre.txt"), b"x".as_slice())],
+            )))
+            .unwrap();
+        let (status, body) = response_json(
+            upload_files_with_limits(Arc::clone(&state), request, 1024, 100, 10).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert!(!root.join("docs/pre.txt").exists());
+
+        // Streaming total limit triggers on the second chunk after earlier parts were
+        // finalized: new files are removed and overwritten files restored.
+        let full = multipart_body(
+            "XBOUND",
+            &[
+                ("file", Some("existing.txt"), b"replacement".as_slice()),
+                ("file", Some("first.txt"), b"first-content".as_slice()),
+                ("file", Some("last.txt"), b"last-content".as_slice()),
+            ],
+        );
+        let split = full.len() - 12; // keep the closing boundary in the second chunk
+        let chunk1 = Bytes::from(full[..split].to_vec());
+        let chunk2 = Bytes::from(full[split..].to_vec());
+        let limit = split as u64 + 4;
+        let stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(chunk1),
+            Ok(chunk2),
+        ]);
+        let request = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("content-type", "multipart/form-data; boundary=XBOUND")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let (status, body) = response_json(
+            upload_files_with_limits(Arc::clone(&state), request, 1024, limit, 10).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(
+            std::fs::read(root.join("docs/existing.txt")).unwrap(),
+            b"original",
+            "overwritten file must be restored on rollback"
+        );
+        assert!(!root.join("docs/first.txt").exists(), "finalized new files removed");
+        assert!(!root.join("docs/last.txt").exists());
+
+        // Malformed body (missing closing boundary) also rolls back finalized parts.
+        let mut truncated = multipart_body(
+            "XBOUND",
+            &[
+                ("file", Some("existing.txt"), b"again".as_slice()),
+                ("file", Some("new.txt"), b"new".as_slice()),
+            ],
+        );
+        truncated.truncate(truncated.len() - 12);
+        let request = upload_request(&uri, "XBOUND", truncated);
+        let (status, body) = response_json(
+            upload_files_with_limits(Arc::clone(&state), request, 1024, 1_000_000, 10).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(std::fs::read(root.join("docs/existing.txt")).unwrap(), b"original");
+        assert!(!root.join("docs/new.txt").exists());
+
+        // Part-count limit aborts and rolls back earlier finalized files too.
+        let request = upload_request(
+            &uri,
+            "XBOUND",
+            multipart_body(
+                "XBOUND",
+                &[
+                    ("file", Some("one.txt"), b"1".as_slice()),
+                    ("file", Some("two.txt"), b"2".as_slice()),
+                ],
+            ),
+        );
+        let (status, body) = response_json(
+            upload_files_with_limits(Arc::clone(&state), request, 4096, 1_000_000, 1).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert!(!root.join("docs/one.txt").exists());
+        assert!(!root.join("docs/two.txt").exists());
+
+        let mut names: Vec<String> = std::fs::read_dir(root.join("docs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["existing.txt".to_string()]);
     }
 
     #[tokio::test]

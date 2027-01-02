@@ -637,12 +637,15 @@ async fn keyed_rest_adapters_hit_mock_endpoints_with_expected_params() {
     assert_eq!(sx_hits[0].published_at, "2026-12-22");
 }
 
-#[test]
-fn search_provider_endpoints_reject_metadata_and_non_http_schemes() {
+#[tokio::test]
+async fn search_provider_endpoints_reject_metadata_and_non_http_schemes() {
     use super::providers::validate_search_endpoint;
-    assert!(validate_search_endpoint("https://api.tavily.com/search").is_ok());
     assert!(
-        validate_search_endpoint("http://127.0.0.1:8888/search").is_ok(),
+        validate_search_endpoint("https://93.184.216.34/search").await.is_ok(),
+        "public literal endpoints stay allowed"
+    );
+    assert!(
+        validate_search_endpoint("http://127.0.0.1:8888/search").await.is_ok(),
         "self-hosted loopback endpoints stay allowed"
     );
     for bad in [
@@ -650,10 +653,76 @@ fn search_provider_endpoints_reject_metadata_and_non_http_schemes() {
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://[fd00:ec2::254]/latest",
         "http://[64:ff9b::a9fe:a9fe]/",
+        "http://100.100.100.200/latest/meta-data/",
         "file:///etc/passwd",
         "gopher://127.0.0.1/",
         "",
     ] {
-        assert!(validate_search_endpoint(bad).is_err(), "{bad} must be rejected");
+        assert!(validate_search_endpoint(bad).await.is_err(), "{bad} must be rejected");
     }
+    // DNS failures fail closed (never hand an unvalidated hostname to the HTTP stack).
+    let err = validate_search_endpoint("http://no-such-host.invalid/search").await.unwrap_err();
+    assert!(err.message.contains("provider endpoint blocked"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn pinned_search_client_connects_to_validated_address_not_dns() {
+    use super::providers::build_pinned_search_client;
+    let server = start_mock(|_path, _h, _b| {
+        (200, "application/json", mcp_body("{\"results\":[]}"))
+    })
+    .await;
+    let addr: std::net::SocketAddr = server.base.trim_start_matches("http://").parse().unwrap();
+    // `.invalid` never resolves via DNS; the client must connect to the pinned loopback address.
+    let url = format!("http://search-pinned.invalid:{}/mcp", addr.port());
+    let client = build_pinned_search_client(&url, &[addr]).unwrap();
+    let resp = client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(server.recorded().len(), 1);
+}
+
+#[tokio::test]
+async fn oversized_search_provider_response_is_rejected() {
+    let big = "x".repeat(super::providers::MAX_SEARCH_RESPONSE_BYTES + 1024);
+    let server = start_mock(move |_path, _h, _b| {
+        (200, "application/json", big.clone())
+    })
+    .await;
+    let req = SearchRequest {
+        query: "rust".into(),
+        raw_query: "rust".into(),
+        limit: 10,
+        recency: None,
+        domains: vec![],
+        exclude_domains: vec![],
+        path_filters: vec![],
+        exclude_path_filters: vec![],
+    };
+
+    use super::providers::SearchProvider;
+    use super::providers::tavily::TavilyProvider;
+    let err = TavilyProvider::new()
+        .search(
+            &req,
+            &super::providers::ProviderCred {
+                api_key: Some("tv-secret".into()),
+                base_url: Some(server.url("/tavily")),
+                keyed: true,
+            },
+            &test_client(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("response body too large"), "{}", err.message);
+
+    let err = super::providers::mcp_call(
+        &test_client(),
+        &server.url("/mcp"),
+        "web_search",
+        json!({"q": "x"}),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("response body too large"), "{}", err.message);
 }

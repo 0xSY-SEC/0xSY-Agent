@@ -650,7 +650,13 @@ class Sidecar:
 
     @staticmethod
     def _resolve_external_cdp(cdp_url: str) -> tuple[str, str | None]:
-        """Validate an external cdp_url and return ``(cdp_url_for_browser_use, browser_ws_url)``."""
+        """Validate an external cdp_url and return ``(cdp_url_for_browser_use, browser_ws_url)``.
+
+        External Chromium is not launched with the sidecar's SOCKS policy proxy, so URL-policy
+        checks still run via CDP ``Fetch`` interception but Chrome re-resolves hostnames after
+        validation (DNS rebinding window). ``_start`` / ``_set_policy`` therefore fail closed
+        whenever ``block_private`` or an enforced scope requires address pinning.
+        """
         url = cdp_url.strip() if isinstance(cdp_url, str) else ""
         try:
             parts = _parse_cdp_url(url)
@@ -718,6 +724,13 @@ class Sidecar:
         upload_root = params.get("upload_root") or params.get("cwd") or os.getcwd()
         max_tabs = _coerce_int(params.get("max_tabs"), "max_tabs", default=16, lo=1, hi=1000)
         policy = _policy_from_params(params)
+        if cdp_url_param and (policy.block_private or policy.scope.enforced):
+            raise RpcError(
+                "external cdp_url is not supported with block_private or an enforced scope: "
+                "the sidecar cannot route an external Chromium through its SOCKS policy proxy "
+                "or pin validated DNS addresses, so DNS rebinding could bypass the URL policy; "
+                "omit cdp_url (use a sidecar-managed browser) or disable block_private/scope"
+            )
         if policy.active and not capture_traffic:
             raise RpcError(
                 "request interception is required by the active URL/scope policy but "
@@ -985,6 +998,12 @@ class Sidecar:
         if self._engine is None or not self._engine.started:
             raise RpcError("browser not started (call start first)")
         policy = _policy_from_params(params)
+        if self._external and (policy.block_private or policy.scope.enforced):
+            raise RpcError(
+                "cannot enable block_private/scope policy on an external CDP browser: the "
+                "sidecar cannot route external Chromium through its SOCKS policy proxy or pin "
+                "validated DNS addresses (DNS rebinding window); restart without cdp_url"
+            )
         self._policy = policy
         if self._netguard is not None:
             self._netguard.set_policy(policy)

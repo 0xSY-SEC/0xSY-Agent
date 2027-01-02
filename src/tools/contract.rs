@@ -258,11 +258,11 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// Dangerous-operation gate (delete / move / overwrite / disk / remote destruction).
-    /// Returning `Some(hit)` makes the permission checker ask the user **before**
-    /// `bypassPermissions`, allow rules and inline-skill `allowed-tools`, so risky calls
-    /// always show the approval card; Plan mode denies, `dontAsk` denies, deny rules and hard
-    /// denies still win. The checker decides whether the hit's level is covered by the
+    /// Dangerous-operation gate (delete / move / overwrite / disk / remote destruction /
+    /// non-safe HTTP method replay). Returning `Some(hit)` makes the permission checker ask
+    /// the user before allow rules and inline-skill `allowed-tools` in every mode including
+    /// `bypassPermissions`; Plan mode denies, `dontAsk` denies, deny rules and hard denies
+    /// still win; `risk_gate.enabled=false` disables the gate. The checker decides whether the hit's level is covered by the
     /// configured gate level and whether the target is exempt (deletes ignore both and always
     /// prompt), so tools only report the raw classification. Default: no risk (`None`).
     fn risk_assessment(

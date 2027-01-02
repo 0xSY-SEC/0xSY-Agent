@@ -1,16 +1,18 @@
 "use client";
 
-import { AlertTriangle, CircleAlert, CircleStop, GitBranch, Info, Pencil, RotateCcw } from "lucide-react";
+import { AlertTriangle, CircleAlert, CircleStop, Gauge, GitBranch, Info, Pencil, RotateCcw, ShieldAlert } from "lucide-react";
 import * as React from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useElapsedSeconds } from "@/hooks/use-ticker";
-import { formatElapsed } from "@/lib/format";
+import { formatDuration, formatElapsed, formatTokens } from "@/lib/format";
 import type { Phase } from "@/lib/stream";
 import type { SubagentStatus } from "@/lib/subagent";
 import type {
   AssistantTextItem,
   ErrorItem,
   NoticeItem,
+  ReviewerReportItem,
+  RunStatsItem,
   ThinkingItem,
   TimelineItem,
   ToolItem,
@@ -39,6 +41,69 @@ function userStatusBadge(item: UserItem): { label: string; className: string } |
     default:
       return null;
   }
+}
+
+/** Prominent interruption report from the automated SRC reviewer（审查者）. */
+function ReviewerReportBlock({ item }: { item: ReviewerReportItem }) {
+  return (
+    <div
+      className="rounded-lg border border-destructive/40 bg-destructive/[0.06] px-4 py-3"
+      data-testid="reviewer-report"
+      data-reviewer={item.reviewer}
+      data-rule={item.rule}
+      role="alert"
+    >
+      <div className="flex items-start gap-3">
+        <span className="flex size-icon-lg shrink-0 items-center justify-center rounded-full border border-destructive/40 bg-destructive/10 text-destructive">
+          <ShieldAlert className="size-icon" aria-hidden="true" />
+        </span>
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-destructive">{item.reviewer}报告</span>
+            <span className="rounded-full border border-destructive/35 bg-destructive/10 px-2 py-0.5 text-2xs font-medium text-destructive">
+              {item.action === "interrupted" ? "已中断会话" : item.action}
+            </span>
+            {item.toolName ? (
+              <span className="font-mono text-2xs text-muted-foreground">{item.toolName}</span>
+            ) : null}
+          </div>
+          {item.detail ? (
+            <p className="text-xs leading-relaxed break-words text-foreground/85">{item.detail}</p>
+          ) : null}
+          <p className="text-2xs text-muted-foreground">
+            触发 {item.rule || item.category || "SRC 红线"} · {item.reviewer}已自动中断本轮运行并上报
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Compact performance footer appended after a completed AI run. */
+function RunStatsBlock({ item }: { item: RunStatsItem }) {
+  const tps = Number.isFinite(item.tokensPerSec) ? item.tokensPerSec : 0;
+  const tpsLabel = tps >= 100 ? tps.toFixed(0) : tps >= 10 ? tps.toFixed(1) : tps.toFixed(2);
+  return (
+    <div
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 py-0.5 text-2xs text-muted-foreground/75 tabular-nums"
+      data-testid="run-stats"
+      title={`输出 ${formatTokens(item.outputTokens)} tokens · 输入 ${formatTokens(item.inputTokens)} tokens`}
+    >
+      <Gauge className="size-icon shrink-0 text-muted-foreground/55" aria-hidden="true" />
+      <span className="font-medium text-foreground/70">{tpsLabel} tok/s</span>
+      <span aria-hidden="true" className="text-muted-foreground/30">
+        ·
+      </span>
+      <span>{item.turns} 轮</span>
+      <span aria-hidden="true" className="text-muted-foreground/30">
+        ·
+      </span>
+      <span>{formatDuration(item.durationMs)}</span>
+      <span className="ml-auto text-muted-foreground/50">
+        {formatTokens(item.outputTokens)} / {formatTokens(item.inputTokens)} tokens
+      </span>
+    </div>
+  );
 }
 
 function ThinkingRow({ startedAt }: { startedAt?: number | null }) {
@@ -433,6 +498,14 @@ export const ChatTranscript = React.memo(function ChatTranscript({
 
             case "error":
               content = <ErrorBlock item={item} />;
+              break;
+
+            case "reviewer_report":
+              content = <ReviewerReportBlock item={item} />;
+              break;
+
+            case "run_stats":
+              content = <RunStatsBlock item={item} />;
               break;
 
             default:

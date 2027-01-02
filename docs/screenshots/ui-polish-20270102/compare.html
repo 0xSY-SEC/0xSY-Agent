@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0xSY Agent 前端精修 · 前后对比</title>
+<style>
+  :root { --ink:#111; --muted:#6b7280; --line:#e5e7eb; --bg:#fff; --soft:#f8f9fb; --blue:#194afb; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font: 14px/1.55 "Geist", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  main { max-width: 1360px; margin: 0 auto; padding: 32px 24px 64px; }
+  header { padding-bottom: 20px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 24px; letter-spacing: -0.4px; }
+  .sub { margin-top: 6px; color: var(--muted); }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 18px 0 28px; }
+  .chip { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--soft); font-size: 13px; }
+  .chip b { font-weight: 600; }
+  section { margin-top: 28px; }
+  .sec-head { display:flex; align-items:baseline; gap:10px; margin-bottom: 10px; }
+  .sec-head h2 { margin:0; font-size: 17px; }
+  .sec-head span { color: var(--muted); font-size: 12px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  figure { margin: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #fff; }
+  figcaption { display:flex; align-items:center; justify-content:space-between; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); background: var(--soft); }
+  figcaption b { color: var(--ink); font-weight: 600; }
+  figure img { display:block; width:100%; height:auto; }
+  @media (max-width: 900px) { .pair { grid-template-columns: 1fr; } main { padding: 20px 14px 48px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>0xSY Agent 前端精修 · 前后对比</h1>
+    <div class="sub">2027-01-02 · 1280×720 · 浅色主题 · 同一当前项目（ULab #318）</div>
+  </header>
+
+  <div class="summary">
+    <div class="chip"><b>项目页</b>：每张卡的黑色主按钮收进动作层，整页只留下「新建项目」一个主行动。</div>
+    <div class="chip"><b>漏洞库</b>：筛选收成两行，表格在 1280 下完整显示，不再裁切右侧列。</div>
+    <div class="chip"><b>设置页</b>：移除 model / context_window 等内部字段 key，只留中文标签与说明。</div>
+    <div class="chip"><b>概览页</b>：去掉重复项目徽章，截断说明改为可读两行摘要，明确「全局默认模式」。</div>
+  </div>
+
+  <section>
+    <div class="sec-head"><h2>项目</h2><span>卡片动作层级 + 当前项目态 + 状态标签圆角</span></div>
+    <div class="pair">
+      <figure><figcaption><b>改版前</b><span>每张卡一个黑色主按钮 + 平铺操作</span></figcaption><img src="before-projects.png" alt="改版前项目页"></figure>
+      <figure><figcaption><b>改版后</b><span>唯一主按钮 · 二级动作进 … 菜单 · 轻量进入链接</span></figcaption><img src="after-projects.png" alt="改版后项目页"></figure>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>漏洞库</h2><span>筛选项密度 + 表格列宽与可读性</span></div>
+    <div class="pair">
+      <figure><figcaption><b>改版前</b><span>筛选叠成多行，表格右侧列被裁切</span></figcaption><img src="before-vulns.png" alt="改版前漏洞库页"></figure>
+      <figure><figcaption><b>改版后</b><span>两行筛选，固定列宽表格完整显示，更新时间右对齐</span></figcaption><img src="after-vulns.png" alt="改版后漏洞库页"></figure>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>设置</h2><span>移除内部配置 key，保留人类可读标签</span></div>
+    <div class="pair">
+      <figure><figcaption><b>改版前</b><span>model / reasoning_effort / context_window 等 key 直接显示</span></figcaption><img src="before-settings.png" alt="改版前设置页"></figure>
+      <figure><figcaption><b>改版后</b><span>只保留中文标签，key 仅作为 tooltip</span></figcaption><img src="after-settings.png" alt="改版后设置页"></figure>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>概览</h2><span>去重项目上下文、修复截断说明、明确全局默认模式</span></div>
+    <div class="pair">
+      <figure><figcaption><b>改版前</b><span>项目徽章重复；技能/Agents 说明被截断；默认模式歧义</span></figcaption><img src="before-overview.png" alt="改版前概览页"></figure>
+      <figure><figcaption><b>改版后</b><span>标题旁只留服务状态；说明可读两行；全局默认模式标签</span></figcaption><img src="after-overview.png" alt="改版后概览页"></figure>
+    </div>
+  </section>
+</main>
+</body>
+</html>

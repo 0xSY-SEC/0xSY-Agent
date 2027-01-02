@@ -103,8 +103,13 @@ impl CliPrompter {
         self.inner.interactive
     }
 
-    /// Whether `key` was allowed for the rest of this session.
+    /// Whether `key` was allowed for the rest of this session. Empty/blank keys are never
+    /// remembered (dangerous-operation gate hits with variables/globs yield an empty key and
+    /// must keep prompting; matches the Web broker's empty-key guard).
     pub fn is_session_allowed(&self, key: &str) -> bool {
+        if key.trim().is_empty() {
+            return false;
+        }
         self.inner
             .session_allows
             .lock()
@@ -113,6 +118,9 @@ impl CliPrompter {
     }
 
     fn allow_session_key(&self, key: &str) {
+        if key.trim().is_empty() {
+            return;
+        }
         self.inner
             .session_allows
             .lock()
@@ -314,6 +322,40 @@ mod tests {
             prompter.decide_request_with_io(&request("bash:eof"), &mut reader, &mut writer),
             PermissionDecision::Deny("permission required for bash; denied (no answer)".into())
         );
+    }
+
+    #[test]
+    fn empty_or_blank_session_keys_are_never_remembered() {
+        for key in ["", " ", "   \t\n"] {
+            let prompter = CliPrompter::new(true);
+            // Even "allow for this session" on an empty key must not store it.
+            let mut reader = Cursor::new(b"a\n".to_vec());
+            let mut writer = Vec::new();
+            assert_eq!(
+                prompter.decide_request_with_io(&request(key), &mut reader, &mut writer),
+                PermissionDecision::Allow
+            );
+            assert!(!prompter.is_session_allowed(key), "blank key {key:?} must never be remembered");
+            assert!(!prompter.is_session_allowed(""), "blank lookup must stay false");
+
+            // The next request with the same (empty) key must prompt again; EOF denies.
+            let mut reader = Cursor::new(Vec::new());
+            let mut writer = Vec::new();
+            assert_eq!(
+                prompter.decide_request_with_io(&request(key), &mut reader, &mut writer),
+                PermissionDecision::Deny("permission required for bash; denied (no answer)".into()),
+                "blank key {key:?} must not auto-allow later prompts"
+            );
+            let prompt = String::from_utf8(writer).unwrap();
+            assert!(prompt.contains("permission required for `bash`"), "{prompt}");
+        }
+
+        // Direct insert/lookup calls reject blank keys too.
+        let prompter = CliPrompter::new(true);
+        prompter.allow_session_key("");
+        prompter.allow_session_key("   ");
+        assert!(!prompter.is_session_allowed(""));
+        assert!(!prompter.is_session_allowed("   "));
     }
 
     #[test]

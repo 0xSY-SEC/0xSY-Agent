@@ -14,6 +14,7 @@
 //! - Read-only and safe to run concurrently.
 
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::file_read::resolve_confined_path;
 use crate::tools::util::{
     display_path, input_schema_for, project_walker, read_line_capped, resolve_path, strip_line_ending,
     to_slash_path, truncate_line,
@@ -173,12 +174,37 @@ impl Tool for GrepTool {
             None => None,
         };
 
-        let base = match parsed.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => resolve_path(&ctx.cwd, p),
-            None => ctx.cwd.clone(),
+        // The search path is confined to the project working directory (same rules as
+        // `read`/`write`/`edit`: lexical `..`, absolute paths and symlink escapes are
+        // canonicalized and must stay inside `ctx.cwd`). `base` keeps the model-facing path
+        // for display/globbing, while `real_base` is used for all filesystem access.
+        let (base, real_base) = match parsed.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                let candidate = resolve_path(&ctx.cwd, p);
+                match resolve_confined_path(&ctx.cwd, &candidate) {
+                    Ok(real) => (candidate, real),
+                    Err(msg) => {
+                        return Ok(grep_error(
+                            &pattern,
+                            "outside project directory",
+                            format!("grep: access denied for search path `{p}`: {msg}"),
+                        ));
+                    }
+                }
+            }
+            None => match resolve_confined_path(&ctx.cwd, &ctx.cwd) {
+                Ok(real) => (ctx.cwd.clone(), real),
+                Err(msg) => {
+                    return Ok(grep_error(
+                        &pattern,
+                        "cannot access path",
+                        format!("grep: cannot resolve project directory: {msg}"),
+                    ));
+                }
+            },
         };
         let base_display = display_path(&base, &ctx.cwd);
-        let meta = match std::fs::metadata(&base) {
+        let meta = match std::fs::metadata(&real_base) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(grep_error(
@@ -198,24 +224,29 @@ impl Tool for GrepTool {
 
         let mut candidates: Vec<Candidate> = Vec::new();
         if meta.is_file() {
-            let display = display_path(&base, &ctx.cwd);
-            let file_name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let display = base_display.clone();
+            let file_name = base
+                .file_name()
+                .or_else(|| real_base.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             if glob_allows(glob_matcher.as_ref(), &file_name, &display) {
-                candidates.push(Candidate { path: base.clone(), display });
+                candidates.push(Candidate { path: real_base.clone(), display });
             }
         } else if meta.is_dir() {
-            for entry in project_walker(&base).build().filter_map(Result::ok) {
+            for entry in project_walker(&real_base).build().filter_map(Result::ok) {
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }
                 let path = entry.path();
-                let rel = path.strip_prefix(&base).unwrap_or(path);
+                let rel = path.strip_prefix(&real_base).unwrap_or(path);
                 let rel_slash = to_slash_path(rel);
                 let file_name = entry.file_name().to_string_lossy();
                 if !glob_allows(glob_matcher.as_ref(), &file_name, &rel_slash) {
                     continue;
                 }
-                candidates.push(Candidate { path: path.to_path_buf(), display: display_path(path, &ctx.cwd) });
+                let display = display_path(&base.join(rel), &ctx.cwd);
+                candidates.push(Candidate { path: path.to_path_buf(), display });
             }
             candidates.sort_by(|a, b| a.display.cmp(&b.display));
         } else {
@@ -300,10 +331,11 @@ impl Tool for GrepTool {
         }
 
         if matches == 0 {
-            return Ok(ToolResult::ok(format!(
+            let content = crate::logs::redact_text(&format!(
                 "No matches found for pattern `{pattern}` in {base_display}."
-            ))
-            .with_summary(format!("grep {pattern} → 0 matches")));
+            ));
+            let summary = crate::logs::redact_text(&format!("grep {pattern} → 0 matches"));
+            return Ok(ToolResult::ok(content).with_summary(summary));
         }
 
         if hit_budget {
@@ -316,13 +348,15 @@ impl Tool for GrepTool {
             ));
         }
 
-        let summary = format!(
+        let summary = crate::logs::redact_text(&format!(
             "grep {pattern} → {matches} match{} in {files_with_matches} file{}{}",
             if matches == 1 { "" } else { "es" },
             if files_with_matches == 1 { "" } else { "s" },
             if hit_limit || hit_budget { " (truncated)" } else { "" }
-        );
-        Ok(ToolResult::ok(out).with_summary(summary))
+        ));
+        // Redact credentials/secrets in file contents returned to the model.
+        let content = crate::logs::redact_text(&out);
+        Ok(ToolResult::ok(content).with_summary(summary))
     }
 }
 
@@ -460,6 +494,63 @@ mod tests {
         assert!(GrepTool::new().call(json!({"pattern": ""}), &ctx).await.is_err());
         assert!(GrepTool::new().call(json!({"pattern": "x", "max_results": 0}), &ctx).await.is_err());
         assert!(GrepTool::new().call(json!({}), &ctx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn confines_search_path_and_redacts_output() {
+        let dir = TempDir::new("grep-confine");
+        let outside = TempDir::new("grep-confine-outside");
+        let ctx = dir.ctx();
+        write_file(dir.path(), "inside.txt", b"needle\n");
+        write_file(outside.path(), "outside.txt", b"needle\nAPI_KEY=GREP_OUTSIDE_SECRET_123456\n");
+
+        // Absolute paths outside the project and `..` traversal are rejected.
+        let abs_outside = outside.path().join("outside.txt").to_string_lossy().into_owned();
+        for (path, label) in [(abs_outside.as_str(), "absolute"), ("..", "parent"), ("../outside.txt", "dotdot")] {
+            let result = GrepTool::new()
+                .call(json!({"pattern": "needle", "path": path}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "{label}: {}", result.content);
+            assert!(result.content.contains("outside the project directory"), "{label}: {}", result.content);
+            assert!(!result.content.contains("GREP_OUTSIDE_SECRET_123456"), "{label}: {}", result.content);
+        }
+
+        // Absolute paths inside the project still work.
+        let abs_inside = dir.path().join("inside.txt").to_string_lossy().into_owned();
+        let result = GrepTool::new()
+            .call(json!({"pattern": "needle", "path": abs_inside}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content, "inside.txt:1:needle\n", "{}", result.content);
+
+        // Symlinks pointing outside the project are rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path().join("outside.txt"), dir.path().join("escape.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape-dir")).unwrap();
+            for link in ["escape.txt", "escape-dir"] {
+                let result = GrepTool::new()
+                    .call(json!({"pattern": "needle", "path": link}), &ctx)
+                    .await
+                    .unwrap();
+                assert!(result.is_error, "{link}: {}", result.content);
+                assert!(
+                    result.content.contains("outside the project directory"),
+                    "{link}: {}",
+                    result.content
+                );
+            }
+        }
+
+        // Matched content is redacted before it reaches the model.
+        write_file(dir.path(), "creds.env", b"API_KEY=GREP_INSIDE_SECRET_987654\n");
+        let result = GrepTool::new().call(json!({"pattern": "API_KEY"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains("GREP_INSIDE_SECRET_987654"), "{}", result.content);
+        assert!(result.content.contains("API_KEY="), "{}", result.content);
     }
 
     #[test]

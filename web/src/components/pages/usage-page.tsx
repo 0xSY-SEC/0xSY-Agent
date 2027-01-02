@@ -8,6 +8,7 @@ import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome"
 import {
   isUnassignedFilter,
   PROJECT_FILTER_ACTIVE,
+  PROJECT_FILTER_ALL,
   resolveProjectFilterId,
 } from "@/components/projects/project-filter";
 import { Badge } from "@/components/ui/badge";
@@ -24,6 +25,7 @@ import { formatDateTime } from "@/lib/format";
 import {
   customTimeRangeError,
   downloadUsageCsv,
+  normalizeUsageProjectToken,
   resolveUsageQuery,
   USAGE_PAGE_SIZE,
   USAGE_SOURCES,
@@ -72,8 +74,14 @@ export function UsagePage() {
     return () => window.clearTimeout(timer);
   }, [keywordInput, keyword]);
 
-  const unassigned = isUnassignedFilter(projectToken);
-  const projectId = unassigned ? null : resolveProjectFilterId(projectToken, activeProjectId);
+  // Normalize a stale `project:<id>` filter against the loaded project list before building the
+  // query/export input, so a deleted project never reaches the API while the UI shows 全部项目.
+  const normalizedProjectToken = React.useMemo(
+    () => normalizeUsageProjectToken(projectToken, storeProjects, PROJECT_FILTER_ALL),
+    [projectToken, storeProjects],
+  );
+  const unassigned = isUnassignedFilter(normalizedProjectToken);
+  const projectId = unassigned ? null : resolveProjectFilterId(normalizedProjectToken, activeProjectId);
 
   const queryInput = React.useMemo<UsageQueryInput>(
     () => ({
@@ -191,6 +199,12 @@ export function UsagePage() {
     setOffset(0);
   }, []);
 
+  // Persist the normalized token once the project list resolves a previously pinned project as
+  // missing (deleted / renamed) so the filter state and the requests stay in sync.
+  React.useEffect(() => {
+    if (normalizedProjectToken !== projectToken) handleProjectTokenChange(normalizedProjectToken);
+  }, [normalizedProjectToken, projectToken, handleProjectTokenChange]);
+
   const handleModelChange = React.useCallback((value: string) => {
     setModelFilter(value);
     setOffset(0);
@@ -215,7 +229,7 @@ export function UsagePage() {
 
   const hasNonDefaultFilters =
     range !== "7d" ||
-    projectToken !== PROJECT_FILTER_ACTIVE ||
+    normalizedProjectToken !== PROJECT_FILTER_ACTIVE ||
     modelFilter !== "all" ||
     sourceFilter !== "all" ||
     keywordInput.trim() !== "" ||
@@ -319,7 +333,7 @@ export function UsagePage() {
         onCustomFromChange={handleCustomFromChange}
         onCustomToChange={handleCustomToChange}
         customRangeError={customRangeError}
-        projectToken={projectToken}
+        projectToken={normalizedProjectToken}
         onProjectTokenChange={handleProjectTokenChange}
         projectOptions={projectOptions}
         model={modelFilter}

@@ -51,11 +51,11 @@ import type { ModelInfo } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
 const PERMISSION_OPTIONS = [
-  { value: "bypassPermissions", label: "bypassPermissions（默认放行）" },
-  { value: "default", label: "default（标准模式）" },
+  { value: "bypassPermissions", label: "bypassPermissions（全部放行，危险操作仍拦截）" },
+  { value: "default", label: "default（标准，需确认时弹审批）" },
   { value: "acceptEdits", label: "acceptEdits（自动接受编辑）" },
   { value: "plan", label: "plan（计划模式）" },
-  { value: "dontAsk", label: "dontAsk（不询问）" },
+  { value: "dontAsk", label: "dontAsk（不询问，直接拒绝）" },
 ] as const;
 
 const EMPTY_MODELS: ModelInfo[] = [];
@@ -194,9 +194,8 @@ export function ConfigForm({
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
-  React.useEffect(() => {
-    return () => onDirtyChange?.(false);
-  }, [onDirtyChange]);
+  // Do not reset the owner's dirty flag on unmount: SettingsPage confirms before discarding the
+  // draft and resets it explicitly, so an unexpected unmount can never silently hide unsaved edits.
 
   // Auto-fill model limits: the `/api/meta` catalog first (instant, no network), otherwise
   // `GET /api/model-limits?model=...` after a short debounce. Stale responses are dropped by seq.
@@ -259,6 +258,11 @@ export function ConfigForm({
     }
     return Array.from(set);
   }, [draft.model, modelOptions]);
+
+  const selectedCatalogModel = React.useMemo(
+    () => findCatalogModel(models, draft.model.trim()),
+    [models, draft.model],
+  );
 
   const patchDraft = <K extends keyof ConfigDraft>(key: K, value: ConfigDraft[K]) => {
     setServerFieldErrors({});
@@ -353,8 +357,6 @@ export function ConfigForm({
     ...PERMISSION_OPTIONS.map((option) => option.value),
     ...(PERMISSION_OPTIONS.some((option) => option.value === draft.permission_mode) ? [] : [draft.permission_mode]),
   ];
-  const showLongModelValue = trimmedModel.length > 24;
-
   const snapshotOverride =
     trimmedModel && snapshot.model_limits && Object.hasOwn(snapshot.model_limits, trimmedModel)
       ? snapshot.model_limits[trimmedModel]
@@ -412,7 +414,6 @@ export function ConfigForm({
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-model">模型</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">model</span>
             </div>
             <Input
               id="cfg-model"
@@ -427,22 +428,22 @@ export function ConfigForm({
               className="font-mono text-xs md:text-sm"
               onChange={(event) => handleModelInputChange(event.target.value)}
             />
-            {showLongModelValue ? (
-              <p
-                className="rounded-md border bg-muted/30 px-2 py-2 font-mono text-2xs leading-relaxed break-all text-muted-foreground"
-                data-testid="cfg-model-full-value"
-              >
-                当前模型 ID：<span className="text-foreground">{trimmedModel}</span>
-              </p>
-            ) : null}
             {errors.model ? (
               <p id="cfg-model-error" role="alert" className="text-xs text-destructive">
                 {errors.model}
               </p>
             ) : (
-              <p id="cfg-model-hint" className="text-xs text-muted-foreground">
-                支持从 /api/meta 模型目录下拉建议中选择，也可以自由输入模型 ID。保存后对后续会话即时生效。
-              </p>
+              <div id="cfg-model-hint" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                {selectedCatalogModel ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-2xs text-foreground">
+                    <span className="font-medium">{selectedCatalogModel.display_name}</span>
+                    {selectedCatalogModel.provider ? (
+                      <span className="font-mono text-2xs text-muted-foreground">{selectedCatalogModel.provider}</span>
+                    ) : null}
+                  </span>
+                ) : null}
+                <span>支持从模型目录选择或自由输入模型 ID，保存后对后续会话即时生效。</span>
+              </div>
             )}
           </div>
 
@@ -488,7 +489,7 @@ export function ConfigForm({
                   min={MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min}
                   value={maxOutputInput}
                   error={errors.max_output_tokens}
-                  hint="只影响自动压缩阈值（计算阈值时预留的输出空间），不修改实际请求的 max_tokens；模型回复的实际输出上限由上方「最大输出 Tokens」（max_tokens）控制。"
+                  hint="只影响自动压缩阈值（计算阈值时预留的输出空间），不修改实际请求的最大输出上限；模型回复的实际输出上限由上方「最大输出 Tokens」控制。"
                   onChange={(value) => handleLimitInputChange("max_output_tokens", value)}
                 />
               </div>
@@ -502,29 +503,27 @@ export function ConfigForm({
             </div>
           ) : null}
 
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Label htmlFor="cfg-reasoning-effort">推理强度</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">reasoning_effort</span>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 md:col-span-2">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label htmlFor="cfg-reasoning-effort">推理强度</Label>
+              </div>
+              <Select value={draft.reasoning_effort} onValueChange={(value) => patchDraft("reasoning_effort", value)}>
+                <SelectTrigger id="cfg-reasoning-effort" className="w-full">
+                  <SelectValue placeholder="选择推理强度" />
+                </SelectTrigger>
+                <SelectContent>
+                  {REASONING_LEVELS.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {REASONING_LABELS[level]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                可用档位取决于模型：无 / 低 / 中 / 高 / 超高 / 最高。
+              </p>
             </div>
-            <Select value={draft.reasoning_effort} onValueChange={(value) => patchDraft("reasoning_effort", value)}>
-              <SelectTrigger id="cfg-reasoning-effort" className="w-full">
-                <SelectValue placeholder="选择推理强度" />
-              </SelectTrigger>
-              <SelectContent>
-                {REASONING_LEVELS.map((level) => (
-                  <SelectItem key={level} value={level}>
-                    {REASONING_LABELS[level]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <p className="text-xs text-muted-foreground">
-              可选：无 / 低 / 中 / 高 / 超高 / 最高（具体可用档位取决于模型）。
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <NumberInputField
               id="cfg-max-turns"
               label="最大轮数"
@@ -533,7 +532,7 @@ export function ConfigForm({
               max={NUMERIC_FIELD_LIMITS.max_turns.max}
               value={draft.max_turns}
               error={errors.max_turns}
-              hint="单次任务允许的最大工具调用轮数，整数 ≥ 1。"
+              hint="单次任务最大工具调用轮数，整数 ≥ 1。"
               onChange={(value) => patchDraft("max_turns", value)}
             />
             <NumberInputField
@@ -544,7 +543,7 @@ export function ConfigForm({
               value={draft.max_tokens}
               error={errors.max_tokens}
               restartRequired={restartRequiredKeys.has("max_tokens")}
-              hint="单次模型回复的最大输出 token 数，整数 ≥ 256。"
+              hint="单次回复最大输出 token 数，整数 ≥ 256。"
               onChange={(value) => patchDraft("max_tokens", value)}
             />
           </div>
@@ -569,7 +568,6 @@ export function ConfigForm({
                 <Label htmlFor="cfg-models">备用模型链</Label>
                 {restartRequiredKeys.has("llm_fallback_models") ? <RestartBadge /> : null}
               </div>
-              <span className="font-mono text-2xs text-muted-foreground/80">逗号分隔</span>
             </div>
             <Input
               id="cfg-models"
@@ -600,7 +598,6 @@ export function ConfigForm({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-permission-mode">权限模式</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">permission_mode</span>
             </div>
             <Select value={draft.permission_mode} onValueChange={(value) => patchDraft("permission_mode", value)}>
               <SelectTrigger id="cfg-permission-mode" className="w-full">
@@ -615,14 +612,15 @@ export function ConfigForm({
               </SelectContent>
             </Select>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              注意：在 default 模式下 Web 端没有审批弹窗，需要询问（ask）的操作会被直接拒绝。
+              bypassPermissions（默认）不弹普通工具权限确认，但危险操作拦截（删除、覆盖、SQL、PUT/PATCH/DELETE/POST
+              重放等）与 SRC 非破坏红线仍然生效；default / acceptEdits 下普通工具权限确认也会弹出卡片；plan / dontAsk
+              直接拒绝需确认操作。
             </p>
           </div>
 
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-cwd">工作目录</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">cwd（只读）</span>
             </div>
             <Input id="cfg-cwd" type="text" value={snapshot.cwd} disabled readOnly className="font-mono text-xs" />
             <p className="text-xs text-muted-foreground">工作目录在 Agent 服务启动时指定，此处仅展示、不可修改。</p>
@@ -643,11 +641,11 @@ export function ConfigForm({
           <div className="md:col-span-2">
             <SwitchField
               id="cfg-risk-gate-enabled"
-              label="启用危险操作拦截（risk_gate.enabled）"
+              label="启用危险操作拦截"
               description={
                 draft.risk_gate_enabled
-                  ? "删除、移动、覆盖等危险操作执行前需要确认。关闭后，移动和覆盖类操作不再确认；删除类操作始终需要确认。"
-                  : "当前已关闭：移动和覆盖类操作不再确认，删除类操作仍然需要确认。计划模式和不询问模式下，被拦截的操作直接拒绝。"
+                  ? "删除、移动、覆盖、SQL 与非安全方法重放（PUT/PATCH/DELETE/POST）等危险操作执行前需要确认；关闭后危险操作拦截整体停用（deny 规则、硬拒绝与 SRC 红线仍生效）。"
+                  : "当前已关闭：危险操作拦截整体停用（deny 规则、硬拒绝与 SRC 红线仍生效）。计划模式和不询问模式下，被拦截的操作直接拒绝。"
               }
               checked={draft.risk_gate_enabled}
               onCheckedChange={(checked) => patchDraft("risk_gate_enabled", checked)}
@@ -657,7 +655,6 @@ export function ConfigForm({
           <div className="space-y-2 md:max-w-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-risk-gate-level">严格程度</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">risk_gate.level</span>
             </div>
             <Select
               value={draft.risk_gate_level}
@@ -688,7 +685,6 @@ export function ConfigForm({
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-risk-gate-exempt-paths">免确认路径</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">risk_gate.exempt_paths</span>
             </div>
             <Textarea
               id="cfg-risk-gate-exempt-paths"
@@ -723,10 +719,9 @@ export function ConfigForm({
               {RISK_GATE_CATEGORY_ITEMS.map((item) => (
                 <li
                   key={item.code}
-                  className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-background/60 px-3 py-1 text-2xs text-muted-foreground"
+                  className="inline-flex items-center gap-2 rounded-xs border border-border/70 bg-background/60 px-3 py-1 text-2xs text-muted-foreground"
                 >
                   <span className="text-foreground">{item.label}</span>
-                  <span className="font-mono text-2xs text-muted-foreground/80">{item.code}</span>
                 </li>
               ))}
             </ul>
@@ -752,28 +747,28 @@ export function ConfigForm({
         <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
           <SwitchField
             id="cfg-auto-compact"
-            label="自动压缩（auto_compact）"
+            label="自动压缩"
             description="上下文接近阈值时自动总结压缩历史消息。"
             checked={draft.auto_compact}
             onCheckedChange={(checked) => patchDraft("auto_compact", checked)}
           />
           <SwitchField
             id="cfg-microcompact"
-            label="微压缩（microcompact）"
+            label="微压缩"
             description="自动清理较早的工具输出内容以节省上下文空间。"
             checked={draft.microcompact}
             onCheckedChange={(checked) => patchDraft("microcompact", checked)}
           />
           <SwitchField
             id="cfg-memory-auto-extract"
-            label="长期记忆自动提取（memory_auto_extract）"
+            label="长期记忆自动提取"
             description="成功的主对话轮次结束后，后台调用同模型提取可复用事实并写入项目 .0xsy/memory。保存后热更新到运行中的会话，后续轮次即按新开关生效。"
             checked={draft.memory_auto_extract}
             onCheckedChange={(checked) => patchDraft("memory_auto_extract", checked)}
           />
           <SwitchField
             id="cfg-memory-auto-consolidate"
-            label="长期记忆自动整理（memory_auto_consolidate）"
+            label="长期记忆自动整理"
             description="项目记忆达到数量门槛且距上次整理满 24 小时后，后台合并重复、清理过期事实并维护 MEMORY.md 索引。保存后热更新，后续轮次即按新开关生效。"
             checked={draft.memory_auto_consolidate}
             onCheckedChange={(checked) => patchDraft("memory_auto_consolidate", checked)}
@@ -826,7 +821,7 @@ export function ConfigForm({
           />
           <SwitchField
             id="cfg-browser-headless"
-            label="无头浏览器（browser_headless）"
+            label="无头浏览器"
             description="以无界面模式运行浏览器；新启动的浏览器生效。"
             checked={draft.browser_headless}
             restartRequired={restartRequiredKeys.has("browser_headless")}
@@ -834,7 +829,7 @@ export function ConfigForm({
           />
           <SwitchField
             id="cfg-browser-block-private"
-            label="拦截内网地址（browser_block_private）"
+            label="拦截内网地址"
             description="拦截内网与回环段地址访问；云元数据地址始终拦截。"
             checked={draft.browser_block_private}
             restartRequired={restartRequiredKeys.has("browser_block_private")}
@@ -928,7 +923,6 @@ export function ConfigForm({
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-recon-base-url">Recon 服务地址</Label>
-              <span className="font-mono text-2xs text-muted-foreground/80">recon_base_url</span>
             </div>
             <Input
               id="cfg-recon-base-url"

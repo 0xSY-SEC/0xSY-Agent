@@ -819,41 +819,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undeclared_tools_require_confirmation_in_bypass_and_src_modes() {
+    async fn undeclared_tools_require_confirmation_in_standard_and_src_modes_but_bypass_allows() {
         let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
         let undeclared = annotated_tool(&client, "write_file", Value::Null).await;
         let read_only = annotated_tool(&client, "read_file", json!({"readOnlyHint": true})).await;
         let destructive = annotated_tool(&client, "delete_file", json!({"destructiveHint": true})).await;
+        let base_ctx = ctx();
 
-        let bypass = crate::permissions::PermissionChecker::new(
+        // bypassPermissions skips the MCP tool-level Ask, but undeclared/destructive MCP
+        // tools are still intercepted by the dangerous-operation risk gate.
+        let bypass = crate::permissions::PermissionChecker::with_risk_gate(
             crate::permissions::PermissionMode::BypassPermissions,
             &crate::permissions::PermissionSettings::default(),
+            Some(crate::tools::risk::RiskGateSettings::default()),
         );
-        let base_ctx = ctx();
-        for (tool, expected_ask) in [
-            (&undeclared, true),
-            (&destructive, true),
-            (&read_only, false),
-        ] {
-            let ev = bypass.evaluate_request(tool, &json!({}), &base_ctx);
-            if expected_ask {
-                match ev {
-                    crate::permissions::PermissionEvaluation::Ask(req) => {
-                        assert_eq!(req.tool_name, tool.name());
-                        assert!(req.reason.contains("MCP"), "{}", req.reason);
-                    }
-                    other => panic!("{} must require confirmation, got {other:?}", tool.name()),
+        for tool in [&undeclared, &destructive] {
+            match bypass.evaluate_request(tool, &json!({}), &base_ctx) {
+                crate::permissions::PermissionEvaluation::Ask(req) => {
+                    assert_eq!(req.tool_name, tool.name());
+                    assert!(
+                        req.reason.contains("危险操作") || req.reason.contains("MCP"),
+                        "{}: {}",
+                        tool.name(),
+                        req.reason
+                    );
                 }
-            } else {
-                assert_eq!(
-                    ev,
-                    crate::permissions::PermissionEvaluation::Allow,
-                    "read-only MCP tool must run directly"
-                );
+                other => panic!("{} must be risk-gated in bypass mode, got {other:?}", tool.name()),
+            }
+        }
+        assert_eq!(
+            bypass.evaluate_request(&read_only, &json!({}), &base_ctx),
+            crate::permissions::PermissionEvaluation::Allow,
+            "read-only MCP tool must run directly in bypass mode"
+        );
+
+        // Standard mode still surfaces the MCP tool-level Ask.
+        let standard = crate::permissions::PermissionChecker::new(
+            crate::permissions::PermissionMode::Default,
+            &crate::permissions::PermissionSettings::default(),
+        );
+        // Standard mode does not trust the MCP readOnlyHint annotation; every MCP call asks.
+        for tool in [&undeclared, &destructive, &read_only] {
+            match standard.evaluate_request(tool, &json!({}), &base_ctx) {
+                crate::permissions::PermissionEvaluation::Ask(req) => {
+                    assert_eq!(req.tool_name, tool.name());
+                }
+                other => panic!("{} must require confirmation in standard mode, got {other:?}", tool.name()),
             }
         }
 
-        // SRC mode: the non-destructive red line routes undeclared/destructive tools to Ask.
+        // SRC mode: the non-destructive red line routes undeclared/destructive tools to Ask
+        // even in bypass mode.
         let (_, src_ctx) = ctx_with_parent(
             crate::permissions::PermissionMode::BypassPermissions,
             crate::engagement::EngagementMode::Src,
@@ -903,9 +919,9 @@ mod tests {
             );
         }
 
-        // A wildcard allow rule for another tool must not waive the gate.
+        // A wildcard allow rule for another tool must not waive the gate in standard mode.
         let (checker, ctx) = ctx_with_parent(
-            crate::permissions::PermissionMode::BypassPermissions,
+            crate::permissions::PermissionMode::Default,
             crate::engagement::EngagementMode::RedTeam,
             &["mcp__other__write_file"],
         );

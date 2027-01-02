@@ -2,7 +2,8 @@
 
 use super::{
     build_domain_query,     BROWSER_UA, ProviderCaps, ProviderCred, ProviderError, RawHit, SearchProvider, SearchRequest,
-    endpoint_url, field_str, first_non_empty, http_error, is_http_url, map_reqwest_err, truncate_chars,
+    endpoint_url, field_str, first_non_empty, is_http_url, map_reqwest_err, read_checked_body,
+    truncate_chars,
 };
 use crate::search::query::{unwrap_redirect_url};
 use serde_json::{Value, json};
@@ -93,16 +94,7 @@ impl SearchProvider for AnySearchProvider {
                 rb = rb.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
             }
             let resp = rb.send().await.map_err(map_reqwest_err)?;
-            let status = resp.status();
-            let retry = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let text = resp.text().await.map_err(map_reqwest_err)?;
-            if !status.is_success() {
-                return Err(http_error(status.as_u16(), retry.as_deref(), &text, &[key]));
-            }
+            let text = read_checked_body(resp, &[key]).await?;
             let v: Value = serde_json::from_str(&text)
                 .map_err(|_| ProviderError::other("anysearch: invalid JSON response"))?;
             parse_anysearch_value(&v)

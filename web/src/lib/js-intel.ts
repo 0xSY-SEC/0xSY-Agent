@@ -357,6 +357,7 @@ export const SECRET_KIND_LABELS: Record<string, string> = {
   webhook: "Webhook",
   password_field: "密码字段",
   weak_password_hint: "弱密码提示",
+  key_assignment: "Key 赋值（自定义长正则）",
 };
 
 export function secretKindLabel(kind: string): string {

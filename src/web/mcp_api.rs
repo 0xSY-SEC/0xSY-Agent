@@ -33,6 +33,7 @@
 //! serialized into `<ServerJson>` or error strings.
 
 use super::WebState;
+use super::config_api::{SETTINGS_IO_LOCK, SETTINGS_JSON_LOCK, settings_file_name};
 use crate::mcp::manager::McpServerStatusInfo;
 use crate::mcp::McpServerConfig;
 use axum::Router;
@@ -45,9 +46,6 @@ use axum::Json;
 use serde_json::{Map, Value, json};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-
-/// Serializes MCP create/update/delete mutations (settings read-modify-write + runtime swap).
-static MCP_ADMIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `<ServerJson>` is `McpServerStatusInfo` (field names and nullability match spec directly).
 pub type ServerJson = McpServerStatusInfo;
@@ -182,20 +180,21 @@ fn settings_paths(cwd: &FsPath) -> (PathBuf, PathBuf) {
 }
 
 fn read_settings_root(path: &FsPath) -> Result<Map<String, Value>, String> {
+    let file_name = settings_file_name(path);
     match std::fs::read_to_string(path) {
         Ok(text) => {
             if text.trim().is_empty() {
                 return Ok(Map::new());
             }
             let value: Value = serde_json::from_str(&text)
-                .map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
+                .map_err(|err| format!("cannot parse `{file_name}`: {err}"))?;
             value
                 .as_object()
                 .cloned()
-                .ok_or_else(|| format!("{} is not a JSON object", path.display()))
+                .ok_or_else(|| format!("`{file_name}` is not a JSON object"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(err) => Err(format!("cannot read {}: {err}", path.display())),
+        Err(err) => Err(format!("cannot read `{file_name}`: {err}")),
     }
 }
 
@@ -209,14 +208,19 @@ fn mcp_servers_map(root: &Map<String, Value>) -> Result<Option<&Map<String, Valu
 
 fn read_entry_from(path: &FsPath, name: &str) -> Result<Option<Value>, String> {
     let root = read_settings_root(path)?;
+    let file_name = settings_file_name(path);
     match mcp_servers_map(&root)?.and_then(|map| map.get(name)) {
         None | Some(Value::Null) => Ok(None),
         Some(value) if value.is_object() => Ok(Some(value.clone())),
-        Some(_) => Err(format!("`mcp_servers.{name}` in {} is not an object", path.display())),
+        Some(_) => Err(format!("`mcp_servers.{name}` in `{file_name}` is not an object")),
     }
 }
 
 fn write_mcp_entry_to(path: &FsPath, name: &str, entry: Option<Value>) -> Result<(), String> {
+    let _io_guard = SETTINGS_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file_name = settings_file_name(path);
     let mut root = read_settings_root(path)?;
     let mcp_value = root.entry("mcp_servers".to_string()).or_insert_with(|| json!({}));
     if mcp_value.is_null() {
@@ -224,7 +228,7 @@ fn write_mcp_entry_to(path: &FsPath, name: &str, entry: Option<Value>) -> Result
     }
     let map = mcp_value
         .as_object_mut()
-        .ok_or_else(|| format!("`mcp_servers` in {} is not an object", path.display()))?;
+        .ok_or_else(|| format!("`mcp_servers` in `{file_name}` is not an object"))?;
     match entry {
         Some(value) => {
             map.insert(name.to_string(), value);
@@ -240,14 +244,21 @@ fn write_mcp_entry_to(path: &FsPath, name: &str, entry: Option<Value>) -> Result
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
-                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+                .map_err(|err| format!("cannot create settings directory for `{file_name}`: {err}"))?;
         }
     }
-    let tmp = path.with_extension(format!("json.oxsy-mcp-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, &bytes).map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(err) = std::fs::write(&tmp, &bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write `{file_name}`: {err}"));
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot replace {}: {err}", path.display()));
+        return Err(format!("cannot replace `{file_name}`: {err}"));
     }
     Ok(())
 }
@@ -452,7 +463,7 @@ async fn create_server(State(state): State<Arc<WebState>>, body: Bytes) -> Respo
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
 
-    let _guard = MCP_ADMIN_LOCK.lock().await;
+    let _guard = SETTINGS_JSON_LOCK.lock().await;
     state.mcp.attach_tool_registry(&state.tools);
     let (project_path, user_path) = settings_paths(&state.mcp.cwd());
 
@@ -548,7 +559,7 @@ async fn update_server(
         );
     }
 
-    let _guard = MCP_ADMIN_LOCK.lock().await;
+    let _guard = SETTINGS_JSON_LOCK.lock().await;
     state.mcp.attach_tool_registry(&state.tools);
     let (project_path, user_path) = settings_paths(&state.mcp.cwd());
     let (target_path, _scope, existing_raw) = match resolve_entry_layer(&project_path, &user_path, &name) {
@@ -592,36 +603,65 @@ async fn update_server(
     };
     base_obj.remove("name");
 
+    let previous_entry = existing_raw;
+    let target_existed_before = target_path.exists();
     if let Err(msg) = write_mcp_entry_to(&target_path, &name, Some(Value::Object(base_obj))) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
     }
 
     match state.mcp.update_server(&name, cfg, state.tools.as_ref()).await {
         Ok(server) => (StatusCode::OK, Json(json!({ "ok": true, "server": server }))).into_response(),
-        Err(err) if is_unknown_server_error(&err) => {
-            json_error(StatusCode::NOT_FOUND, format!("unknown mcp server `{name}`"))
+        Err(err) => {
+            // Roll back the persisted settings entry so a failed runtime update cannot leave
+            // disk and runtime/config views disagreeing (or break the next restart).
+            let rollback = if let Some(previous) = previous_entry {
+                write_mcp_entry_to(&target_path, &name, Some(previous))
+            } else if target_existed_before {
+                write_mcp_entry_to(&target_path, &name, None)
+            } else {
+                std::fs::remove_file(&target_path)
+                    .or_else(|fs_err| {
+                        if fs_err.kind() == std::io::ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(fs_err)
+                        }
+                    })
+                    .map_err(|fs_err| {
+                        format!("cannot remove `{}`: {fs_err}", settings_file_name(&target_path))
+                    })
+            };
+            if let Err(rollback_err) = rollback {
+                tracing::warn!(%rollback_err, "failed to roll back MCP settings after update failure");
+            }
+            if is_unknown_server_error(&err) {
+                json_error(StatusCode::NOT_FOUND, format!("unknown mcp server `{name}`"))
+            } else {
+                json_error(StatusCode::BAD_GATEWAY, err)
+            }
         }
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err),
     }
 }
 
 async fn delete_server(State(state): State<Arc<WebState>>, Path(name): Path<String>) -> Response {
-    let _guard = MCP_ADMIN_LOCK.lock().await;
+    let _guard = SETTINGS_JSON_LOCK.lock().await;
     state.mcp.attach_tool_registry(&state.tools);
     let (project_path, user_path) = settings_paths(&state.mcp.cwd());
 
-    let project_has = match read_entry_from(&project_path, &name) {
-        Ok(entry) => entry.is_some(),
+    let project_entry = match read_entry_from(&project_path, &name) {
+        Ok(entry) => entry,
         Err(msg) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
     };
-    let user_has = if user_path != project_path {
+    let user_entry = if user_path != project_path {
         match read_entry_from(&user_path, &name) {
-            Ok(entry) => entry.is_some(),
+            Ok(entry) => entry,
             Err(msg) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
         }
     } else {
-        false
+        None
     };
+    let project_has = project_entry.is_some();
+    let user_has = user_entry.is_some();
     if !state.mcp.has_server(&name) && !project_has && !user_has {
         return json_error(StatusCode::NOT_FOUND, format!("unknown mcp server `{name}`"));
     }
@@ -635,6 +675,9 @@ async fn delete_server(State(state): State<Arc<WebState>>, Path(name): Path<Stri
     }
     if user_has {
         if let Err(msg) = write_mcp_entry_to(&user_path, &name, None) {
+            if let Some(entry) = project_entry.clone() {
+                let _ = write_mcp_entry_to(&project_path, &name, Some(entry));
+            }
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
         }
     }
@@ -642,6 +685,14 @@ async fn delete_server(State(state): State<Arc<WebState>>, Path(name): Path<Stri
     if state.mcp.has_server(&name) {
         if let Err(err) = state.mcp.remove_server(&name, state.tools.as_ref()).await {
             if !is_unknown_server_error(&err) {
+                // Restore the settings entries on runtime failure so the next view/restart still
+                // matches the still-running server (mirrors create's rollback semantics).
+                if let Some(entry) = project_entry {
+                    let _ = write_mcp_entry_to(&project_path, &name, Some(entry));
+                }
+                if let Some(entry) = user_entry {
+                    let _ = write_mcp_entry_to(&user_path, &name, Some(entry));
+                }
                 return json_error(StatusCode::BAD_GATEWAY, err);
             }
         }
@@ -1404,5 +1455,77 @@ mod tests {
             std::fs::canonicalize(expected_explicit.trim()).unwrap(),
             std::fs::canonicalize(&explicit_cwd).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_settings_errors_redact_absolute_paths() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-path-redact");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("settings.json"), "{not-json").unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+
+        let mcp = Arc::new(McpManager::empty().with_cwd(dir.path()));
+        let state = build_state(&dir, mcp, Arc::new(ToolRegistry::new()));
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
+
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/mcp/servers",
+            Some(json!({"name": "ghost", "command": "echo", "disabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("settings.json"), "{body}");
+        assert!(!body.contains("oxsy-home"), "absolute path leaked: {body}");
+        let home_text = home.display().to_string();
+        assert!(
+            !body.contains(home_text.as_str()),
+            "absolute path leaked: {body}"
+        );
+
+        let (status, body) = send(&app, "GET", "/api/mcp/servers/unknown", None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("settings.json"), "{body}");
+        assert!(!body.contains("oxsy-home"), "absolute path leaked: {body}");
+    }
+
+    #[tokio::test]
+    async fn update_server_rolls_back_settings_when_runtime_update_fails() {
+        let _home_lock = HOME_ENV_LOCK.lock().await;
+        let dir = TempDir::new("mcp-update-rollback");
+        let home = dir.path().join("oxsy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"model":"keep-me","mcp_servers":{"ghost":{"command":"echo","args":["old"],"disabled":true}}}"#,
+        )
+        .unwrap();
+        // SAFETY: serialized by HOME_ENV_LOCK and restored on scope exit.
+        unsafe { std::env::set_var("OXSY_HOME", &home) };
+        let _env_restore = EnvRestore("OXSY_HOME");
+
+        let mcp = Arc::new(McpManager::empty().with_cwd(dir.path()));
+        let state = build_state(&dir, mcp, Arc::new(ToolRegistry::new()));
+        let app = crate::web::router_with_guard(state, Vec::new(), Some(TEST_TOKEN.to_string()));
+
+        // The settings layer defines `ghost` but the runtime manager does not; the PATCH
+        // reaches `update_server`, fails with 404, and must restore the previous entry.
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            "/api/mcp/servers/ghost",
+            Some(json!({"args": ["new"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let root = read_home_settings(&home);
+        assert_eq!(root["model"], json!("keep-me"));
+        assert_eq!(root["mcp_servers"]["ghost"]["command"], json!("echo"));
+        assert_eq!(root["mcp_servers"]["ghost"]["args"], json!(["old"]));
     }
 }

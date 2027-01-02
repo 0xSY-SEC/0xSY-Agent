@@ -20,10 +20,18 @@ const SUGGESTIONS = [
   { icon: Terminal, text: "运行测试并总结失败原因" },
 ] as const;
 
+const COMMANDER_SUGGESTIONS = [
+  { icon: FolderSearch, text: "查看 0xSY Recon 项目与授权 Scope" },
+  { icon: Bug, text: "对目标下发子域爆破和空间搜索，汇总资产" },
+  { icon: BookOpen, text: "读取 0xSY Recon 项目 Scope 与资产概览" },
+  { icon: Terminal, text: "派发一次越权漏洞渗透测试" },
+] as const;
+
 export function ChatEmpty({
   onPick,
   disabled,
   project,
+  commander = false,
   engagementMode = "red_team",
   availableModes = ENGAGEMENT_MODES,
   onEngagementModeChange,
@@ -31,6 +39,8 @@ export function ChatEmpty({
   onPick: (prompt: string) => void;
   disabled?: boolean;
   project?: ProjectSummary | null;
+  /** Render the 「指挥」 commander conversational empty state (asset platform + pentest dispatch). */
+  commander?: boolean;
   /** Engagement mode used when the draft session is created (locked once the session exists). */
   engagementMode?: EngagementMode;
   /** Modes the connected backend reports as supported. */
@@ -74,12 +84,16 @@ export function ChatEmpty({
           />
           <span className="truncate">{project.name}</span>
         </span>
-        <h2 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">在 {project.name} 中开始新对话</h2>
+        <h2 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">
+          {commander ? "对指挥下达指令" : `在 ${project.name} 中开始新对话`}
+        </h2>
         <p className="max-w-md text-sm leading-relaxed text-muted-foreground">
-          {project.description?.trim() ||
-            "读写文件、执行 Shell 命令、检索代码，也可以调度子 Agent 与技能，帮你把任务一步步做完。"}
+          {commander
+            ? "用自然语言下达任务：让指挥对接 0xSY Recon 下发资产收集任务、拉取资产数据，或调度子 Agent 执行渗透测试并汇报结果。"
+            : project.description?.trim() ||
+              "读写文件、执行 Shell 命令、检索代码，也可以调度子 Agent 与技能，帮你把任务一步步做完。"}
         </p>
-        {project.cwd ? (
+        {project.cwd && !commander ? (
           <p className="max-w-md truncate font-mono text-2xs text-muted-foreground/75" title={project.cwd}>
             工作目录：{project.cwd}
           </p>
@@ -115,7 +129,7 @@ export function ChatEmpty({
           </p>
         </div>
         <div className="mt-4 flex max-w-lg flex-wrap items-center justify-center gap-2">
-          {SUGGESTIONS.map(({ icon: Icon, text }, i) => (
+          {(commander ? COMMANDER_SUGGESTIONS : SUGGESTIONS).map(({ icon: Icon, text }, i) => (
             <button
               key={text}
               type="button"

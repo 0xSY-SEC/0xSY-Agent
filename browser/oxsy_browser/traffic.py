@@ -59,6 +59,8 @@ class InterceptionError(RuntimeError):
 MAX_BODY_BYTES = 256 * 1024  # 262144 bytes
 SCRIPT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5242880 bytes (5 MiB) for Script/JS responses
 WS_MAX_FRAME_CHARS = 65536  # per-frame data cap for traffic_ws notifications
+WS_MAX_FRAME_BYTES = 256 * 1024  # per-frame payload byte cap (UTF-8)
+WS_MAX_CONNECTION_BYTES = 8 * 1024 * 1024  # cumulative payload byte quota per WebSocket socket
 
 _REQUEST_EXTRA_WAIT = 0.25  # seconds to wait for requestWillBeSentExtraInfo
 _REQUEST_BODY_TIMEOUT = 0.8  # bounded wait for Network.getRequestPostData body recovery
@@ -115,6 +117,31 @@ _NETWORK_ENABLE_PARAMS = {
 }
 
 _CMD_TIMEOUT = 30.0
+
+
+def _ws_byte_len(data: str) -> int:
+    return len(data.encode("utf-8", errors="ignore"))
+
+
+def _truncate_ws_data(data: str, max_chars: int, max_bytes: int) -> tuple[str, bool]:
+    """Truncate WebSocket frame text to at most ``max_chars`` chars and ``max_bytes`` UTF-8 bytes."""
+    if not data:
+        return data, False
+    if len(data) <= max_chars and _ws_byte_len(data) <= max_bytes:
+        return data, False
+    out: list[str] = []
+    chars = 0
+    total = 0
+    for ch in data:
+        if chars >= max_chars:
+            break
+        size = len(ch.encode("utf-8", errors="ignore"))
+        if total + size > max_bytes:
+            break
+        out.append(ch)
+        chars += 1
+        total += size
+    return "".join(out), True
 
 
 def _hval(value: Any) -> str:
@@ -721,7 +748,7 @@ class TrafficCapture:
                 script_max_body_bytes = SCRIPT_MAX_BODY_BYTES
             script_max_body_bytes = max(256 * 1024, min(50 * 1024 * 1024, script_max_body_bytes))
         self._script_max_body_bytes = script_max_body_bytes
-        self._ws_sockets: dict[tuple[str, str], dict[str, str]] = {}
+        self._ws_sockets: dict[tuple[str, str], dict[str, Any]] = {}
         self._session_targets: dict[str, str] = {}
         self._pending_attr: dict[str, list[tuple[str, dict]]] = {}
         self._pending_attr_timers: dict[str, asyncio.TimerHandle] = {}
@@ -2261,6 +2288,8 @@ class TrafficCapture:
         self._ws_sockets[(session_id, request_id)] = {
             "url": url,
             "socket_key": f"{session_id}:{request_id}",
+            "total_bytes": 0,
+            "capped": False,
         }
 
     async def _check_ws_url(self, session_id: str, probe: str, url: str, params: dict) -> None:
@@ -2279,6 +2308,14 @@ class TrafficCapture:
         if not isinstance(request_id, str) or not request_id:
             return
         socket = self._ws_sockets.get((session_id, request_id))
+        if socket is None:
+            socket = {
+                "url": "",
+                "socket_key": f"{session_id}:{request_id}",
+                "total_bytes": 0,
+                "capped": False,
+            }
+            self._ws_sockets[(session_id, request_id)] = socket
         response = params.get("response") or {}
         try:
             opcode = int(response.get("opcode"))
@@ -2287,11 +2324,23 @@ class TrafficCapture:
         payload = response.get("payloadData")
         data = payload if isinstance(payload, str) else ""
         # CDP delivers text frames (opcode 1) as plain text and non-text frames (binary 2,
-        # ping/pong/close) base64-encoded; pass through and cap the single-frame payload.
-        truncated = False
-        if len(data) > WS_MAX_FRAME_CHARS:
-            data = data[:WS_MAX_FRAME_CHARS]
-            truncated = True
+        # ping/pong/close) base64-encoded; cap both the single frame and the per-connection
+        # cumulative payload so a chatty socket cannot grow the traffic store without bound.
+        data, truncated = _truncate_ws_data(data, WS_MAX_FRAME_CHARS, WS_MAX_FRAME_BYTES)
+        frame_bytes = _ws_byte_len(data)
+        bytes_truncated = False
+        used = int(socket.get("total_bytes", 0))
+        if socket.get("capped"):
+            return
+        if used >= WS_MAX_CONNECTION_BYTES or used + frame_bytes > WS_MAX_CONNECTION_BYTES:
+            allowed = max(0, WS_MAX_CONNECTION_BYTES - used)
+            if frame_bytes > allowed:
+                data, _ = _truncate_ws_data(data, WS_MAX_FRAME_CHARS, allowed)
+                frame_bytes = _ws_byte_len(data)
+                truncated = True
+            bytes_truncated = True
+            socket["capped"] = True
+        socket["total_bytes"] = used + frame_bytes
         timestamp = params.get("timestamp")
         if isinstance(timestamp, (int, float)):
             timestamp_ms = int(round((time.time() - (time.monotonic() - float(timestamp))) * 1000))
@@ -2299,7 +2348,7 @@ class TrafficCapture:
             timestamp_ms = int(time.time() * 1000)
         out: dict[str, Any] = {
             "socket_key": f"{session_id}:{request_id}",
-            "url": socket.get("url", "") if socket else "",
+            "url": socket.get("url", ""),
             "direction": direction,
             "opcode": opcode,
             "data": data,
@@ -2307,4 +2356,6 @@ class TrafficCapture:
         }
         if truncated:
             out["truncated"] = True
+        if bytes_truncated:
+            out["bytes_truncated"] = True
         self._emit_attributed(session_id, "ws", out)

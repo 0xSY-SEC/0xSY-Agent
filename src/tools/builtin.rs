@@ -10,7 +10,8 @@
 //! `update_topology` (22nd, the main agent's network/attack topology graph), `blackboard`
 //! (23rd, the session-wide shared findings board for the main agent and all subagents),
 //! `coverage` (24th, the SRC-mode path coverage ledger), `js_analyze` (25th, JS
-//! attack-surface intelligence extraction: endpoints -> sitemap, intel -> blackboard).
+//! attack-surface intelligence extraction: endpoints -> sitemap, intel -> blackboard),
+//! `recon_platform` (26th, control the 0xSY Recon asset platform: projects/scope/tasks/assets).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
@@ -27,6 +28,7 @@ use crate::tools::glob::GlobTool;
 use crate::tools::grep::GrepTool;
 use crate::tools::js_analyze::JsAnalyzeTool;
 use crate::tools::memory::MemoryTool;
+use crate::tools::recon_platform::ReconPlatformTool;
 use crate::tools::send_message::SendMessageTool;
 use crate::tools::skill::SkillTool;
 use crate::tools::spawn_agent::SpawnAgentTool;
@@ -67,6 +69,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(BlackboardTool::new()),
         Arc::new(CoverageTool::new()),
         Arc::new(JsAnalyzeTool::new()),
+        Arc::new(ReconPlatformTool::new()),
     ]
 }
 
@@ -85,10 +88,10 @@ mod tests {
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
             "traffic_annotate", "update_plan", "update_topology", "blackboard", "coverage",
-            "js_analyze",
+            "js_analyze", "recon_platform",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -96,11 +99,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 25);
+        assert_eq!(registry.len(), 26);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 25);
+        assert_eq!(sdk_tools.len(), 26);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");

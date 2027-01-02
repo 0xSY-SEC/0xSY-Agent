@@ -5,7 +5,7 @@ use crate::scope::ScopePolicy;
 use crate::traffic::{
     AGENT_TRAFFIC_SOURCE, BodyEncoding, NewTrafficExchange, TrafficBody, TrafficState,
     TrafficStore, build_body_from_bytes, infer_resource_type, is_script_resource,
-    sanitize_captured_headers, web_fetch_owner,
+    redact_traffic_url, sanitize_captured_headers, web_fetch_owner,
 };
 use encoding_rs::{Encoding, GB18030};
 use regex::Regex;
@@ -75,7 +75,8 @@ fn record_fetch_exchange(
     if !traffic.is_active() {
         return;
     }
-    let summary_url = response_url.unwrap_or(request_url);
+    let summary_url = redact_traffic_url(response_url.unwrap_or(request_url));
+    let summary_url = summary_url.as_str();
     let mime = mime.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
     let resource_type = match resource_type_hint {
         Some(rt) if !rt.is_empty() => rt.to_string(),
@@ -790,6 +791,37 @@ mod tests {
         assert_eq!(decode_text(&latin1_hello, "text/plain; charset=iso-8859-1"), "héllo");
         let latin1 = [0x63u8, 0x61, 0x66, 0xE9]; // "café" in ISO-8859-1
         assert_eq!(decode_text(&latin1, "text/plain; charset=windows-1252"), "café");
+    }
+
+    #[test]
+    fn record_fetch_exchange_redacts_userinfo_and_query_tokens() {
+        let store = Arc::new(TrafficStore::new(crate::traffic::TrafficConfig::default()));
+        let rec = FetchTrafficRecorder::from_parts(store.clone(), Some("main"), Some("s1"), Some("p1"));
+        record_fetch_exchange(
+            &rec,
+            "GET",
+            "https://user:pa55word@h.test/api?token=FETCH_SECRET_1&page=1",
+            Some("https://user:pa55word@h.test/final?api_key=FETCH_SECRET_2&page=2"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(200),
+            Some("OK".into()),
+            Some("text/plain".into()),
+            Some(b"ok"),
+            2,
+            false,
+            1.0,
+            None,
+            None,
+            None,
+        );
+        let d = store.get(1).expect("traffic entry recorded");
+        assert_eq!(d.summary.url, "https://h.test/final?api_key=***&page=2");
+        assert_eq!(d.summary.host, "h.test");
+        let raw = serde_json::to_string(&d).unwrap();
+        assert!(!raw.contains("FETCH_SECRET_1"), "{raw}");
+        assert!(!raw.contains("FETCH_SECRET_2"), "{raw}");
+        assert!(!raw.contains("pa55word"), "{raw}");
     }
 
     #[tokio::test]

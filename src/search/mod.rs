@@ -256,6 +256,9 @@ impl SearchEngine {
             // Never follow provider redirects automatically: a redirect could bounce a search
             // request to a private/metadata host without any URL policy check.
             .redirect(reqwest::redirect::Policy::none())
+            // Never route search requests through environment proxies: endpoint validation
+            // (and the pinned per-request client) must be the actual egress target.
+            .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let health = HealthStore::new(crate::config::oxsy_home_dir().map(|p| p.join("search_health.json")));
@@ -431,15 +434,28 @@ impl SearchEngine {
         let timeout_dur = if keyed { Duration::from_secs(12) } else { Duration::from_secs(8) };
 
         shared.begin_call(id, keyed);
-        if let Some(base_url) = cred.base_url.as_deref()
-            && let Err(err) = providers::validate_search_endpoint(base_url)
-        {
-            shared.finish_call(id);
-            return self.record_call_error(id, err, keyed);
-        }
+        let pinned_client = if let Some(base_url) = cred.non_blank_base_url() {
+            let addrs = match providers::resolve_search_endpoint(base_url).await {
+                Ok(addrs) => addrs,
+                Err(err) => {
+                    shared.finish_call(id);
+                    return self.record_call_error(id, err, keyed);
+                }
+            };
+            match providers::build_pinned_search_client(base_url, &addrs) {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    shared.finish_call(id);
+                    return self.record_call_error(id, err, keyed);
+                }
+            }
+        } else {
+            None
+        };
+        let client = pinned_client.as_ref().unwrap_or(&self.inner.http);
         let call_result = tokio::time::timeout(
             timeout_dur,
-            prov.search(req, &cred, &self.inner.http),
+            prov.search(req, &cred, client),
         )
         .await;
         // Completed normally (not dropped by the outer timeout): it is no longer in flight.

@@ -498,7 +498,7 @@ class WebSocketGuardIntegrationTests(unittest.TestCase):
             ws_blocked.close()
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_external_cdp_chromium_blocks_out_of_scope_websocket(self) -> None:
+    def test_external_cdp_chromium_rejected_when_scope_enforced(self) -> None:
         root = tempfile.mkdtemp(prefix="oxsy-ws-ext-")
         (
             httpd,
@@ -551,31 +551,25 @@ class WebSocketGuardIntegrationTests(unittest.TestCase):
                 except Exception:
                     time.sleep(0.1)
             self.assertTrue(ready, "external Chromium CDP did not come up")
-            client.call(
-                "start",
-                {
-                    "cdp_url": f"http://127.0.0.1:{cdp_port}",
-                    "headless": True,
-                    "capture_traffic": True,
-                    "block_private": False,
-                    "scope": {
-                        "ips": ["127.0.0.1"],
-                        "ports": [http_port, ws_allowed_port],
+            # External CDP cannot be routed through the sidecar's SOCKS policy proxy nor have
+            # its DNS pinned, so an enforced scope / block_private requires fail-closed refusal.
+            with self.assertRaises(RuntimeError) as ctx:
+                client.call(
+                    "start",
+                    {
+                        "cdp_url": f"http://127.0.0.1:{cdp_port}",
+                        "headless": True,
+                        "capture_traffic": True,
+                        "block_private": False,
+                        "scope": {
+                            "ips": ["127.0.0.1"],
+                            "ports": [http_port, ws_allowed_port],
+                        },
+                        "screenshot_dir": os.path.join(root, "shots"),
                     },
-                    "screenshot_dir": os.path.join(root, "shots"),
-                },
-                timeout=120,
-            )
-            self._assert_policy_flow(
-                client,
-                http_port,
-                ws_allowed,
-                ws_allowed_port,
-                ws_blocked,
-                ws_blocked_port,
-                blocked_http_port,
-                blocked_hits,
-            )
+                    timeout=120,
+                )
+            self.assertIn("external cdp_url is not supported", str(ctx.exception))
         finally:
             client.stop()
             try:

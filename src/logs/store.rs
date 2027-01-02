@@ -62,6 +62,10 @@ pub struct LogQueryPage {
 enum WriterMsg {
     Line { path: PathBuf, line: String },
     Flush(std::sync::mpsc::SyncSender<()>),
+    Clear {
+        task: Box<dyn FnOnce() -> (HashSet<String>, usize) + Send>,
+        ack: SyncSender<(HashSet<String>, usize)>,
+    },
     Shutdown,
 }
 
@@ -304,7 +308,6 @@ impl LogStore {
     /// 清空匹配范围的日志（磁盘文件按行过滤重写，内存缓冲同步移除），返回删除条数。
     /// 调用方必须保证 `all` 或至少一个 `project_id`/`session_id` 已给出。
     pub fn clear(&self, all: bool, project_id: Option<&str>, session_id: Option<&str>) -> usize {
-        self.flush();
         let matches = |record: &LogRecord| -> bool {
             if all {
                 return true;
@@ -324,59 +327,23 @@ impl LogStore {
         let mut removed_unparsed: usize = 0;
 
         if let Some(dir) = self.dir.as_deref() {
-            if let Ok(entries) = fs::read_dir(dir) {
-                let mut paths: Vec<PathBuf> = entries
-                    .filter_map(|entry| entry.ok().map(|e| e.path()))
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| parse_log_file_name(name).is_some())
-                    })
-                    .collect();
-                paths.sort();
-                for path in paths {
-                    let Ok(text) = fs::read_to_string(&path) else { continue };
-                    let mut kept_lines: Vec<String> = Vec::new();
-                    let mut removed_here = false;
-                    for line in text.lines() {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<LogRecord>(line) {
-                            Ok(record) => {
-                                if matches(&record) {
-                                    removed_here = true;
-                                    removed_ids.insert(record.id.clone());
-                                } else {
-                                    kept_lines.push(line.to_string());
-                                }
-                            }
-                            Err(_) => {
-                                if all {
-                                    removed_here = true;
-                                    removed_unparsed += 1;
-                                } else {
-                                    kept_lines.push(line.to_string());
-                                }
-                            }
-                        }
-                    }
-                    if !removed_here {
-                        continue;
-                    }
-                    if kept_lines.is_empty() {
-                        if let Err(err) = fs::remove_file(&path) {
-                            tracing::warn!(path = %path.display(), %err, "failed to remove cleared log file");
-                        }
-                    } else {
-                        let mut content = kept_lines.join("\n");
-                        content.push('\n');
-                        if let Err(err) = atomic_rewrite(&path, content.as_bytes()) {
-                            tracing::warn!(path = %path.display(), %err, "failed to rewrite cleared log file");
-                        }
-                    }
-                }
-            }
+            let task_dir = dir.to_path_buf();
+            let task_project = project_id.map(str::to_string);
+            let task_session = session_id.map(str::to_string);
+            let outcome = self.run_clear_on_writer(move || {
+                clear_disk_files(
+                    &task_dir,
+                    all,
+                    task_project.as_deref(),
+                    task_session.as_deref(),
+                )
+            });
+            let (ids, unparsed) = match outcome {
+                Some(outcome) => outcome,
+                None => clear_disk_files(dir, all, project_id, session_id),
+            };
+            removed_ids = ids;
+            removed_unparsed = unparsed;
         }
 
         let mut memory_removed = 0usize;
@@ -407,6 +374,33 @@ impl LogStore {
         removed_ids.len() + removed_unparsed
     }
 
+    /// Run a clear task on the writer thread so the currently-open log file is flushed and
+    /// closed before disk rewriting/removal, and subsequent `Line` messages reopen fresh files
+    /// (avoids writing into a deleted/replaced inode, especially on Windows).
+    fn run_clear_on_writer<F>(&self, task: F) -> Option<(HashSet<String>, usize)>
+    where
+        F: FnOnce() -> (HashSet<String>, usize) + Send + 'static,
+    {
+        let tx = {
+            let guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().map(|handle| handle.tx.clone())
+        }?;
+        let (ack_tx, ack_rx) = sync_channel::<(HashSet<String>, usize)>(1);
+        if tx
+            .send(WriterMsg::Clear {
+                task: Box::new(task),
+                ack: ack_tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        ack_rx.recv().ok()
+    }
+
     /// 清理早于保留期限的日志文件，返回删除的文件数。
     pub fn cleanup_expired(&self, retention_days: u32, now_ms: u64) -> usize {
         let Some(dir) = self.dir.as_deref() else { return 0 };
@@ -425,6 +419,84 @@ impl Drop for LogStore {
             }
         }
     }
+}
+
+fn clear_disk_files(
+    dir: &Path,
+    all: bool,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> (HashSet<String>, usize) {
+    let matches = |record: &LogRecord| -> bool {
+        if all {
+            return true;
+        }
+        let project_ok = match project_id {
+            Some(pid) => record.project_id.as_deref() == Some(pid),
+            None => true,
+        };
+        let session_ok = match session_id {
+            Some(sid) => record.session_id.as_deref() == Some(sid),
+            None => true,
+        };
+        project_ok && session_ok
+    };
+    let mut removed_ids: HashSet<String> = HashSet::new();
+    let mut removed_unparsed: usize = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| parse_log_file_name(name).is_some())
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let mut kept_lines: Vec<String> = Vec::new();
+            let mut removed_here = false;
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<LogRecord>(line) {
+                    Ok(record) => {
+                        if matches(&record) {
+                            removed_here = true;
+                            removed_ids.insert(record.id.clone());
+                        } else {
+                            kept_lines.push(line.to_string());
+                        }
+                    }
+                    Err(_) => {
+                        if all {
+                            removed_here = true;
+                            removed_unparsed += 1;
+                        } else {
+                            kept_lines.push(line.to_string());
+                        }
+                    }
+                }
+            }
+            if !removed_here {
+                continue;
+            }
+            if kept_lines.is_empty() {
+                if let Err(err) = fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), %err, "failed to remove cleared log file");
+                }
+            } else {
+                let mut content = kept_lines.join("\n");
+                content.push('\n');
+                if let Err(err) = atomic_rewrite(&path, content.as_bytes()) {
+                    tracing::warn!(path = %path.display(), %err, "failed to rewrite cleared log file");
+                }
+            }
+        }
+    }
+    (removed_ids, removed_unparsed)
 }
 
 fn writer_loop(rx: Receiver<WriterMsg>) {
@@ -469,6 +541,15 @@ fn writer_loop(rx: Receiver<WriterMsg>) {
                     let _ = file.flush();
                 }
                 let _ = ack.send(());
+            }
+            WriterMsg::Clear { task, ack } => {
+                if let Some(file) = current_file.as_mut() {
+                    let _ = file.flush();
+                }
+                current_path = None;
+                current_file = None;
+                let outcome = task();
+                let _ = ack.send(outcome);
             }
             WriterMsg::Shutdown => {
                 if let Some(file) = current_file.as_mut() {
@@ -872,6 +953,31 @@ mod tests {
         let deleted = store.clear(true, None, None);
         assert_eq!(deleted, 1);
         assert_eq!(store.query(&LogFilter::default(), 0, 100, None).total, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_closes_writer_handle_and_new_logs_persist_after_clear() {
+        let dir = tempfile_dir("log-store-clear-reopen");
+        let store = LogStore::open(&dir);
+        let t = 1_700_000_000_000;
+        store.publish(record("old", t, LogCategory::Pentest, Some("p1")));
+        store.flush();
+        assert_eq!(store.clear(true, None, None), 1);
+
+        // Clear must close/reset the writer's cached file handle so subsequent lines create a
+        // fresh file (otherwise they are written to the deleted/replaced old inode).
+        store.publish(record("new", t + 1, LogCategory::Pentest, Some("p1")));
+        store.flush();
+
+        let reopened = LogStore::open(&dir);
+        let page = reopened.query(&LogFilter::default(), 0, 100, None);
+        assert_eq!(page.total, 1, "new log after clear must exist on disk");
+        assert_eq!(page.items[0].id, "new");
+        let file = dir.join(log_file_name(LogCategory::Pentest, t + 1));
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"id\":\"new\""), "{text}");
+        assert!(!text.contains("\"id\":\"old\""), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 

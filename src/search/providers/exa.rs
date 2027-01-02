@@ -2,8 +2,8 @@
 
 use super::{
     build_domain_query,     BROWSER_UA, ProviderCaps, ProviderCred, ProviderError, RawHit, SearchProvider, SearchRequest,
-    endpoint_url, field_str, http_error, is_http_url, json_from_text, map_reqwest_err, mcp_call,
-    truncate_chars,
+    endpoint_url, field_str, is_http_url, json_from_text, map_reqwest_err, mcp_call,
+    read_checked_body, truncate_chars,
 };
 use crate::search::query::{extract_date, recency_days};
 use crate::search::rank::{now_unix_secs, unix_secs_to_date};
@@ -218,18 +218,7 @@ impl SearchProvider for ExaProvider {
                     .send()
                     .await
                     .map_err(map_reqwest_err)?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let retry = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let text = resp.text().await.map_err(map_reqwest_err)?;
-                    let err = http_error(status.as_u16(), retry.as_deref(), &text, &[key]);
-                    return Err(err);
-                }
-                let text = resp.text().await.map_err(map_reqwest_err)?;
+                let text = read_checked_body(resp, &[key]).await?;
                 let v: Value = serde_json::from_str(&text)
                     .map_err(|_| ProviderError::other("exa: invalid JSON response"))?;
                 Ok(parse_exa_results_value(&v, self.id()))

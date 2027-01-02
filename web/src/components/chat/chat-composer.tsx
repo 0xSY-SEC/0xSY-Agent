@@ -9,6 +9,8 @@ import { formatFileSize, normalizePastedFile, type PendingAttachment } from "@/l
 import { cn } from "@/lib/utils";
 import { ContextMeter } from "./context-meter";
 import { ModelControls } from "./model-selector";
+import { PermissionModeControls } from "./permission-selector";
+import { RiskGateControls } from "./risk-gate-selector";
 
 const MAX_ROWS = 8;
 
@@ -265,29 +267,35 @@ export const ChatComposer = React.memo(function ChatComposer({
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-3">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={isDisabled || !onAddFiles}
-                  onClick={() => fileInputRef.current?.click()}
-                  title="添加图片或文件（支持粘贴/拖拽）"
-                  aria-label="添加图片或文件（支持粘贴/拖拽）"
-                  data-testid="attach-file-button"
-                  className="shrink-0 rounded-full text-muted-foreground hover:text-foreground"
-                >
-                  <Paperclip />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="top">添加图片或文件（支持粘贴/拖拽，单个 ≤ 20MB）</TooltipContent>
-            </Tooltip>
-            <div className="min-w-0 flex-1">
-              <ModelControls disabled={isDisabled} />
-            </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-border/50 px-2.5 py-2 sm:flex-nowrap sm:gap-2 sm:px-3">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                disabled={isDisabled || !onAddFiles}
+                onClick={() => fileInputRef.current?.click()}
+                title="添加图片或文件（支持粘贴/拖拽）"
+                aria-label="添加图片或文件（支持粘贴/拖拽）"
+                data-testid="attach-file-button"
+                className="order-1 shrink-0 rounded-full text-muted-foreground hover:text-foreground sm:order-none"
+              >
+                <Paperclip />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top">添加图片或文件（支持粘贴/拖拽，单个 ≤ 20MB）</TooltipContent>
+          </Tooltip>
+          <span aria-hidden="true" className="mx-1 hidden h-4 w-px shrink-0 bg-border/70 sm:block" />
+          <div className="order-2 flex min-w-0 flex-1 items-center sm:order-none sm:flex-none">
+            <ModelControls disabled={isDisabled} />
+          </div>
+          <div className="order-last flex basis-full shrink-0 items-center gap-0.5 sm:order-none sm:basis-auto">
+            <PermissionModeControls />
+            <RiskGateControls />
+          </div>
+
+          <div className="order-3 ml-auto flex shrink-0 items-center gap-1.5 sm:order-none sm:gap-2">
             {contextTokens != null ? (
               <div className="min-w-0 sm:hidden" data-testid="context-meter-slot-mobile">
                 <ContextMeter
@@ -298,11 +306,8 @@ export const ChatComposer = React.memo(function ChatComposer({
                 />
               </div>
             ) : null}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
             {contextTokens != null ? (
-              <div className="hidden min-w-0 shrink-0 items-center pr-1 sm:block" data-testid="context-meter-slot">
+              <div className="hidden min-w-0 shrink-0 items-center sm:flex" data-testid="context-meter-slot">
                 <ContextMeter
                   contextTokens={contextTokens}
                   compactThreshold={compactThreshold}
@@ -311,7 +316,9 @@ export const ChatComposer = React.memo(function ChatComposer({
               </div>
             ) : null}
             {usageText ? (
-              <span className="text-2xs whitespace-nowrap text-muted-foreground/80 tabular-nums">{usageText}</span>
+              <span className="hidden text-2xs whitespace-nowrap text-muted-foreground/75 tabular-nums 2xl:inline">
+                {usageText}
+              </span>
             ) : null}
             {running ? (
               <>

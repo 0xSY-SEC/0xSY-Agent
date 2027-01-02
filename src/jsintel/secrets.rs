@@ -8,8 +8,134 @@ use crate::jsintel::SecretCandidate;
 use crate::sitemap::extract::redact_text;
 use base64::Engine;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
+
+const EMBEDDED_JS_RULES_JSON: &str = include_str!("../../config/js-secret-rules.json");
+const JS_RULES_FILE_ENV: &str = "OXSY_JS_SECRET_RULES_FILE";
+
+fn default_rule_enabled() -> bool {
+    true
+}
+
+/// Shared rule definition read from the same JSON file used by 0xSY-Recon.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SharedSecretRule {
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub regex: String,
+    #[serde(default = "default_rule_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SharedRuleFile {
+    rules: Vec<SharedSecretRule>,
+}
+
+struct LeakyRuleCache {
+    path: Option<PathBuf>,
+    stamp: Option<(u64, u64)>,
+    regex: Option<Regex>,
+}
+
+static LEAKY_CACHE: LazyLock<RwLock<LeakyRuleCache>> = LazyLock::new(|| {
+    let regex = embedded_shared_rules()
+        .into_iter()
+        .find(|rule| rule.kind == "key_assignment" && rule.enabled)
+        .and_then(|rule| Regex::new(&rule.regex).ok());
+    RwLock::new(LeakyRuleCache {
+        path: None,
+        stamp: None,
+        regex,
+    })
+});
+
+fn embedded_shared_rules() -> Vec<SharedSecretRule> {
+    serde_json::from_str::<SharedRuleFile>(EMBEDDED_JS_RULES_JSON)
+        .map(|file| file.rules)
+        .unwrap_or_default()
+}
+
+/// Shared runtime rules path (same as 0xSY-Recon: OXSY_JS_SECRET_RULES_FILE or ~/.0xsy/js-secret-rules.json).
+pub fn shared_rules_file_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(JS_RULES_FILE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())?;
+    Some(PathBuf::from(home).join(".0xsy").join("js-secret-rules.json"))
+}
+
+fn rules_file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((modified, meta.len()))
+}
+
+fn load_shared_rules_from(path: Option<&Path>) -> Vec<SharedSecretRule> {
+    let Some(path) = path else {
+        return embedded_shared_rules();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return embedded_shared_rules();
+    };
+    match serde_json::from_str::<SharedRuleFile>(&text) {
+        Ok(file) if !file.rules.is_empty() => file.rules,
+        _ => embedded_shared_rules(),
+    }
+}
+
+/// Current shared rule definitions (shared with 0xSY-Recon).
+pub fn shared_rule_catalog() -> Vec<SharedSecretRule> {
+    let path = shared_rules_file_path();
+    load_shared_rules_from(path.as_deref())
+}
+
+fn current_leaky_regex() -> Option<Regex> {
+    let path = shared_rules_file_path();
+    let stamp = path.as_deref().and_then(rules_file_stamp);
+    {
+        let guard = match LEAKY_CACHE.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.path == path && guard.stamp == stamp {
+            return guard.regex.clone();
+        }
+    }
+    let rules = load_shared_rules_from(path.as_deref());
+    let regex = rules
+        .iter()
+        .find(|rule| rule.kind == "key_assignment" && rule.enabled)
+        .and_then(|rule| Regex::new(&rule.regex).ok());
+    let mut guard = match LEAKY_CACHE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.path = path;
+    guard.stamp = stamp;
+    guard.regex = regex.clone();
+    regex
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TierAPattern {
@@ -180,6 +306,73 @@ fn redact_tier_a_text(input: &str) -> String {
     out
 }
 
+fn same_len_mask(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if len <= 8 {
+        return "*".repeat(len);
+    }
+    let keep_pre = 2;
+    let keep_suf = 4;
+    let middle = len.saturating_sub(keep_pre + keep_suf);
+    format!(
+        "{}{}{}",
+        &raw[..keep_pre],
+        "*".repeat(middle),
+        &raw[len - keep_suf..]
+    )
+}
+
+/// Pre-mask every assignment captured by the broad key regex with a same-length mask so
+/// snippets cannot leak a nearby secret whose key name fell outside the snippet window.
+fn leaky_masked_source(source: &str) -> String {
+    let Some(regex) = current_leaky_regex() else {
+        return source.to_string();
+    };
+    regex
+        .replace_all(source, |caps: &regex::Captures| {
+            let Some(full) = caps.get(0) else {
+                return String::new();
+            };
+            let Some(value) = caps.get(4) else {
+                return full.as_str().to_string();
+            };
+            let rel_start = value.start() - full.start();
+            let rel_end = value.end() - full.start();
+            format!(
+                "{}{}{}",
+                &full.as_str()[..rel_start],
+                same_len_mask(value.as_str()),
+                &full.as_str()[rel_end..]
+            )
+        })
+        .into_owned()
+}
+
+fn redact_leaky_key_text(input: &str) -> String {
+    let Some(regex) = current_leaky_regex() else {
+        return input.to_string();
+    };
+    regex
+        .replace_all(input, |caps: &regex::Captures| {
+            let Some(full) = caps.get(0) else {
+                return String::new();
+            };
+            let Some(value) = caps.get(4) else {
+                return full.as_str().to_string();
+            };
+            let raw = value.as_str();
+            let masked = mask_secret(raw);
+            format!(
+                "{}{}{}",
+                &full.as_str()[..value.start() - full.start()],
+                masked,
+                &full.as_str()[value.end() - full.start()..]
+            )
+        })
+        .into_owned()
+}
+
 fn make_redacted_snippet(
     source: &str,
     start: usize,
@@ -195,7 +388,10 @@ fn make_redacted_snippet(
     let ctx = &source[left..right];
     let replaced = ctx.replace(raw, masked);
     let redacted = redact_text(&replaced);
-    redact_tier_a_text(&redacted).chars().take(240).collect()
+    redact_leaky_key_text(&redact_tier_a_text(&redacted))
+        .chars()
+        .take(240)
+        .collect()
 }
 
 fn jwt_has_alg(raw: &str) -> bool {
@@ -253,6 +449,7 @@ fn is_placeholder_value(val: &str) -> bool {
 /// Scan JS source for hardcoded secret candidates (masked).
 pub fn scan_secrets(source: &str, script_url: &str) -> Vec<SecretCandidate> {
     let newlines = newline_offsets(source);
+    let snippet_source = leaky_masked_source(source);
     let mut out: Vec<SecretCandidate> = Vec::new();
     let mut seen: HashSet<(String, String, usize)> = HashSet::new();
 
@@ -276,7 +473,7 @@ pub fn scan_secrets(source: &str, script_url: &str) -> Vec<SecretCandidate> {
                 continue;
             }
             let key_name = infer_key_name(source, m.start());
-            let snippet = make_redacted_snippet(source, m.start(), m.end(), raw, &masked);
+            let snippet = make_redacted_snippet(&snippet_source, m.start(), m.end(), raw, &masked);
             out.push(SecretCandidate {
                 kind: (*kind).to_string(),
                 key_name,
@@ -313,7 +510,7 @@ pub fn scan_secrets(source: &str, script_url: &str) -> Vec<SecretCandidate> {
             continue;
         }
         // Replace only the value slice (not the key) to build a redacted snippet.
-        let snippet = make_redacted_snippet(source, vm.start(), vm.end(), value, &masked);
+        let snippet = make_redacted_snippet(&snippet_source, vm.start(), vm.end(), value, &masked);
         out.push(SecretCandidate {
             kind: kind.to_string(),
             key_name: Some(key_name.to_string()),
@@ -323,6 +520,54 @@ pub fn scan_secrets(source: &str, script_url: &str) -> Vec<SecretCandidate> {
             line,
             snippet,
         });
+    }
+
+    if let Some(leaky_regex) = current_leaky_regex() {
+        for caps in leaky_regex.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let key_name = caps
+                .get(1)
+                .map(|m| m.as_str().trim())
+                .filter(|k| !k.is_empty())
+                .unwrap_or("secret");
+            let Some(value_match) = caps.get(4) else { continue };
+            let value = value_match.as_str();
+            if is_placeholder_value(value) {
+                continue;
+            }
+            let line = line_at(&newlines, full.start());
+            let masked = mask_secret(value);
+            if masked.contains(value) {
+                continue;
+            }
+            // Existing generic/password rules may already have recorded the same assignment.
+            if out
+                .iter()
+                .any(|c| c.line == line && c.masked_value == masked && c.key_name.as_deref() == Some(key_name))
+            {
+                continue;
+            }
+            let key = ("key_assignment".to_string(), format!("{key_name}:{masked}"), line);
+            if !seen.insert(key) {
+                continue;
+            }
+            let snippet = make_redacted_snippet(
+                &snippet_source,
+                value_match.start(),
+                value_match.end(),
+                value,
+                &masked,
+            );
+            out.push(SecretCandidate {
+                kind: "key_assignment".to_string(),
+                key_name: Some(key_name.to_string()),
+                masked_value: masked,
+                tier: "B".to_string(),
+                script_url: script_url.to_string(),
+                line,
+                snippet,
+            });
+        }
     }
 
     out.sort_by(|a, b| {
@@ -403,6 +648,30 @@ const g = { password: "123456" };
     }
 
     #[test]
+    fn leaky_key_assignment_regex_extracts_and_masks_many_key_names() {
+        let admin = concat!("AdminPass", "12345");
+        let api = concat!("ybkag", "jlm50130459");
+        let cloud = concat!("LTAI", "5tQ9abcdefgh1234");
+        let src = format!(
+            "const a = {{ admin_pass: \"{admin}\" }};\nconst b = {{ apikey: \"{api}\" }};\nconst c = {{ alicloud_access_key := '{cloud}' }};\nconst d = {{ client_secret ||: \"S3cretValue99\" }};"
+        );
+        let list = scan_secrets(&src, "https://t.com/app.js");
+        let key_hits: Vec<&SecretCandidate> = list
+            .iter()
+            .filter(|c| c.kind == "key_assignment")
+            .collect();
+        assert!(key_hits.len() >= 3, "{list:#?}");
+        let dump = format!("{list:#?}");
+        for raw in [admin, api, cloud, "S3cretValue99"] {
+            assert!(!dump.contains(raw), "raw secret leaked: {dump}");
+        }
+        assert!(dump.contains("admin_pass"), "{dump}");
+        assert!(dump.contains("alicloud_access_key"), "{dump}");
+        assert!(dump.contains("client_secret"), "{dump}");
+        assert!(list.iter().all(|c| !c.snippet.contains(admin)));
+    }
+
+    #[test]
     fn mask_secret_rules() {
         assert_eq!(mask_secret("short"), "****");
         assert_eq!(mask_secret("12345678"), "****");
@@ -441,4 +710,24 @@ const g = { password: "123456" };
         assert!(!pwd.snippet.contains(&key), "{}", pwd.snippet);
         assert!(pwd.snippet.contains("LTAI****1234"), "{}", pwd.snippet);
     }
+
+    #[test]
+    fn shared_rules_tighten_config_and_app_id_false_positives() {
+        let rules = shared_rule_catalog();
+        let custom = rules
+            .iter()
+            .find(|r| r.kind == "key_assignment")
+            .expect("shared key_assignment rule");
+        assert!(custom.custom);
+        assert!(!custom.regex.contains("|config|"));
+        assert!(!custom.regex.contains("|app_id|"));
+        let js = r#"const a = { Configuration: "abcdefgh12345", app_id: "abcdefgh12345", client_secret: "Abcd12345678" };"#;
+        let hits: Vec<_> = scan_secrets(js, "https://example.com/app.js")
+            .into_iter()
+            .filter(|c| c.kind == "key_assignment")
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].key_name.as_deref(), Some("client_secret"));
+    }
+
 }

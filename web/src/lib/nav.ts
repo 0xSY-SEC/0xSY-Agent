@@ -1,5 +1,6 @@
 import {
   Bot,
+  Crosshair,
   FolderKanban,
   FolderOpen,
   Gauge,
@@ -12,6 +13,7 @@ import {
   ScrollText,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Wrench,
 } from "lucide-react";
@@ -25,6 +27,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { title: "概览", href: "/", icon: LayoutDashboard, description: "运行状态与近期会话" },
+  { title: "指挥", href: "/commander", icon: Crosshair, description: "主控台：资产平台对接与渗透下发" },
   { title: "项目", href: "/projects", icon: FolderKanban, description: "项目容器、工作目录与数据归属" },
   { title: "对话", href: "/chat", icon: MessageSquare, description: "与 Agent 对话" },
   { title: "文件", href: "/files", icon: FolderOpen, description: "当前项目工作目录与文件预览" },
@@ -32,6 +35,7 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "技能", href: "/skills", icon: Sparkles, description: "可复用的技能包" },
   { title: "工具", href: "/tools", icon: Wrench, description: "Agent 可调用的工具" },
   { title: "流量", href: "/traffic", icon: Network, description: "HTTP 请求历史与抓包详情" },
+  { title: "JS 规则", href: "/rules", icon: ShieldCheck, description: "JS 敏感信息规则（与 Recon 共享同一规则文件）" },
   {
     title: "漏洞库",
     href: "/vulns",

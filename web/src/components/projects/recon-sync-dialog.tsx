@@ -21,6 +21,7 @@ import { Switch } from "@/components/ui/switch";
 import { listReconProjects, syncProjectRecon } from "@/lib/api";
 import {
   formatSkippedInvalid,
+  isReconEmptyScopeConflict,
   RECON_SKIPPED_DISPLAY_LIMIT,
   RECON_SYNC_MODE_OPTIONS,
   type ReconProject,
@@ -66,6 +67,7 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
   const [reloadNonce, setReloadNonce] = React.useState(0);
   const [syncing, setSyncing] = React.useState(false);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const [emptyScopeConflict, setEmptyScopeConflict] = React.useState<string | null>(null);
   const [result, setResult] = React.useState<ReconSyncResult | null>(null);
   const submitAbortRef = React.useRef<AbortController | null>(null);
 
@@ -80,9 +82,16 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
     setIncludePrivateIps(false);
     setListError(null);
     setSubmitError(null);
+    setEmptyScopeConflict(null);
     setResult(null);
     setSyncing(false);
   }, [open, projectId]);
+
+  // Any input change invalidates a pending empty-replace confirmation.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset the confirmation whenever a sync input changes
+  React.useEffect(() => {
+    setEmptyScopeConflict(null);
+  }, [selectedProjectId, mode, includeAssets, includePrivateIps]);
 
   // Load the Recon project list; `reloadNonce` is a deliberate retry trigger.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadNonce is a deliberate retry trigger
@@ -127,7 +136,7 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
     onOpenChange(next);
   };
 
-  const handleSync = async () => {
+  const handleSync = async (allowEmptyScope = false) => {
     if (!projectId || syncing) return;
     const validation = validateReconSyncRequest({ projectId, reconProjectId: selectedProjectId, mode });
     if (validation) {
@@ -139,11 +148,18 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
     submitAbortRef.current = controller;
     setSyncing(true);
     setSubmitError(null);
-    setResult(null);
+    setEmptyScopeConflict(null);
+    if (!allowEmptyScope) setResult(null);
     try {
       const next = await syncProjectRecon(
         projectId,
-        { reconProjectId: selectedProjectId, mode, includeAssets, includePrivateIps },
+        {
+          reconProjectId: selectedProjectId,
+          mode,
+          includeAssets,
+          includePrivateIps,
+          ...(allowEmptyScope ? { allowEmptyScope: true } : {}),
+        },
         controller.signal,
       );
       if (controller.signal.aborted) return;
@@ -153,7 +169,14 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
       toast.success("已从 0xSY Recon 同步", { description: reconSyncSummaryText(next) });
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return;
-      setSubmitError(errorMessage(err));
+      const message = errorMessage(err);
+      if (!allowEmptyScope && isReconEmptyScopeConflict(err, mode)) {
+        // Empty replace is guarded by the backend (409). Show an explicit second confirmation;
+        // only a confirmed retry sends `allow_empty_scope: true`.
+        setEmptyScopeConflict(message);
+        return;
+      }
+      setSubmitError(message);
     } finally {
       if (submitAbortRef.current === controller) submitAbortRef.current = null;
       if (!controller.signal.aborted) setSyncing(false);
@@ -454,6 +477,50 @@ export function ReconSyncDialog({ open, onOpenChange, project, onSynced }: Recon
                     共 {summary.skippedCount} 条，仅展示前 {summary.skippedShownCount} 条
                   </p>
                 ) : null}
+              </div>
+            ) : null}
+
+            {emptyScopeConflict ? (
+              <div
+                role="alert"
+                data-testid="recon-sync-empty-confirm"
+                className="space-y-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
+              >
+                <div className="flex items-start gap-2">
+                  <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+                  <div className="min-w-0 space-y-1">
+                    <p className="font-medium">替换结果为空，会清空当前项目的授权范围（Scope）</p>
+                    <p className="text-2xs break-words">{emptyScopeConflict}</p>
+                    <p className="text-2xs leading-relaxed text-muted-foreground">
+                      确认后会以 allow_empty_scope=true
+                      重新提交，清空域名 / 单个 IP / CIDR 列表并解除授权范围硬门。
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-control-sm text-xs"
+                    disabled={syncing}
+                    onClick={() => setEmptyScopeConflict(null)}
+                    data-testid="recon-sync-empty-cancel"
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    className="h-control-sm gap-1 text-xs"
+                    disabled={syncing}
+                    onClick={() => void handleSync(true)}
+                    data-testid="recon-sync-empty-confirm-submit"
+                  >
+                    仍要替换（清空 Scope）
+                  </Button>
+                </div>
               </div>
             ) : null}
 

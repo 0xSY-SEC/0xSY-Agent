@@ -40,6 +40,25 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
 
 export const DEFAULT_PROJECT_ENV_IMAGE = "oxsy-agent/project-env";
 
+export const PROJECT_ENV_IMAGE_EMPTY_ERROR = "镜像名称不能为空";
+export const PROJECT_ENV_IMAGE_INVALID_ERROR = "镜像名称不能包含空白或控制字符";
+
+/**
+ * Validate `project_env_image` with the backend rule (`validate_patch` / `validate_effective`):
+ * non-empty after trimming and free of any whitespace or control characters.
+ */
+export function validateProjectEnvImage(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return PROJECT_ENV_IMAGE_EMPTY_ERROR;
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) || /\s/.test(char)) {
+      return PROJECT_ENV_IMAGE_INVALID_ERROR;
+    }
+  }
+  return null;
+}
+
 export interface ProjectEnvRuntimeStatus {
   docker_available: boolean;
   /** Docker unavailable reason (null when available). */

@@ -7,23 +7,26 @@
 //!    `bypassPermissions`: deny always wins);
 //! 2. [`Tool::check_permissions`] returning a hard `Deny` -> `Deny` immediately (it wins
 //!    over allow/ask rules and over `bypassPermissions`); the check runs once and its `Ask`
-//!    is kept for step 6;
+//!    is kept for step 7;
 //! 2b. SRC-mode [`Tool::src_redline`] (non-destructive red line) -> `Ask` **before** bypass,
 //!    allow rules and inline-skill allow rules (Plan denies, dontAsk denies via `ask`);
-//! 2c. [`Tool::risk_assessment`] (dangerous-operation gate: delete / move / overwrite / disk /
-//!    remote destruction, see `crate::tools::risk`) -> `Ask` **before** bypass, allow rules and
-//!    inline-skill allow rules, so risky calls always reach the approval card. The checker
-//!    applies the configured gate level and exempt paths; deletes ignore both (every delete
-//!    prompts at every level and is never exempt); Plan denies, dontAsk denies via `ask`.
-//!    The session key of such a request is the narrow `risk:<tool>:<level>:<category>:<target>`
-//!    scope so "allow for this session" never unlocks a whole class of commands;
-//! 3. `bypassPermissions` -> `Allow` (ask/allow rules and the mode fallback are skipped, but steps 1–2c
-//!    already ran);
-//! 4. **ask rules** match -> [`PermissionPrompter`] decides (in `dontAsk` mode: `Deny`);
-//! 5. **allow rules** match -> `Allow` (wins over a tool-level `Ask`);
-//! 6. a tool-level `Ask` -> the prompter decides (or becomes a denial in `dontAsk` mode);
-//! 7. **mode fallback** when nothing else decided:
-//!    - `bypassPermissions` -> `Allow`;
+//! 3. [`Tool::risk_assessment`] (dangerous-operation gate: delete / move / overwrite / disk /
+//!    remote destruction / non-safe HTTP method replay such as PUT/PATCH/DELETE/POST, see
+//!    `crate::tools::risk`) -> `Ask` in **every mode including `bypassPermissions`**, before
+//!    allow rules and inline-skill allow rules, so dangerous operations always reach the
+//!    approval card. `risk_gate.enabled=false` turns the whole gate off; otherwise the checker
+//!    applies the configured level and exempt paths (`exempt_paths` only applies to file
+//!    move/overwrite targets). Plan denies, dontAsk denies via `ask`. The session key is
+//!    `risk:<tool>:<level>:<category>:<target>` so "allow for this session" never unlocks a
+//!    whole class of commands;
+//! 4. `bypassPermissions` (the explicit "allow all" mode) -> `Allow` after steps 1–3:
+//!    deny rules, tool hard denies, the SRC red line and the dangerous-operation gate still
+//!    win, while tool-level `Ask`, ask/allow rules and mode defaults are skipped;
+//! 5. **ask rules** match -> [`PermissionPrompter`] decides (in `dontAsk` mode: `Deny`);
+//! 6. **allow rules** match -> `Allow` (wins over a tool-level `Ask`);
+//! 7. a tool-level `Ask` -> the prompter decides (or becomes a denial in `dontAsk` mode);
+//! 8. **mode default** when nothing else decided:
+//!    - `bypassPermissions` -> handled in step 4;
 //!    - `acceptEdits` -> `Allow` for read-only tools and for `write` / `edit`, otherwise `Ask`;
 //!    - `plan` -> `Allow` for read-only tools, otherwise `Deny("plan mode: ...")`;
 //!    - `dontAsk` -> `Ask` is converted to `Deny`;
@@ -65,7 +68,11 @@ pub enum PermissionMode {
     AcceptEdits,
     /// Read-only planning: only read-only tools are allowed, everything else is denied.
     Plan,
-    /// Allow everything except deny rules and tool-level hard denies.
+    /// Allow everything except deny rules, tool-level hard denies, the SRC red line and
+    /// dangerous operations intercepted by the risk gate (delete / overwrite / disk / remote
+    /// destruction / non-safe HTTP method replay). Tool-level `Ask` (browser `evaluate_js` /
+    /// form submit / upload, skills declaring `allowed-tools`, MCP tools not declared read
+    /// only) and ordinary ask/allow rules are skipped.
     BypassPermissions,
     /// Never ask: anything that would ask is denied.
     DontAsk,
@@ -1516,7 +1523,8 @@ impl PermissionChecker {
 
         // 2. A tool-level hard deny is checked before bypass mode and before the allow
         //    rules, so a tool can never be allowed past its own safety guard. The check is
-        //    done once; an `Ask` is kept for step 6.
+        //    done once; an `Ask` is kept for step 6 (and applied before the bypass shortcut
+        //    in step 3).
         let tool_check = tool.check_permissions(input, ctx);
         if let PermissionDecision::Deny(reason) = &tool_check {
             return PermissionEvaluation::Deny(reason.clone());
@@ -1538,25 +1546,18 @@ impl PermissionChecker {
             return ask(reason);
         }
 
-        // 2c. Dangerous-operation gate (delete / move / overwrite / disk / remote destruction):
-        //     consulted before `bypassPermissions`, allow rules and inline-skill allow rules
-        //     so a risky call always reaches the approval card. Deny rules (1), hard denies
-        //     (2) and the SRC red line (2b) still come first. Plan denies; `dontAsk` denies
-        //     via the ask helper. Exempt paths and the configured level are applied here;
-        //     deletes ignore both (every delete prompts).
-        // The master `enabled` switch only suppresses move/overwrite hits. Deletes (and all
-        // other destructive categories) always reach this gate regardless of the switch.
+        // 3. Dangerous-operation gate (delete / move / overwrite / disk / remote destruction,
+        //    including non-safe HTTP method replays such as PUT / PATCH / DELETE / POST):
+        //    runs in every mode including `bypassPermissions`, before allow rules and
+        //    inline-skill allow rules, so dangerous operations still reach the approval card.
+        //    Deny rules (1), hard denies (2) and the SRC red line (2b) still come first.
+        //    Plan denies; `dontAsk` denies via the ask helper. `exempt_paths` only exempts
+        //    move/overwrite file targets; `enabled=false` turns the whole gate off.
         let risk_hits = risk_hits_for_tool(tool, tool_name, input, ctx);
         let matching_hits: Vec<&crate::tools::risk::RiskHit> = risk_hits
             .iter()
             .filter(|hit| {
-                let switch_allows = self.risk_gate.enabled
-                    || !matches!(
-                        hit.category,
-                        crate::tools::risk::RiskCategory::Move
-                            | crate::tools::risk::RiskCategory::Overwrite
-                    );
-                switch_allows
+                self.risk_gate.enabled
                     && hit.prompts(self.risk_gate.level)
                     && !risk_target_exempt(hit, tool_name, &ctx.cwd, &self.risk_gate.exempt_paths)
             })
@@ -1617,13 +1618,14 @@ impl PermissionChecker {
             );
         }
 
-        // 3. Bypass mode allows everything that is not denied, skipping ask/allow rules and
-        //    the mode fallback.
+        // 4. Bypass mode ("allow all"): deny rules, hard denies, the SRC red line and the
+        //    dangerous-operation gate above still apply; tool-level Ask, ask/allow rules and
+        //    mode defaults are skipped so ordinary tools never stop for approval cards.
         if self.mode == PermissionMode::BypassPermissions {
             return PermissionEvaluation::Allow;
         }
 
-        // 4. Ask rules go to the prompter (or become a denial in dontAsk mode).
+        // 5. Ask rules go to the prompter (or become a denial in dontAsk mode).
         if let Some(rule) = find_match(&self.ask, tool_name, &candidates, &ctx.cwd) {
             return ask(format!(
                 "permission rule `{}` requires confirmation for `{}`",
@@ -2299,6 +2301,36 @@ mod tests {
         }
     }
 
+    /// Minimal in-memory MCP transport for permission tests (initialize handshake only).
+    struct EmptyMcpTransport;
+
+    #[async_trait]
+    impl crate::mcp::McpTransport for EmptyMcpTransport {
+        async fn request(
+            &self,
+            method: &str,
+            _params: Option<Value>,
+        ) -> Result<Value, crate::mcp::McpError> {
+            Ok(if method == "initialize" {
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "fake", "version": "0.1"}
+                })
+            } else {
+                json!({})
+            })
+        }
+
+        async fn notify(
+            &self,
+            _method: &str,
+            _params: Option<Value>,
+        ) -> Result<(), crate::mcp::McpError> {
+            Ok(())
+        }
+    }
+
     /// Prompter that records how often it was called and returns a fixed answer.
     struct RecordingPrompter {
         calls: Arc<AtomicUsize>,
@@ -2535,6 +2567,149 @@ mod tests {
             checker.evaluate(&hard_deny, &json!({}), &ctx(), &DenyPrompter),
             PermissionDecision::Deny("tool says no".into())
         );
+    }
+
+    #[test]
+    fn bypass_mode_still_gates_dangerous_operations_and_gate_can_be_disabled() {
+        use crate::tools::risk::{RiskGateLevel, RiskGateSettings};
+        let bash = crate::tools::bash::BashTool::new();
+        let risky = bash_input("rm -rf /");
+        let gate = |enabled| RiskGateSettings {
+            enabled,
+            level: RiskGateLevel::HighAndMedium,
+            exempt_paths: Vec::new(),
+        };
+        let on = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(true)),
+        );
+        match on.evaluate_request(&bash, &risky, &ctx()) {
+            PermissionEvaluation::Ask(request) => {
+                assert!(request.reason.contains("危险操作"), "{}", request.reason);
+                assert!(is_risk_session_key(&request.session_key), "{}", request.session_key);
+                assert!(request.risk_request_id.is_some());
+            }
+            other => panic!("bypass must still risk-gate dangerous operations, got {other:?}"),
+        }
+        // Ordinary calls still run silently in bypass mode.
+        assert_eq!(
+            on.evaluate_request(&bash, &bash_input("ls -la"), &ctx()),
+            PermissionEvaluation::Allow
+        );
+        // Explicitly turning the master gate off allows even dangerous calls.
+        let off = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(false)),
+        );
+        assert_eq!(off.evaluate_request(&bash, &risky, &ctx()), PermissionEvaluation::Allow);
+    }
+
+    #[test]
+    fn bypass_mode_skips_tool_level_ask_before_allowing() {
+        let checker = PermissionChecker::new(PermissionMode::BypassPermissions, &PermissionSettings::default());
+        let ask_tool = FakeTool::new("risky").check(PermissionDecision::Ask("needs review".into()));
+
+        assert_eq!(
+            checker.evaluate_request(&ask_tool, &json!({}), &ctx()),
+            PermissionEvaluation::Allow
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            checker.evaluate(
+                &ask_tool,
+                &json!({}),
+                &ctx(),
+                &RecordingPrompter::denying(Arc::clone(&calls))
+            ),
+            PermissionDecision::Allow
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "bypass mode must not prompt for tool-level Ask");
+
+        // The same tool-level Ask still prompts in standard mode.
+        let standard = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        assert!(matches!(
+            standard.evaluate_request(&ask_tool, &json!({}), &ctx()),
+            PermissionEvaluation::Ask(request) if request.reason == "needs review"
+        ));
+    }
+
+
+    #[tokio::test]
+    async fn bypass_mode_allows_browser_skill_but_risk_gates_undeclared_mcp_write() {
+        let checker = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(crate::tools::risk::RiskGateLevel::HighAndMedium, true)),
+        );
+
+        // Browser evaluate_js is allowed directly in bypass mode.
+        let browser = crate::tools::browser::BrowserTool::new();
+        assert_eq!(
+            checker.evaluate_request(
+                &browser,
+                &json!({"action": "evaluate_js", "script": "1+1"}),
+                &ctx(),
+            ),
+            PermissionEvaluation::Allow
+        );
+
+        // A skill declaring allowed-tools is allowed directly in bypass mode.
+        let guarded = crate::skills::SkillDefinition {
+            name: "guarded".into(),
+            description: "guarded skill".into(),
+            when_to_use: None,
+            body: "body".into(),
+            allowed_tools: vec!["Bash(git status)".into()],
+            argument_hint: None,
+            arguments: Vec::new(),
+            model: None,
+            effort: None,
+            disable_model_invocation: false,
+            user_invocable: true,
+            context: crate::skills::SkillContext::Inline,
+            agent: None,
+            paths: Vec::new(),
+            base_dir: None,
+            source: crate::skills::SkillSource::Project,
+        };
+        let registry = crate::skills::SkillRegistry::from_skills(vec![guarded]);
+        let mut skill_ctx = ctx();
+        skill_ctx.skills = Some(Arc::new(registry));
+        let skill_tool = crate::tools::skill::SkillTool::new();
+        assert_eq!(
+            checker.evaluate_request(&skill_tool, &json!({"name": "guarded"}), &skill_ctx),
+            PermissionEvaluation::Allow
+        );
+
+        // An MCP tool not declared read-only is risk-gated (medium remote_destructive) even
+        // in bypass mode: the tool-level MCP Ask is bypassed, but the gate still asks.
+        let client = crate::mcp::McpClient::connect(Arc::new(EmptyMcpTransport), 1_000)
+            .await
+            .unwrap();
+        let mcp_tool = crate::mcp::McpTool::new(
+            Arc::new(client),
+            "srv",
+            crate::mcp::McpToolDef {
+                name: "write_file".into(),
+                description: None,
+                input_schema: Some(json!({"type": "object"})),
+                annotations: None,
+                meta: None,
+            },
+        );
+        match checker.evaluate_request(&mcp_tool, &json!({}), &ctx()) {
+            PermissionEvaluation::Ask(request) => {
+                assert_eq!(request.tool_name, "mcp__srv__write_file");
+                assert!(
+                    request.reason.contains("危险操作") || request.reason.contains("MCP"),
+                    "{}",
+                    request.reason
+                );
+            }
+            other => panic!("undeclared MCP write must be risk-gated in bypass mode, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3550,6 +3725,13 @@ mod tests {
 
     // ---------- dangerous-operation gate (step 2c) ----------
 
+    /// Permissive baseline for gate tests: `default` mode with an allow-all rule so
+    /// non-risky calls are allowed, while the dangerous-operation gate still runs before
+    /// allow rules and prompts/denies as configured.
+    fn allow_all_perms() -> PermissionSettings {
+        settings(&["*"], &[], &[])
+    }
+
     fn gate(level: crate::tools::risk::RiskGateLevel, enabled: bool) -> crate::tools::risk::RiskGateSettings {
         crate::tools::risk::RiskGateSettings { enabled, level, exempt_paths: Vec::new() }
     }
@@ -3559,14 +3741,14 @@ mod tests {
     }
 
     #[test]
-    fn risk_gate_prompts_in_bypass_mode_and_allow_rules_cannot_skip_it() {
+    fn risk_gate_prompts_in_standard_mode_and_allow_rules_cannot_skip_it() {
         use crate::tools::risk::RiskGateLevel;
         let bash = crate::tools::bash::BashTool::new();
         let risky = bash_input("rm -rf /");
-        // Bypass mode: ordinary calls still run silently ...
+        // Standard mode with an allow-all rule: ordinary calls run silently ...
         let bypass = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         assert_eq!(bypass.evaluate_request(&bash, &bash_input("ls -la"), &ctx()), PermissionEvaluation::Allow);
@@ -3584,7 +3766,7 @@ mod tests {
         }
         // Allow rules and inline-skill extra_allow cannot skip the gate.
         let allow_all = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
             &settings(&["bash", "bash(rm *)"], &[], &[]),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
@@ -3595,15 +3777,15 @@ mod tests {
         ));
         // A dynamic allow rule (skill `allowed-tools` via add_allow_rules) neither.
         let dynamic = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         assert_eq!(dynamic.add_allow_rules(&["bash".to_string()]), 1);
         assert!(matches!(dynamic.evaluate_request(&bash, &risky, &ctx()), PermissionEvaluation::Ask(_)));
         // Deny rules still win over the gate (step 1).
         let deny = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
             &settings(&[], &[], &["bash(rm *)"]),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
@@ -3614,7 +3796,7 @@ mod tests {
         // Plan mode denies instead of asking.
         let plan = PermissionChecker::with_risk_gate(
             PermissionMode::Plan,
-            &PermissionSettings::default(),
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         assert!(matches!(
@@ -3624,7 +3806,7 @@ mod tests {
         // dontAsk folds the gate into a denial.
         let dont = PermissionChecker::with_risk_gate(
             PermissionMode::DontAsk,
-            &PermissionSettings::default(),
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         assert!(matches!(
@@ -3633,7 +3815,7 @@ mod tests {
         ));
         // Default / acceptEdits modes ask too (the gate runs before the mode fallback).
         for mode in [PermissionMode::Default, PermissionMode::AcceptEdits] {
-            let checker = PermissionChecker::with_risk_gate(mode, &PermissionSettings::default(), Some(gate(RiskGateLevel::HighAndMedium, true)));
+            let checker = PermissionChecker::with_risk_gate(mode, &allow_all_perms(), Some(gate(RiskGateLevel::HighAndMedium, true)));
             let req = match checker.evaluate_request(&bash, &risky, &ctx()) {
                 PermissionEvaluation::Ask(r) => r,
                 other => panic!("expected ask in {mode:?}, got {other:?}"),
@@ -3647,41 +3829,53 @@ mod tests {
         use crate::tools::risk::{RiskGateLevel, RiskGateSettings};
         let bash = crate::tools::bash::BashTool::new();
         let enabled = |settings: RiskGateSettings| PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(settings),
         );
-        // Disabled: deletes still prompt; only move/overwrite are no longer gated.
-        assert!(matches!(
-            enabled(gate(RiskGateLevel::HighAndMedium, false)).evaluate_request(&bash, &bash_input("rm -rf /"), &ctx()),
-            PermissionEvaluation::Ask(r) if r.reason.contains("删除")
-        ));
+        // Master switch off: the whole gate is skipped (including delete / disk / remote / SQL).
+        let disabled = enabled(gate(RiskGateLevel::HighAndMedium, false));
+        assert_eq!(
+            disabled.evaluate_request(&bash, &bash_input("rm -rf /"), &ctx()),
+            PermissionEvaluation::Allow
+        );
         let disabled_dir = crate::tools::util::test_support::TempDir::new("riskdisabled");
         std::fs::write(disabled_dir.path().join("existing.txt"), "old").unwrap();
         let mut disabled_ctx = ctx();
         disabled_ctx.cwd = disabled_dir.path().to_path_buf();
         let write = crate::tools::file_write::WriteTool::new();
         assert_eq!(
-            enabled(gate(RiskGateLevel::HighAndMedium, false)).evaluate_request(
+            disabled.evaluate_request(
                 &write,
                 &json!({"file_path": "existing.txt", "content": "new"}),
                 &disabled_ctx
             ),
             PermissionEvaluation::Allow
         );
-        assert!(matches!(
-            enabled(gate(RiskGateLevel::HighAndMedium, false)).evaluate_request(
+        assert_eq!(
+            disabled.evaluate_request(&bash, &bash_input("cp other.txt existing.txt"), &disabled_ctx),
+            PermissionEvaluation::Allow
+        );
+        assert_eq!(
+            disabled.evaluate_request(&bash, &bash_input("mkfs.ext4 /dev/sda"), &disabled_ctx),
+            PermissionEvaluation::Allow
+        );
+        assert_eq!(
+            disabled.evaluate_request(
                 &bash,
-                &bash_input("cp other.txt existing.txt"),
+                &bash_input("mysql -e 'DROP TABLE users'"),
                 &disabled_ctx
             ),
             PermissionEvaluation::Allow
-        ));
-        // Other destructive categories stay gated even when the switch is off.
-        assert!(matches!(
-            enabled(gate(RiskGateLevel::HighAndMedium, false)).evaluate_request(&bash, &bash_input("mkfs.ext4 /dev/sda"), &disabled_ctx),
-            PermissionEvaluation::Ask(_)
-        ));
+        );
+        assert_eq!(
+            disabled.evaluate_request(
+                &bash,
+                &bash_input("ssh host 'rm -rf /tmp/remote-target'"),
+                &disabled_ctx
+            ),
+            PermissionEvaluation::Allow
+        );
         // Level `high`: medium non-delete operations are not gated, high ones still are,
         // and deletes always ask regardless of their level.
         let high_only = enabled(gate(RiskGateLevel::High, true));
@@ -3737,8 +3931,8 @@ mod tests {
         let target_path = format!("/tmp/risk-log-target-{marker}");
         let input = bash_input(&format!("rm -rf {target_path}"));
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         let request_id = match checker.evaluate_request(&bash, &input, &ctx()) {
@@ -3780,7 +3974,7 @@ mod tests {
         // Direct denial (plan mode) logs the same fields with action `denied`.
         let plan = PermissionChecker::with_risk_gate(
             PermissionMode::Plan,
-            &PermissionSettings::default(),
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         assert!(matches!(
@@ -3820,8 +4014,8 @@ mod tests {
         let mut c = ctx();
         c.cwd = dir.path().to_path_buf();
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         // write: overwriting an existing file asks, creating a new one does not.
@@ -3874,8 +4068,8 @@ mod tests {
         use crate::tools::risk::{RiskGateLevel, RiskGateSettings};
         let dir = crate::tools::util::test_support::TempDir::new("risk-pt3");
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(RiskGateSettings {
                 enabled: true,
                 level: RiskGateLevel::HighAndMedium,
@@ -3997,8 +4191,8 @@ mod tests {
         use crate::tools::risk::RiskGateLevel;
         let bash = crate::tools::bash::BashTool::new();
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         let dir_a = crate::tools::util::test_support::TempDir::new("risk-session-a");
@@ -4089,8 +4283,8 @@ mod tests {
         use crate::tools::risk::RiskGateLevel;
         let bash = crate::tools::bash::BashTool::new();
         let checker = PermissionChecker::with_risk_gate(
-            PermissionMode::BypassPermissions,
-            &PermissionSettings::default(),
+            PermissionMode::Default,
+            &allow_all_perms(),
             Some(gate(RiskGateLevel::HighAndMedium, true)),
         );
         let key = |cmd: &str| match checker.evaluate_request(&bash, &bash_input(cmd), &ctx()) {
@@ -4342,8 +4536,8 @@ mod tests {
         let bash = crate::tools::bash::BashTool::new();
         let checkers = [
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::HighAndMedium,
@@ -4351,8 +4545,8 @@ mod tests {
                 }),
             ),
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::AllWrites,
@@ -4437,8 +4631,8 @@ mod tests {
         let edit_tool: &dyn Tool = &edit;
         let checkers = [
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::HighAndMedium,
@@ -4446,8 +4640,8 @@ mod tests {
                 }),
             ),
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::AllWrites,
@@ -4535,8 +4729,8 @@ mod tests {
         let bash = crate::tools::bash::BashTool::new();
         let checkers = [
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::HighAndMedium,
@@ -4544,8 +4738,8 @@ mod tests {
                 }),
             ),
             PermissionChecker::with_risk_gate(
-                PermissionMode::BypassPermissions,
-                &PermissionSettings::default(),
+                PermissionMode::Default,
+                &allow_all_perms(),
                 Some(RiskGateSettings {
                     enabled: true,
                     level: RiskGateLevel::AllWrites,

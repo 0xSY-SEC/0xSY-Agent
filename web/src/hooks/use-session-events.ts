@@ -53,12 +53,6 @@ const RESET_BUFFER_MAX_EVENTS = 1000;
 const RESET_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
 /** Consecutive snapshot reconciles allowed after buffer overflow before applying the tail. */
 const RESET_RECONCILE_MAX_PASSES = 3;
-/**
- * Buffered events the reconcile still has to forward after the last allowed overflow pass.
- * Beyond it the tail is abandoned and a final snapshot is requested instead, so the resume
- * cursor can never skip past a `done` / `permission_request` that no snapshot would restore.
- */
-const RESET_FINAL_SNAPSHOT_MIN_BUFFERED = 200;
 
 /**
  * Events that carry state no later snapshot can rebuild incrementally: permission cards, run
@@ -253,8 +247,11 @@ export function createSessionEventStream(params: SessionEventStreamParams): () =
   const runResetReconcile = async (initialHello: HelloFrameInfo, generation: number): Promise<void> => {
     const hello = initialHello;
     let pass = 0;
-    let resumeCursorOverride: number | null = null;
-    let forceFinalSnapshot = false;
+    /**
+     * Cursor floor for events dropped by an overflow. It is only committed after a snapshot
+     * taken *after* that overflow succeeds (the snapshot of the overflowed pass predates them).
+     */
+    let overflowCursorFloor: number | null = null;
     for (;;) {
       pass += 1;
       resetBufferOverflow = false;
@@ -275,51 +272,63 @@ export function createSessionEventStream(params: SessionEventStreamParams): () =
         }
       }
       if (cancelled || generation !== resetGeneration) return;
+      const snapshotSucceeded = reconciled !== false;
       if (resetBufferOverflow) {
-        // Events overflowed the bounded buffer while the snapshot was in flight. Skip frames up
-        // to the overflow point when resuming, and fetch a fresh snapshot when passes remain.
-        // Pinned control events arrived after that snapshot, so the resume cursor must stop
-        // before the oldest of them — otherwise the dedupe guard would drop them as "covered".
+        // Events overflowed the bounded buffer while the snapshot was in flight. Remember how
+        // far the dropped stream reached; the cursor may only advance past it once a later
+        // snapshot taken after the overflow succeeds. Pinned control events arrived after that
+        // snapshot, so the floor stops before the oldest of them — otherwise dedupe drops them.
         const overflowSeq = maxBufferedSeq ?? 0;
         const firstPinnedSeq = resetPinned.length > 0 ? resetPinned[0].seq : null;
         const limit = firstPinnedSeq !== null ? Math.min(overflowSeq, firstPinnedSeq - 1) : overflowSeq;
-        resumeCursorOverride = Math.max(resumeCursorOverride ?? 0, limit);
+        overflowCursorFloor = Math.max(overflowCursorFloor ?? 0, limit);
         if (pass < RESET_RECONCILE_MAX_PASSES) continue;
-        // Last pass still overflowed: do not jump to the newest seq with events still in the
+        // Last allowed pass still overflowed: do not jump ahead with events still in the
         // buffer — they could include a `done` / `permission_request` the snapshot in hand
-        // predates. Run one bounded final reconcile whose snapshot is taken after them.
-        forceFinalSnapshot = resetBuffer.length + resetPinned.length >= RESET_FINAL_SNAPSHOT_MIN_BUFFERED;
+        // predates. Force one final snapshot after every buffered event; only its success
+        // authorizes advancing the cursor over them.
+        const finalCoveredSeq = maxBufferedSeq ?? 0;
+        let finalSucceeded = false;
+        const onReset = params.onReset();
+        if (onReset) {
+          try {
+            finalSucceeded =
+              (await onReset({
+                sessionId: streamSessionId,
+                epoch: hello.epoch ?? cursorState.epoch,
+                lastSeq: finalCoveredSeq,
+              })) !== false;
+          } catch {
+            finalSucceeded = false;
+          }
+        }
+        if (cancelled || generation !== resetGeneration) return;
+        const resumeEpoch = hello.epoch ?? cursorState.epoch;
+        cursorState.cursor = finalSucceeded
+          ? Math.max(finalCoveredSeq, hello.lastSeq ?? 0, overflowCursorFloor ?? 0)
+          : 0;
+        cursorState.cursorEpoch = resumeEpoch;
+        break;
       }
       const resumeEpoch = hello.epoch ?? cursorState.epoch;
-      if (reconciled === false) {
-        // Reconcile unavailable / failed: fall back to splicing the recovered suffix onto the
-        // existing timeline rather than dropping it (legacy behaviour).
-        cursorState.cursor = resumeCursorOverride ?? 0;
+      if (!snapshotSucceeded) {
+        // Reconcile unavailable / failed: never skip buffered events; replay from the start and
+        // let each accepted event advance the cursor to the highest actually applied seq.
+        cursorState.cursor = 0;
+        cursorState.cursorEpoch = resumeEpoch;
+      } else if (overflowCursorFloor !== null) {
+        // This snapshot started after the previous pass overflowed, so it covers the dropped
+        // events up to the recorded floor (plus everything up to the greeting's archived tip).
+        cursorState.cursor = Math.max(overflowCursorFloor, hello.lastSeq ?? 0);
         cursorState.cursorEpoch = resumeEpoch;
       } else if (hello.lastSeq !== null) {
         // The reconciled history snapshot already covers everything up to the greeting's tip;
         // only forward frames published after the reset.
-        cursorState.cursor =
-          resumeCursorOverride !== null ? Math.max(resumeCursorOverride, hello.lastSeq) : hello.lastSeq;
+        cursorState.cursor = hello.lastSeq;
         cursorState.cursorEpoch = resumeEpoch;
       } else {
-        cursorState.cursor = resumeCursorOverride ?? 0;
+        cursorState.cursor = 0;
         cursorState.cursorEpoch = resumeEpoch;
-      }
-      if (forceFinalSnapshot && params.onReset()) {
-        // Re-run the reconcile once more without clearing the buffers: its snapshot is taken
-        // after every buffered event, so the forwarded tail is covered by authoritative state
-        // even though its control events were dropped.
-        try {
-          await params.onReset()?.({
-            sessionId: streamSessionId,
-            epoch: resumeEpoch,
-            lastSeq: maxBufferedSeq,
-          });
-        } catch {
-          // Best-effort: the resumed tail is still applied below.
-        }
-        if (cancelled || generation !== resetGeneration) return;
       }
       break;
     }

@@ -639,6 +639,11 @@ pub(crate) fn build_context(
     cfg.cwd = effective_cwd;
     let llm = main_llm_for_config(state, &cfg)?;
     let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));
+    if meta.as_ref().is_some_and(|meta| meta.commander) {
+        ctx.system_prompt
+            .prepend_static(crate::prompts::COMMANDER_MAIN_ROLE);
+        ctx.commander_mode = true;
+    }
     ctx.model_limits = Arc::new(state.effective_model_limits_for(&cfg));
     ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.cwd = cfg.cwd.clone();
@@ -1209,6 +1214,9 @@ pub(crate) fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &Agen
             slot.events.publish(value);
         }
     }
+    // Automated SRC reviewer（审查者）: inspect tool results for SRC redline hard denials and
+    // interrupt the session immediately with a persisted report.
+    crate::web::reviewer::on_agent_event(slot, run_id, event);
 }
 
 /// Metadata for one run's `run_start`.
@@ -1693,6 +1701,15 @@ async fn run_supervisor(
                         slot.active.store(false, Ordering::SeqCst);
                         return;
                     }
+                    // The SRC reviewer（审查者）tripped in the previous run: stop the
+                    // supervisor instead of auto-continuing queued work. The report is already
+                    // persisted and published; a later explicit user message can start a new run.
+                    if slot.reviewer_tripped.load(Ordering::SeqCst) {
+                        coord.auto_continue_suppressed = true;
+                        *slot.ctx.lock().await = Some(ctx);
+                        slot.active.store(false, Ordering::SeqCst);
+                        return;
+                    }
                     // Interrupts take priority over queued rich messages so a long rich queue
                     // can never starve a user interrupt. Any real user input resets the
                     // auto-continue budget/suppression (BUG-04).
@@ -1818,6 +1835,9 @@ async fn run_supervisor(
         };
 
         let run_id = slot.next_run_id();
+        let run_started_at = std::time::Instant::now();
+        slot.reviewer_tripped.store(false, Ordering::SeqCst);
+        crate::web::reviewer::on_run_start(slot.as_ref());
         set_background_event_run_id(&session_id, &run_id);
         if is_initial {
             slot.running.store(true, Ordering::SeqCst);
@@ -1947,6 +1967,7 @@ async fn run_supervisor(
                             &effective_limits,
                         );
                         slot.running.store(false, Ordering::SeqCst);
+                        let duration_ms = u64::try_from(run_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                         slot.events.publish(json!({
                             "type": "done",
                             "session_id": session_id,
@@ -1955,6 +1976,9 @@ async fn run_supervisor(
                             "cancelled": false,
                             "context_tokens": Value::Null,
                             "compact_threshold": compact_threshold,
+                            "duration_ms": duration_ms,
+                            "turns": Value::Null,
+                            "usage": Value::Null,
                         }));
                         slot.active.store(false, Ordering::SeqCst);
                         return;
@@ -1975,6 +1999,41 @@ async fn run_supervisor(
             ctx.last_context_tokens,
         );
         slot.running.store(false, Ordering::SeqCst);
+        // Best-effort automatic artifacts: fold captured traffic/vulns into the topology and
+        // populate JS intel even when the model never called update_topology/js_analyze.
+        if !slot.is_deleted() && !super::api::session_slot_deleted(&state, &session_id) {
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                super::auto_record::auto_record_session(
+                    &state,
+                    &slot,
+                    &ctx,
+                    Some(&run_id),
+                    ok && !cancelled,
+                    false,
+                ),
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    if outcome.topology_updated || outcome.js_intel_updated {
+                        tracing::info!(
+                            session_id = %session_id,
+                            topology_nodes = outcome.topology_nodes,
+                            topology_edges = outcome.topology_edges,
+                            js_intel_updated = outcome.js_intel_updated,
+                            "自动记录：已补全会话网络拓扑/JS 情报"
+                        );
+                    }
+                    for note in &outcome.notes {
+                        tracing::debug!(session_id = %session_id, note = %note, "自动记录备注");
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(session_id = %session_id, "自动记录拓扑/JS 情报超时");
+                }
+            }
+        }
         let effective_compact_model = ctx
             .run_effective_model
             .as_deref()
@@ -1986,6 +2045,19 @@ async fn run_supervisor(
             &ctx.compact,
             &ctx.model_limits,
         );
+        let duration_ms = u64::try_from(run_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (done_turns, done_usage) = match &result {
+            Ok(done) => (
+                json!(done.turns),
+                json!({
+                    "input_tokens": done.usage.input_tokens,
+                    "output_tokens": done.usage.output_tokens,
+                    "cache_read_input_tokens": done.usage.cache_read_input_tokens,
+                    "cache_creation_input_tokens": done.usage.cache_creation_input_tokens,
+                }),
+            ),
+            Err(_) => (Value::Null, Value::Null),
+        };
         slot.events.publish_control(json!({
             "type": "done",
             "session_id": session_id,
@@ -1994,6 +2066,9 @@ async fn run_supervisor(
             "cancelled": cancelled,
             "context_tokens": ctx.last_context_tokens,
             "compact_threshold": compact_threshold,
+            "duration_ms": duration_ms,
+            "turns": done_turns,
+            "usage": done_usage,
         }));
         // BUG-04: cap consecutive background-notification auto-continue runs between real
         // user actions so a model that spawns another background task on every wake cannot
@@ -2781,6 +2856,47 @@ mod tests {
             1,
             "{}",
             ctx.system_prompt.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_context_sets_commander_mode_and_role_only_for_commander_sessions() {
+        let dir = TempDir::new("runner-commander-mode");
+        let _home =
+            crate::config::test_support::IsolatedOxsyHome::new("runner-commander-mode").await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let cfg = test_config(&dir);
+        let state = make_state(&dir, cfg, provider, None);
+        let sessions = state.session_dir.clone();
+
+        let commander_id = "sess-commander-mode";
+        let meta = session_meta::SessionMeta::fresh(
+            commander_id,
+            "commander session",
+            dir.path().to_string_lossy().into_owned(),
+        )
+        .with_commander(true);
+        session_meta::save(&sessions, &meta).unwrap();
+        let slot = state.slot(commander_id);
+        let ctx = build_context(&state, commander_id, &slot).expect("build context");
+        assert!(ctx.commander_mode, "commander meta must enable the hard gate flag");
+        assert_eq!(ctx.agent_depth, 0);
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("# 指挥模式（主控 Agent「指挥」）"), "{rendered}");
+
+        let normal_id = "sess-normal-mode";
+        let normal_meta = session_meta::SessionMeta::fresh(
+            normal_id,
+            "normal session",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        session_meta::save(&sessions, &normal_meta).unwrap();
+        let normal_slot = state.slot(normal_id);
+        let normal = build_context(&state, normal_id, &normal_slot).expect("build context");
+        assert!(!normal.commander_mode, "non-commander sessions must stay unrestricted");
+        assert!(
+            !normal.system_prompt.render().contains("# 指挥模式"),
+            "non-commander session keeps the normal role prompt"
         );
     }
 

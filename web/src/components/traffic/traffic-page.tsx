@@ -976,6 +976,7 @@ export function TrafficPage() {
 
   // 全部项目 / 未归属 views (and a page without an active project) show a project chip per row.
   const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
+  const hideDetailPane = listedTotalCount === 0 && selectedId === null && !initialLoading;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col" data-testid="traffic-page">
@@ -1063,12 +1064,14 @@ export function TrafficPage() {
         <div
           data-testid="traffic-detail-pane"
           className={
-            selectedId !== null
-              ? cn(
-                  "flex min-h-0 min-w-0 flex-1 flex-col border-t bg-background lg:flex-none lg:border-t-0 lg:border-l",
-                  detailTab === "repeater" ? "lg:w-[52%] xl:w-[56%]" : "lg:w-[38%] xl:w-[40%]",
-                )
-              : "hidden min-h-0 min-w-0 flex-col border-t bg-background lg:flex lg:w-[38%] lg:flex-none lg:border-t-0 lg:border-l xl:w-[40%]"
+            hideDetailPane
+              ? "hidden"
+              : selectedId !== null
+                ? cn(
+                    "flex min-h-0 min-w-0 flex-1 flex-col border-t bg-background lg:flex-none lg:border-t-0 lg:border-l",
+                    detailTab === "repeater" ? "lg:w-[52%] xl:w-[56%]" : "lg:w-[38%] xl:w-[40%]",
+                  )
+                : "hidden min-h-0 min-w-0 flex-col border-t bg-background lg:flex lg:w-[38%] lg:flex-none lg:border-t-0 lg:border-l xl:w-[40%]"
           }
         >
           <TrafficDetailPanel

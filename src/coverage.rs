@@ -1068,6 +1068,11 @@ mod tests {
             session_ids: BTreeSet::new(),
             snippets: Vec::new(),
             origin_guessed: false,
+            project_ids: BTreeSet::new(),
+            sample_scopes: std::collections::BTreeMap::new(),
+            param_hint_scopes: std::collections::BTreeMap::new(),
+            owner_scopes: std::collections::BTreeMap::new(),
+            query_key_scopes: std::collections::BTreeMap::new(),
         }
     }
 

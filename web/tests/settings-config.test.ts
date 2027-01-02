@@ -2,6 +2,10 @@
 // Run: cd web && npm test
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  confirmSettingsTabSwitch,
+  UNSAVED_CONFIG_TAB_SWITCH_MESSAGE,
+} from "@/components/settings/settings-tabs";
 import { getConfig, normalizeAppConfig, sanitizeConfigPatch, updateConfig } from "@/lib/config-api";
 
 interface FetchCall {
@@ -73,6 +77,37 @@ test("config API parses restart_required and sends only changed settings", async
     if (originalCustomEvent === undefined) delete g.CustomEvent;
     else g.CustomEvent = originalCustomEvent;
   }
+});
+
+test("settings tab switch requires confirmation before discarding a dirty ConfigForm draft", () => {
+  const calls: string[] = [];
+  const decline = (message: string) => {
+    calls.push(message);
+    return false;
+  };
+  assert.equal(confirmSettingsTabSwitch("general", "env", true, decline), false);
+  assert.deepEqual(calls, [UNSAVED_CONFIG_TAB_SWITCH_MESSAGE]);
+  assert.equal(confirmSettingsTabSwitch("general", "env", true, () => true), true);
+
+  // Clean forms and the env -> general direction never prompt.
+  assert.equal(
+    confirmSettingsTabSwitch("general", "env", false, () => {
+      throw new Error("must not prompt for a clean form");
+    }),
+    true,
+  );
+  assert.equal(
+    confirmSettingsTabSwitch("env", "general", true, () => {
+      throw new Error("env tab has no ConfigForm draft");
+    }),
+    true,
+  );
+  assert.equal(
+    confirmSettingsTabSwitch("general", "general", true, () => {
+      throw new Error("same-tab click is a no-op");
+    }),
+    true,
+  );
 });
 
 test("config API ignores removed asset settings", () => {

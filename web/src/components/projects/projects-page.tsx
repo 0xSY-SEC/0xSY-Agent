@@ -35,8 +35,10 @@ export function ProjectsPage() {
   const [createOpen, setCreateOpen] = React.useState(false);
   const [editTarget, setEditTarget] = React.useState<ProjectSummary | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<ProjectSummary | null>(null);
-  /** Project id to locate/highlight from `?project=` (e.g. links on the usage page). */
-  const [focusProjectId, setFocusProjectId] = React.useState<string | null>(() => readUrlProjectId());
+  /** Project id to locate/highlight from `?project=` (e.g. links on the usage page).
+   *  Start null on both server and client so hydration markup matches; the effect below
+   *  reads the live URL right after mount. */
+  const [focusProjectId, setFocusProjectId] = React.useState<string | null>(null);
   const gridRef = React.useRef<HTMLDivElement>(null);
   const scrolledFocusRef = React.useRef<string | null>(null);
   const initialLoading = loading || (projectsLoading && projects.length === 0);
@@ -248,7 +250,7 @@ export function ProjectsPage() {
                 key={project.id}
                 data-project-focus={focused ? "true" : undefined}
                 className={cn(
-                  "rounded-lg transition-shadow",
+                  "h-full rounded-lg transition-shadow",
                   focused && "ring-2 ring-primary ring-offset-2 ring-offset-background",
                 )}
               >

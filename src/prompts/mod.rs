@@ -16,11 +16,13 @@
 //! The dynamic parts are built once at session start (`AgentContext::from_config`) so the
 //! rendered prompt — and therefore the cached prefix — stays stable across turns.
 
+mod commander;
 mod coordinator;
 mod dynamic_sections;
 mod static_sections;
 mod system_prompt;
 
+pub use commander::COMMANDER_MAIN_ROLE;
 pub use coordinator::{
     COORDINATOR_TOOL_NAMES, coordinator_system_prompt, coordinator_system_prompt_with_mode,
 };
@@ -29,7 +31,8 @@ pub use static_sections::{
     TOOL_AGENT, TOOL_BASH, TOOL_BLACKBOARD, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT,
     TOOL_GLOB, TOOL_GREP, TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT,
     TOOL_TASK_STOP, TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, TOOL_WRITE, blackboard_guidance,
-    browser_tool_guidance, src_main_agent_role, src_worker_guidance, vulnerability_recording_guidance,
+    browser_tool_guidance, src_coordinator_role, src_main_agent_role, src_worker_guidance,
+    vulnerability_recording_guidance,
 };
 pub use system_prompt::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPrompt};
 
@@ -92,8 +95,8 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
 
     // Static, cacheable prefix — order is fixed by role (design doc §3.2 table, rows 1–7).
     prompt.push_static(static_sections::intro());
-    // Root agents that can delegate get the main-agent "dispatch and advise only" role.
-    // SRC sessions get the SRC role (or worker rules for single-agent sessions) instead.
+    // Root agents that can delegate get the hybrid lead role (direct small work + delegate
+    // larger work). SRC sessions get the SRC role (or worker rules for single-agent sessions).
     if input.engagement_mode.is_src() {
         if let Some(role) = static_sections::src_main_agent_role(&input.tool_names) {
             prompt.push_static(role);
@@ -258,7 +261,8 @@ mod tests {
     fn main_dispatcher_skips_execution_sections_and_keeps_role_and_identity() {
         let prompt = build_system_prompt(&dispatcher_input());
         let rendered = prompt.render();
-        assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
+        assert!(rendered.contains("# Main agent role: lead directly, delegate when it pays off"), "{rendered}");
+        assert!(rendered.contains("Handle small tasks directly"), "{rendered}");
         assert!(
             rendered.contains("autonomous security assessment and penetration-testing agent"),
             "{rendered}"
@@ -419,9 +423,10 @@ mod tests {
         let input = dispatcher_input();
         let prompt = build_system_prompt(&input);
         let rendered = prompt.render();
-        assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
-        assert!(rendered.contains("do NOT execute tasks yourself"), "{rendered}");
-        assert!(rendered.contains("Only tools you call yourself") || rendered.contains("The only tools you call yourself"), "{rendered}");
+        assert!(rendered.contains("# Main agent role: lead directly, delegate when it pays off"), "{rendered}");
+        assert!(rendered.contains("Handle small tasks directly"), "{rendered}");
+        assert!(rendered.contains("Delegate when it actually saves time"), "{rendered}");
+        assert!(!rendered.contains("Never perform task execution directly"), "{rendered}");
         for tool in ["agent", "task_output", "task_stop", "send_message", "update_plan", "update_topology", "blackboard"] {
             assert!(rendered.contains(&format!("`{tool}`")), "missing `{tool}`");
         }
@@ -481,7 +486,7 @@ mod tests {
             "blackboard".into(),
         ];
         let red = build_system_prompt(&input).render();
-        assert!(red.contains("# Main agent role: dispatch and advise only"), "{red}");
+        assert!(red.contains("# Main agent role: lead directly, delegate when it pays off"), "{red}");
         assert!(!red.contains("# SRC mode rules"), "{red}");
         assert!(!red.contains("# Doing tasks"), "{red}");
         assert!(!red.contains("# Using your tools"), "{red}");
@@ -490,6 +495,8 @@ mod tests {
         let prompt = build_system_prompt(&input);
         let src = prompt.render();
         assert!(src.contains("# Main agent role: SRC mode"), "{src}");
+        assert!(src.contains("Handle small SRC work directly"), "{src}");
+        assert!(src.contains("Do not spawn a fresh worker for a single path"), "{src}");
         assert!(src.contains("coverage(action=\"next\""), "{src}");
         assert!(src.contains("coverage(action=\"mark\""), "{src}");
         assert!(src.contains("webshell"), "{src}");

@@ -100,12 +100,13 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     out
 }
 
-/// Build the coordinator system prompt for an engagement mode: SRC appends the SRC main-agent
-/// workflow and red lines; red-team output is identical to [`coordinator_system_prompt`].
+/// Build the coordinator system prompt for an engagement mode: SRC appends the strict
+/// dispatch-only SRC workflow and red lines (coordinator mode never executes directly);
+/// red-team output is identical to [`coordinator_system_prompt`].
 pub fn coordinator_system_prompt_with_mode(tool_names: &[String], mode: EngagementMode) -> String {
     if mode == EngagementMode::Src {
         let mut out = coordinator_system_prompt(tool_names);
-        let extra = crate::prompts::static_sections::src_main_agent_role(tool_names)
+        let extra = crate::prompts::static_sections::src_coordinator_role(tool_names)
             .or_else(|| crate::prompts::static_sections::src_worker_guidance(tool_names));
         if let Some(extra) = extra {
             out.push_str("\n\n");

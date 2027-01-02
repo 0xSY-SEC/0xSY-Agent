@@ -784,16 +784,40 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{paths}");
         let endpoint_id = paths["nodes"][0]["id"].as_str().expect("endpoint node").to_string();
 
+        // The script was observed by proj-a/sess-a only: project/session isolation hides it
+        // from proj-b/sess-b, while the site and the endpoint (hit by both projects' traffic)
+        // remain visible to both projects.
         for node_id in [&site_id, &script_id, &endpoint_id] {
             let base = format!("/api/sitemap/detail?node_id={node_id}");
             // Unfiltered detail stays backwards compatible.
             let (status, body) = http_json(&app, "GET", &base, None).await;
             assert_eq!(status, StatusCode::OK, "{base}: {body}");
 
-            for query in ["project_id=proj-a", "project_id=proj-b", "session_id=sess-a", "session_id=sess-b"] {
+            let visible: &[&str] = if node_id == &script_id {
+                &["project_id=proj-a", "session_id=sess-a"]
+            } else {
+                &[
+                    "project_id=proj-a",
+                    "project_id=proj-b",
+                    "session_id=sess-a",
+                    "session_id=sess-b",
+                ]
+            };
+            for query in visible {
                 let uri = format!("{base}&{query}");
                 let (status, body) = http_json(&app, "GET", &uri, None).await;
                 assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+            let hidden: &[&str] = if node_id == &script_id {
+                &["project_id=proj-b", "session_id=sess-b"]
+            } else {
+                &[]
+            };
+            for query in hidden {
+                let uri = format!("{base}&{query}");
+                let (status, body) = http_json(&app, "GET", &uri, None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                assert_eq!(body, json!({"error": "node not found"}));
             }
             for query in [
                 "project_id=proj-c",

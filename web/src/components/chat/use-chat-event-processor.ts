@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { toast } from "sonner";
 import { ApiError, getSession, getSessionTasks, normalizeTaskList } from "@/lib/api";
 import { historyToTimeline, isContinuePromptText } from "@/lib/history";
 import { normalizePlan } from "@/lib/plan";
@@ -275,6 +276,21 @@ export function useChatEventProcessor({
       if (event.type === "llm_retry") {
         // Transient banner above composer — never an error bubble or run-state change.
         setRetryNotice(retryNoticeFromEvent(event));
+        return;
+      }
+
+      if (event.type === "reviewer_report") {
+        // Automated SRC reviewer（审查者）report: surface it as a prominent toast and timeline
+        // card; the backend already cancelled the run, and a `done` (cancelled) event follows.
+        const reviewer = typeof event.reviewer === "string" && event.reviewer ? event.reviewer : "审查者";
+        const detail = typeof event.detail === "string" ? event.detail : "";
+        const tool = typeof event.tool_name === "string" && event.tool_name ? event.tool_name : "";
+        toast.error(`${reviewer}已中断会话`, {
+          description: [tool, detail].filter(Boolean).join(" · ").slice(0, 300),
+          duration: 12000,
+        });
+        setAutoContinue(null);
+        dispatch({ type: "event", event });
         return;
       }
 

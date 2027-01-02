@@ -41,6 +41,8 @@ export interface ReconSyncRequestBody {
   mode: ReconSyncMode;
   include_assets: boolean;
   include_private_ips: boolean;
+  /** Explicitly allow `replace` to clear domains/ips/cidrs (backend default false). */
+  allow_empty_scope?: boolean;
 }
 
 export interface ReconSyncSynced {
@@ -103,6 +105,7 @@ export interface ReconSyncRequestInput {
   mode?: ReconSyncMode | string;
   includeAssets?: boolean;
   includePrivateIps?: boolean;
+  allowEmptyScope?: boolean;
 }
 
 function trimmedString(value: unknown): string {
@@ -260,13 +263,25 @@ export function validateReconSyncRequest(input: {
   return null;
 }
 
-/** Build the POST body: trimmed project id, mode (default merge), assets/private IPs default false. */
+/**
+ * True when a replace sync was rejected with 409 because its effective scope would be empty
+ * (the backend only returns 409 for that guarded case on `POST /api/projects/{id}/recon-sync`).
+ */
+export function isReconEmptyScopeConflict(error: unknown, mode: ReconSyncMode | string | undefined): boolean {
+  return normalizeReconSyncMode(mode) === "replace" && isRecord(error) && error.status === 409;
+}
+
+/**
+ * Build the POST body: trimmed project id, mode (default merge), assets/private IPs default
+ * false, and `allow_empty_scope` sent only when explicitly confirmed.
+ */
 export function buildReconSyncBody(input: ReconSyncRequestInput): ReconSyncRequestBody {
   return {
     recon_project_id: input.reconProjectId.trim(),
     mode: normalizeReconSyncMode(input.mode),
     include_assets: input.includeAssets === true,
     include_private_ips: input.includePrivateIps === true,
+    ...(input.allowEmptyScope === true ? { allow_empty_scope: true } : {}),
   };
 }
 

@@ -299,7 +299,14 @@ mod tests {
         )
         .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
-        let code = run_print(test_ctx(&dir, provider.clone()), "/delfile".into()).await;
+        let mut ctx = test_ctx(&dir, provider.clone());
+        // bypassPermissions is allow-all; use Default so the embedded delete hits the gate.
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::with_risk_gate(
+            crate::permissions::PermissionMode::Default,
+            &crate::permissions::PermissionSettings::default(),
+            Some(crate::tools::risk::RiskGateSettings::default()),
+        ));
+        let code = run_print(ctx, "/delfile".into()).await;
         assert_eq!(code, ExitCode::SUCCESS);
         let text = last_user_text(&provider);
         assert!(text.contains("shell command blocked"), "{text}");

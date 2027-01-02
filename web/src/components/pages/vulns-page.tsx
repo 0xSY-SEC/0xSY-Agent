@@ -78,7 +78,7 @@ const VULNS_PAGE_SIZE = 50;
 
 /** Single-colour type badge (only verdict badges keep semantic colours). */
 const CATEGORY_BADGE_CLASS =
-  "inline-flex h-control-xs shrink-0 items-center rounded-full border border-border bg-muted/50 px-2 text-2xs leading-none font-medium whitespace-nowrap text-muted-foreground";
+  "inline-flex h-control-xs shrink-0 items-center rounded-xs border border-border bg-muted/50 px-2 text-2xs leading-none font-medium whitespace-nowrap text-muted-foreground";
 
 interface ListFilters {
   verdict: VerdictFilter;
@@ -192,7 +192,7 @@ function TrafficLinkButton({ id }: { id: number }) {
 }
 
 const CHIP_CLASS =
-  "inline-flex h-control-xs shrink-0 items-center gap-2 rounded-full border px-2 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+  "inline-flex h-control-xs shrink-0 items-center gap-2 rounded-xs border px-2 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
 
 function filterChipClass(selected: boolean): string {
   return cn(
@@ -907,10 +907,10 @@ export function VulnsPage() {
                 onChange={selectProjectFilter}
                 includeUnassigned
                 testId="vulns-project-filter"
-                triggerClassName="w-45"
+                triggerClassName="w-52"
               />
               <fieldset
-                className="m-0 inline-flex min-w-0 flex-wrap items-center rounded-md border bg-muted/40 p-1"
+                className="m-0 inline-flex min-w-0 items-center rounded-md border bg-muted/40 p-1"
                 aria-label="按漏洞结论筛选"
                 data-testid="vulns-verdict-filter"
               >
@@ -925,7 +925,7 @@ export function VulnsPage() {
                       onClick={() => selectVerdictFilter(opt.value)}
                       data-testid={`vulns-verdict-${opt.value}`}
                       className={cn(
-                        "inline-flex h-control-xs items-center gap-1 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                        "inline-flex h-control-xs items-center gap-1 rounded-xs px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                         selected
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
@@ -938,47 +938,7 @@ export function VulnsPage() {
                 })}
               </fieldset>
 
-              <Select value={categoryFilter} onValueChange={selectCategoryFilter}>
-                <SelectTrigger
-                  size="sm"
-                  aria-label="按漏洞类型筛选"
-                  title="按漏洞类型筛选"
-                  data-testid="vulns-category-filter"
-                  className="h-control-sm w-35 text-xs"
-                >
-                  <SelectValue placeholder="全部类型" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部类型</SelectItem>
-                  {VULN_CATEGORIES.map((category) => (
-                    <SelectItem key={category.value} value={category.value}>
-                      {category.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-
-              <Select value={sessionFilter} onValueChange={selectSessionFilter}>
-                <SelectTrigger
-                  size="sm"
-                  aria-label="按会话筛选"
-                  title="按会话筛选（session_id）"
-                  data-testid="vulns-session-filter"
-                  className="h-control-sm w-44 font-mono text-xs"
-                >
-                  <SelectValue placeholder="全部会话" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部会话</SelectItem>
-                  {allSessionOptions.map((sid) => (
-                    <SelectItem key={sid} value={sid} title={sid}>
-                      <span className="font-mono text-xs">{shortVulnSessionId(sid, 20)}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-
-              <div className="relative min-w-50 flex-1 sm:max-w-xs">
+              <div className="relative min-w-48 flex-1 sm:max-w-xs">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
@@ -1004,6 +964,26 @@ export function VulnsPage() {
                 ) : null}
               </div>
 
+              <Select value={sessionFilter} onValueChange={selectSessionFilter}>
+                <SelectTrigger
+                  size="sm"
+                  aria-label="按会话筛选"
+                  title="按会话筛选（session_id）"
+                  data-testid="vulns-session-filter"
+                  className="h-control-sm w-40 shrink-0 font-mono text-xs"
+                >
+                  <SelectValue placeholder="全部会话" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部会话</SelectItem>
+                  {allSessionOptions.map((sid) => (
+                    <SelectItem key={sid} value={sid} title={sid}>
+                      <span className="font-mono text-xs">{shortVulnSessionId(sid, 20)}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
               {hasActiveFilters ? (
                 <Button
                   type="button"
@@ -1019,40 +999,40 @@ export function VulnsPage() {
             </div>
 
             <fieldset
-              className="scrollbar-thin m-0 flex min-w-0 flex-wrap items-center gap-2 border-0 p-0 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1"
+              className="scrollbar-thin m-0 flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto border-0 p-0 pb-1"
               data-testid="vulns-category-chips"
             >
-              <legend className="sr-only">按漏洞类型快速筛选</legend>
-              <button
-                type="button"
-                aria-pressed={categoryFilter === "all"}
-                onClick={() => selectCategoryFilter("all")}
-                data-testid="vulns-chip-all"
-                className={filterChipClass(categoryFilter === "all")}
-              >
-                <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
-                全部类型
-                <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : allCategoryCount}</span>
-              </button>
-              {VULN_CATEGORIES.map((category) => {
-                const selected = categoryFilter === category.value;
-                const count = categories[category.value] ?? 0;
-                return (
-                  <button
-                    key={category.value}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => selectCategoryFilter(selected ? "all" : (category.value as VulnCategory))}
-                    data-testid={`vulns-chip-${category.value}`}
-                    title={`${category.label}：${count} 条`}
-                    className={filterChipClass(selected)}
-                  >
-                    <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
-                    {category.label}
-                    <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
-                  </button>
-                );
-              })}
+                <legend className="sr-only">按漏洞类型快速筛选</legend>
+                <button
+                  type="button"
+                  aria-pressed={categoryFilter === "all"}
+                  onClick={() => selectCategoryFilter("all")}
+                  data-testid="vulns-chip-all"
+                  className={filterChipClass(categoryFilter === "all")}
+                >
+                  <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                  全部类型
+                  <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : allCategoryCount}</span>
+                </button>
+                {VULN_CATEGORIES.map((category) => {
+                  const selected = categoryFilter === category.value;
+                  const count = categories[category.value] ?? 0;
+                  return (
+                    <button
+                      key={category.value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => selectCategoryFilter(selected ? "all" : (category.value as VulnCategory))}
+                      data-testid={`vulns-chip-${category.value}`}
+                      title={`${category.label}：${count} 条`}
+                      className={filterChipClass(selected)}
+                    >
+                      <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                      {category.label}
+                      <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
+                    </button>
+                  );
+                })}
             </fieldset>
 
             <div
@@ -1169,24 +1149,24 @@ export function VulnsPage() {
                     <CardDescription className="text-xs">点击任意记录查看完整证据、Payload 与关联流量</CardDescription>
                   </CardHeader>
                   <CardContent className="px-0">
-                    <Table className="min-w-160" data-testid="vulns-table">
+                    <Table className="min-w-180 table-fixed" data-testid="vulns-table">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
-                          <TableHead className="h-control pl-4 text-xs font-medium text-muted-foreground">
+                          <TableHead className="h-control w-30 pl-4 text-xs font-medium text-muted-foreground">
                             类型
                           </TableHead>
-                          <TableHead className="h-control text-xs font-medium text-muted-foreground">结论</TableHead>
+                          <TableHead className="h-control w-22 text-xs font-medium text-muted-foreground">结论</TableHead>
                           <TableHead className="h-control text-xs font-medium text-muted-foreground">目标</TableHead>
-                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground md:table-cell">
+                          <TableHead className="hidden h-control w-55 text-xs font-medium text-muted-foreground md:table-cell">
                             参数 / Payload
                           </TableHead>
-                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground lg:table-cell">
+                          <TableHead className="hidden h-control w-50 text-xs font-medium text-muted-foreground 2xl:table-cell">
                             说明
                           </TableHead>
-                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground sm:table-cell">
+                          <TableHead className="hidden h-control w-26 text-xs font-medium text-muted-foreground sm:table-cell">
                             会话
                           </TableHead>
-                          <TableHead className="h-control text-xs font-medium text-muted-foreground">
+                          <TableHead className="h-control w-22 text-right text-xs font-medium text-muted-foreground">
                             更新时间
                           </TableHead>
                           <TableHead className="h-control w-10 pr-4">
@@ -1220,8 +1200,13 @@ export function VulnsPage() {
                                 <span className={CATEGORY_BADGE_CLASS} data-testid={`vulns-cell-category-${item.id}`}>
                                   {categoryText}
                                 </span>
-                                <div className="mt-1 font-mono text-2xs text-muted-foreground">
-                                  #{item.id} ·{" "}
+                                <div
+                                  className="mt-1 truncate font-mono text-2xs text-muted-foreground"
+                                  title={`#${item.id} · ${isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}`}
+                                >
+                                  #{item.id}
+                                </div>
+                                <div className="truncate font-mono text-2xs text-muted-foreground/75">
                                   {isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}
                                 </div>
                                 {showProjectTags ? <ProjectTag projectId={item.project_id} className="mt-1" /> : null}
@@ -1229,7 +1214,7 @@ export function VulnsPage() {
                               <TableCell className="py-3 align-top">
                                 <span
                                   className={cn(
-                                    "inline-flex h-control-xs items-center rounded-full border px-2 text-2xs leading-none font-medium whitespace-nowrap",
+                                    "inline-flex h-control-xs items-center rounded-xs border px-2 text-2xs leading-none font-medium whitespace-nowrap",
                                     vulnVerdictBadgeClass(item.verdict),
                                   )}
                                   data-testid={`vulns-cell-verdict-${item.id}`}
@@ -1304,7 +1289,7 @@ export function VulnsPage() {
                                   <span className="text-xs text-muted-foreground">—</span>
                                 )}
                               </TableCell>
-                              <TableCell className="hidden max-w-55 py-3 align-top lg:table-cell">
+                              <TableCell className="hidden py-3 align-top 2xl:table-cell">
                                 {item.note ? (
                                   <p
                                     className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground"
@@ -1329,7 +1314,7 @@ export function VulnsPage() {
                                     }}
                                     title={`在对话页打开会话 ${item.session_id}`}
                                     data-testid={`vulns-cell-session-${item.id}`}
-                                    className="inline-flex max-w-30 items-center gap-1 truncate font-mono text-2xs text-sky-600 hover:underline dark:text-sky-400"
+                                    className="inline-flex max-w-full items-center gap-1 truncate font-mono text-2xs text-sky-600 hover:underline dark:text-sky-400"
                                   >
                                     {shortVulnSessionId(item.session_id)}
                                   </AppLink>
@@ -1338,7 +1323,7 @@ export function VulnsPage() {
                                 )}
                               </TableCell>
                               <TableCell
-                                className="py-3 align-top text-xs whitespace-nowrap text-muted-foreground"
+                                className="py-3 align-top text-right text-xs whitespace-nowrap text-muted-foreground"
                                 title={formatDateTime(item.updated_at)}
                               >
                                 {formatRelativeTime(item.updated_at) || "—"}
@@ -1415,7 +1400,7 @@ export function VulnsPage() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="secondary" className="h-control-xs rounded-full px-2 font-mono text-2xs">
+                      <Badge variant="secondary" className="h-control-xs px-2 font-mono text-2xs">
                         #{selectedRecord.id}
                       </Badge>
                       <span className={CATEGORY_BADGE_CLASS}>
@@ -1423,7 +1408,7 @@ export function VulnsPage() {
                       </span>
                       <span
                         className={cn(
-                          "inline-flex h-control-xs items-center rounded-full border px-2 text-2xs leading-none font-medium",
+                          "inline-flex h-control-xs items-center rounded-xs border px-2 text-2xs leading-none font-medium",
                           vulnVerdictBadgeClass(selectedRecord.verdict),
                         )}
                         data-testid="vulns-detail-verdict"
@@ -1431,7 +1416,7 @@ export function VulnsPage() {
                         {vulnVerdictLabel(selectedRecord.verdict)}
                       </span>
                       {selectedRecord.confidence ? (
-                        <span className="inline-flex h-control-xs items-center rounded-full bg-muted/60 px-2 text-2xs text-muted-foreground">
+                        <span className="inline-flex h-control-xs items-center rounded-xs bg-muted/60 px-2 text-2xs text-muted-foreground">
                           置信度 {selectedRecord.confidence}
                         </span>
                       ) : null}

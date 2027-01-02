@@ -2,6 +2,7 @@
 // Run: cd web && node --import ./tests/register.mjs --test tests/stream-reconcile.test.ts
 import assert from "node:assert/strict";
 import test from "node:test";
+import { hasMainRunActivitySinceOpenSnapshot } from "@/components/chat/chat-page-helpers";
 import { initialRunState, runReducer } from "@/lib/stream";
 import type { AssistantTextItem, TimelineItem } from "@/lib/types";
 
@@ -80,6 +81,39 @@ test("reconcile never tags history text from an earlier turn", () => {
   assert.deepEqual(
     blocks.map((block) => block.text),
     ["earlier", "B"],
+  );
+});
+
+test("open snapshot request: a new run started while the request was in flight blocks the idle snapshot", () => {
+  // Reconnect while run A is running. While getSession is in flight, A finishes (`done`) and a
+  // new run B starts (`run_start`): both bump the revision and switch currentRunId. The stale
+  // `running:false` snapshot must not clear B's live run state.
+  const whileRunA = { eventRevision: 4, running: true, stopping: false, currentRunId: "run-a" };
+  const runBStarted = { eventRevision: 6, running: true, stopping: false, currentRunId: "run-b" };
+  assert.equal(hasMainRunActivitySinceOpenSnapshot(whileRunA, runBStarted), true);
+
+  // Idle at request time, the POST-accepted path marks the session running before `run_start`
+  // arrives (same revision, currentRunId still null): still a newer live run state.
+  const idleAtRequest = { eventRevision: 4, running: false, stopping: false, currentRunId: null };
+  assert.equal(
+    hasMainRunActivitySinceOpenSnapshot(idleAtRequest, {
+      eventRevision: 4,
+      running: true,
+      stopping: false,
+      currentRunId: null,
+    }),
+    true,
+  );
+
+  // No main-run activity since the request: an authoritative idle snapshot may clear stale state.
+  assert.equal(
+    hasMainRunActivitySinceOpenSnapshot(idleAtRequest, {
+      eventRevision: 4,
+      running: false,
+      stopping: false,
+      currentRunId: null,
+    }),
+    false,
   );
 });
 

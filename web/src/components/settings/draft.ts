@@ -293,6 +293,9 @@ export function mapBackendConfigErrorToFields(message: string): Partial<Record<s
   if (trimmed.includes("recon_base_url")) {
     return { recon_base_url: `Recon 服务地址：${trimmed.replace(/^recon_base_url\s+/, "")}` };
   }
+  if (trimmed.includes("project_env_image")) {
+    return { project_env_image: `镜像名称：${trimmed.replace(/^project_env_image\s+/, "")}` };
+  }
 
   const knownKeys: string[] = [...Object.keys(NUMERIC_FIELD_LABELS), "model"];
   let bestKey: string | null = null;

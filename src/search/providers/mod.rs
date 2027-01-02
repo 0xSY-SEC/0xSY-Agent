@@ -11,10 +11,15 @@ use crate::search::query::PathFilter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use url::Url;
 
 pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Upper bound for any search provider response body (2 MiB). Provider responses are small
+/// JSON/SSE payloads; a larger body is rejected as a provider error instead of being buffered.
+pub(crate) const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderCaps {
@@ -253,7 +258,33 @@ pub(crate) fn http_error(
     ProviderError::from_status(status, retry_after, &truncate_chars(&redacted, 300))
 }
 
-/// Check HTTP status of a response, read its body text, and convert non-2xx into `ProviderError`.
+/// Read a response body with a hard byte limit. Checks `Content-Length` first, then streams
+/// chunks so a chunked/unknown-length response cannot grow without bound.
+pub(crate) async fn read_body_limited(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<String, ProviderError> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(ProviderError::other(format!(
+            "response body too large ({len} bytes exceeds {limit} byte limit)"
+        )));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_err)? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(ProviderError::other(format!(
+                "response body too large (exceeds {limit} byte limit)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Check HTTP status of a response, read its body text (bounded), and convert non-2xx into
+/// `ProviderError`.
 pub(crate) async fn read_checked_body(
     resp: reqwest::Response,
     secrets: &[&str],
@@ -264,7 +295,7 @@ pub(crate) async fn read_checked_body(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = resp.text().await.map_err(map_reqwest_err)?;
+    let body = read_body_limited(resp, MAX_SEARCH_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(http_error(status.as_u16(), retry_after.as_deref(), &body, secrets));
     }
@@ -341,21 +372,57 @@ pub(crate) fn parse_mcp_body(body: &str) -> Result<String, ProviderError> {
     Err(ProviderError::other("empty MCP response body"))
 }
 
-/// Reject search provider endpoints that are not plain http(s) or point at cloud metadata /
-/// link-local addresses. Loopback/private endpoints stay allowed (self-hosted SearXNG and the
-/// offline test mocks run there); redirect following is disabled on the search client so a
-/// provider redirect cannot bounce to a metadata/private host either.
-pub(crate) fn validate_search_endpoint(url: &str) -> Result<(), ProviderError> {
+fn search_endpoint_policy() -> crate::browser::policy::BrowserPolicyConfig {
+    crate::browser::policy::BrowserPolicyConfig {
+        block_private: false,
+        ..Default::default()
+    }
+}
+
+/// Resolve and validate a search provider endpoint: plain http(s) only, and every resolved
+/// address is checked against the URL policy (cloud metadata / link-local / CGNAT are always
+/// rejected; loopback/private stay allowed for self-hosted SearXNG and test mocks). DNS
+/// failures fail closed; the returned addresses are pinned into the request client.
+pub(crate) async fn resolve_search_endpoint(url: &str) -> Result<Vec<SocketAddr>, ProviderError> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(ProviderError::other("empty provider endpoint"));
     }
-    let policy = crate::browser::policy::BrowserPolicyConfig {
-        block_private: false,
-        ..Default::default()
-    };
-    crate::browser::policy::check_url_policy(trimmed, &policy)
+    crate::browser::policy::resolve_url_for_connect_async(trimmed, &search_endpoint_policy())
+        .await
         .map_err(|reason| ProviderError::other(format!("provider endpoint blocked: {reason}")))
+}
+
+/// Validate a search provider endpoint including DNS resolution (see
+/// [`resolve_search_endpoint`]).
+#[allow(dead_code)]
+pub(crate) async fn validate_search_endpoint(url: &str) -> Result<(), ProviderError> {
+    resolve_search_endpoint(url).await.map(|_| ())
+}
+
+/// Build a search client pinned to the validated addresses for `endpoint` and never using
+/// environment proxies (DNS-rebinding / proxy-bypass protection).
+pub(crate) fn build_pinned_search_client(
+    endpoint: &str,
+    addrs: &[SocketAddr],
+) -> Result<reqwest::Client, ProviderError> {
+    let url = Url::parse(endpoint.trim())
+        .map_err(|err| ProviderError::other(format!("invalid provider endpoint URL: {err}")))?;
+    let mut builder = reqwest::Client::builder()
+        .user_agent(BROWSER_UA)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(host) = url.host_str().filter(|h| h.parse::<IpAddr>().is_err())
+        && !addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder.build().map_err(|err| {
+        ProviderError::other(format!(
+            "failed to build pinned provider client: {}",
+            err.without_url()
+        ))
+    })
 }
 
 pub async fn mcp_call(
@@ -365,7 +432,16 @@ pub async fn mcp_call(
     args: Value,
     timeout_dur: Duration,
 ) -> Result<String, ProviderError> {
-    validate_search_endpoint(endpoint)?;
+    let addrs = resolve_search_endpoint(endpoint).await?;
+    let parsed = Url::parse(endpoint.trim())
+        .map_err(|err| ProviderError::other(format!("invalid provider endpoint URL: {err}")))?;
+    let host_is_ip = parsed.host_str().is_some_and(|h| h.parse::<IpAddr>().is_ok());
+    let pinned = if host_is_ip {
+        None
+    } else {
+        Some(build_pinned_search_client(endpoint, &addrs)?)
+    };
+    let request_client = pinned.as_ref().unwrap_or(client);
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -374,7 +450,7 @@ pub async fn mcp_call(
     });
 
     let work = async {
-        let resp = client
+        let resp = request_client
             .post(endpoint)
             .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
             .header(reqwest::header::USER_AGENT, BROWSER_UA)
@@ -388,7 +464,7 @@ pub async fn mcp_call(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let text = resp.text().await.map_err(map_reqwest_err)?;
+        let text = read_body_limited(resp, MAX_SEARCH_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(ProviderError::from_status(status.as_u16(), retry_after.as_deref(), &text));
         }
@@ -457,5 +533,49 @@ mod tests {
         let multi = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"results\\\":\"},{\"type\":\"text\",\"text\":\"[]}\"}]}}\n";
         let joined = parse_mcp_body(multi).unwrap();
         assert_eq!(json_from_text(&joined), Some(json!({"results": []})));
+    }
+
+    async fn chunked_server_response(raw: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(raw).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_enforces_limit_across_chunks() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 8 + 8 bytes = exactly the 16-byte limit: accepted.
+        let under = chunked_server_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n8\r\nabcdefgh\r\n0\r\n\r\n",
+        )
+        .await;
+        let resp = client.get(&under).send().await.unwrap();
+        let text = read_body_limited(resp, 16).await.unwrap();
+        assert_eq!(text, "12345678abcdefgh");
+
+        // 9 + 8 bytes = 17 > 16: rejected while streaming (no Content-Length).
+        let over = chunked_server_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n123456789\r\n8\r\nabcdefgh\r\n0\r\n\r\n",
+        )
+        .await;
+        let resp = client.get(&over).send().await.unwrap();
+        assert!(resp.content_length().is_none());
+        let err = read_body_limited(resp, 16).await.unwrap_err();
+        assert!(err.message.contains("response body too large"), "{}", err.message);
     }
 }

@@ -1,6 +1,17 @@
 "use client";
 
-import { Folder, MessageSquare, Network, Pencil, Server, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  Folder,
+  MessageSquare,
+  MoreHorizontal,
+  Network,
+  Pencil,
+  Server,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
@@ -9,6 +20,13 @@ import { ProjectEnvStatusBadge } from "@/components/projects/project-env-status-
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { formatDateTime, formatRelativeTime } from "@/lib/format";
 import { projectColorHex, projectInitial } from "@/lib/projects";
 import type { ProjectSummary } from "@/lib/types";
@@ -57,8 +75,8 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
     <>
       <Card
         className={cn(
-          "@container min-w-0 gap-4 py-5 transition-colors hover:border-foreground/20",
-          isActive && "border-primary/70 bg-primary/[0.04] ring-2 ring-primary/25",
+          "@container flex min-w-0 flex-col gap-4 py-5 transition-colors hover:border-foreground/20",
+          isActive && "border-foreground/25 bg-muted/30",
         )}
         data-testid="project-card"
         data-project-id={project.id}
@@ -99,6 +117,41 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                 {project.description || "暂无描述"}
               </p>
             </div>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="-mt-1 -mr-2 size-control-sm shrink-0 text-muted-foreground"
+                  aria-label={`项目 ${project.name} 的操作`}
+                  data-testid={`project-card-menu-${project.id}`}
+                >
+                  <MoreHorizontal />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-40">
+                {!isActive ? (
+                  <DropdownMenuItem onSelect={handleSetActive} data-testid="project-card-set-active">
+                    <Check />
+                    设为当前项目
+                  </DropdownMenuItem>
+                ) : null}
+                <DropdownMenuItem onSelect={() => onEdit(project)} data-testid="project-card-edit">
+                  <Pencil />
+                  编辑项目
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => onDelete(project)}
+                  data-testid="project-card-delete"
+                >
+                  <Trash2 />
+                  删除项目
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </CardHeader>
 
@@ -131,10 +184,10 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                 环境详情
               </Button>
             </div>
-            {env?.reason ? (
+            {env?.reason && envStatus !== "not_enabled" ? (
               <p
                 className={cn(
-                  "text-2xs leading-relaxed break-words",
+                  "truncate text-2xs leading-relaxed",
                   env.status === "failed" ? "text-destructive" : "text-muted-foreground",
                 )}
                 title={env.reason}
@@ -151,64 +204,22 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
           </div>
         </CardContent>
 
-        <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0">
+        <CardFooter className="mt-auto flex-row items-center justify-between gap-2 px-5 pt-0">
           <span className="truncate text-2xs text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
             更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
           </span>
-          <div className="flex flex-wrap items-center gap-2">
-            {!isActive ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-control-sm px-3 text-xs"
-                onClick={handleSetActive}
-                title="设为当前项目：仅切换全局当前项目，不离开本页"
-                data-testid="project-card-set-active"
-              >
-                设为当前
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              size="sm"
-              className="h-control-sm flex-1 px-3 text-xs"
-              onClick={() => onEnter(project)}
-              title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
-              data-testid="project-card-enter"
-            >
-              进入项目
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              className="size-control-sm"
-              onClick={() => onEdit(project)}
-              aria-label={`编辑项目 ${project.name}`}
-              title="编辑项目"
-              data-testid="project-card-edit"
-            >
-              <Pencil />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="size-control-sm text-muted-foreground hover:text-destructive"
-              onClick={() => onDelete(project)}
-              aria-label={`删除项目 ${project.name}`}
-              title="删除项目"
-              data-testid="project-card-delete"
-            >
-              <Trash2 />
-            </Button>
-          </div>
-          <p className="text-2xs leading-snug text-muted-foreground">
-            {isActive
-              ? "已是当前项目：「进入项目」会打开对话页面。"
-              : "「设为当前」只切换全局项目；「进入项目」会切换并打开对话。"}
-          </p>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-control-xs shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => onEnter(project)}
+            title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
+            data-testid="project-card-enter"
+          >
+            进入项目
+            <ArrowUpRight className="size-icon" aria-hidden="true" />
+          </Button>
         </CardFooter>
       </Card>
       <ProjectEnvDialog project={project} open={envDialogOpen} onOpenChange={setEnvDialogOpen} />

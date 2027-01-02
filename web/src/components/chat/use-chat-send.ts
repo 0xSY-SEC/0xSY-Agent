@@ -79,6 +79,8 @@ export interface UseChatSendParams {
   modelExplicit: boolean;
   effortExplicit: boolean;
   engagementMode: EngagementMode;
+  /** Create draft sessions as 「指挥」 commander sessions (conversational main controller). */
+  commander?: boolean;
 }
 
 export function useChatSend({
@@ -130,6 +132,7 @@ export function useChatSend({
   modelExplicit,
   effortExplicit,
   engagementMode,
+  commander = false,
 }: UseChatSendParams) {
   /** Adopt a freshly created session (`POST /api/projects/{id}/sessions`) as the current active session. */
   // biome-ignore lint/correctness/useExhaustiveDependencies: hook params are stable refs/setters from ChatPage; dependency lists are preserved verbatim from the original component.
@@ -347,7 +350,7 @@ export function useChatSend({
         // then attach the events stream with since=0 so run events are replayed even if they race.
         const projectId = activeProjectIdRef.current;
         if (!projectId) throw new ApiError(400, "请先创建或选择项目，再开始对话");
-        const created = await createProjectSession(projectId, engagementMode);
+        const created = await createProjectSession(projectId, engagementMode, { commander });
         if (sendSeqRef.current !== seq || activeProjectIdRef.current !== projectId) {
           // Session switched, project changed or composer reset while creating — discard the
           // orphan so it cannot be adopted into another project's draft.

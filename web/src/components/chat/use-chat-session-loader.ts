@@ -72,6 +72,7 @@ export interface UseChatSessionLoaderParams {
   setEventsGen: React.Dispatch<React.SetStateAction<number>>;
   setDetailTitle: React.Dispatch<React.SetStateAction<string>>;
   setDetailEngagementMode: React.Dispatch<React.SetStateAction<string | null>>;
+  setDetailCommander: React.Dispatch<React.SetStateAction<boolean | null>>;
   setDetailCwd: React.Dispatch<React.SetStateAction<string>>;
   setPendingClearOutputSchema: React.Dispatch<React.SetStateAction<boolean>>;
   setClearOutputSchemaDialogOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -160,6 +161,7 @@ export function useChatSessionLoader({
   setEventsGen,
   setDetailTitle,
   setDetailEngagementMode,
+  setDetailCommander,
   setDetailCwd,
   setPendingClearOutputSchema,
   setClearOutputSchemaDialogOpen,
@@ -282,6 +284,7 @@ export function useChatSessionLoader({
       setEventsSince(null);
       setDetailTitle("");
       setDetailEngagementMode(null);
+      setDetailCommander(null);
       setDetailCwd("");
       setLoadError(null);
       setTranscriptWarning(null);
@@ -336,6 +339,7 @@ export function useChatSessionLoader({
       // Seed the mode from the loaded list when available so the header badge does not flash
       // red-team while the session detail request is in flight.
       setDetailEngagementMode(listed?.engagement_mode ?? null);
+      setDetailCommander(typeof listed?.commander === "boolean" ? listed.commander : null);
       setDetailCwd("");
       setLoadError(null);
       setTranscriptWarning(null);
@@ -357,12 +361,30 @@ export function useChatSessionLoader({
         if (seq !== loadSeqRef.current) return;
         const detailRunning = detail.running === true;
         const items: TimelineItem[] = historyToTimeline(detail.messages);
+        for (const report of detail.reviewer_reports ?? []) {
+          if (!report?.id) continue;
+          items.push({
+            kind: "reviewer_report",
+            id: report.id,
+            reviewer: report.reviewer || "审查者",
+            category: report.category || "",
+            rule: report.rule || "",
+            toolName: report.tool_name || "",
+            detail: report.detail || "",
+            action: report.action || "interrupted",
+            createdAt:
+              typeof report.created_at_ms === "number" && Number.isFinite(report.created_at_ms)
+                ? report.created_at_ms
+                : Date.now(),
+          });
+        }
         syncKnownToolIds(items);
         dispatch({ type: "reset", items });
         setNotifications(extractTaskNotifications(detail.messages));
         setPlan(detail.plan ?? null);
         setDetailTitle(detail.title);
         setDetailEngagementMode(detail.engagement_mode ?? null);
+        setDetailCommander(typeof detail.commander === "boolean" ? detail.commander : null);
         setDetailCwd(detail.cwd ?? "");
         setTranscriptWarning(sessionTranscriptWarning(detail));
         setTranscriptWarningDismissed(false);

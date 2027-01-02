@@ -11,3 +11,8 @@
 /web/tsconfig.tsbuildinfo
 *.log
 .DS_Store
+# local secret-bearing scratch file
+.b21_key.py
+
+.scratch/
+.tmp*/

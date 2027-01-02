@@ -41,6 +41,15 @@ impl SystemPrompt {
         }
     }
 
+    /// Insert a static section at the very front of the cacheable prefix (used by session
+    /// modes that replace the default role, e.g. 「指挥」 commander sessions).
+    pub fn prepend_static(&mut self, section: impl Into<String>) {
+        let section = section.into();
+        if !section.trim().is_empty() {
+            self.static_sections.insert(0, section);
+        }
+    }
+
     /// Append a dynamic (per-session) section. Blank sections are ignored.
     pub fn push_dynamic(&mut self, section: impl Into<String>) {
         let section = section.into();

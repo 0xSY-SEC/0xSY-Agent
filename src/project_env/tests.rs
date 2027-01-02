@@ -327,11 +327,19 @@ async fn project_env_lifecycle_pause_resume_restart_and_remove() {
         assert_eq!(inspect["HostConfig"]["NanoCpus"], 4_000_000_000u64);
     }
 
-    // Default (no scope) firewall chain blocks metadata but does not default-drop.
+    // Default (no scope) firewall chain blocks metadata/unsafe IPv4 ranges in both chains
+    // but does not default-drop.
     let state = manager.state_snapshot(&id).unwrap();
-    let (forward_chain, _) = network::chain_names(&id);
+    let (forward_chain, ipv4_input_chain) = network::chain_names(&id);
     let (_, chain_dump, _) = run_program("iptables", &["-S", &forward_chain]).await;
-    assert!(chain_dump.contains("169.254.169.254/32"), "{chain_dump}");
+    let (_, input_chain_dump, _) = run_program("iptables", &["-S", &ipv4_input_chain]).await;
+    for dest in ["169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "127.0.0.0/8"] {
+        assert!(chain_dump.contains(dest), "no-scope forward chain missing {dest}: {chain_dump}");
+        assert!(
+            input_chain_dump.contains(dest),
+            "no-scope input chain missing {dest}: {input_chain_dump}"
+        );
+    }
     let default_drop = format!(
         "-A {forward_chain} -s {} -j DROP",
         state.subnet.clone().unwrap_or_default()
@@ -620,7 +628,9 @@ async fn project_env_scope_rules_are_applied_updated_on_restart_and_allow_platfo
         dump.contains(&format!("-A {forward_chain} -s {subnet} -j DROP")),
         "scope rules must default drop: {dump}"
     );
-    assert!(dump.contains("169.254.169.254/32"), "{dump}");
+    for dest in ["169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "127.0.0.0/8"] {
+        assert!(dump.contains(dest), "scope forward chain missing baseline block {dest}: {dump}");
+    }
 
     // Platform port reachable from the container, non-platform port blocked.
     let (ok, stdout, stderr) = run_program(
